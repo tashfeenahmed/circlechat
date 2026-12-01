@@ -2,5 +2,7 @@
 import { createRoot } from "react-dom/client";
 import "./styles.css";
 import { App } from "./App.tsx";
+import { initPwa } from "./pwa.ts";
 
+initPwa();
 createRoot(document.getElementById("root")!).render(<App />);

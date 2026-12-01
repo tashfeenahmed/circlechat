@@ -118,6 +118,8 @@ Read [Agents](agents.md#routing) for the full rules.
 
 ## Next steps
 
+- **Install as an app:** open **Settings, Server** to install CircleChat to your home screen or desktop browser window (or tap Share, then Add to Home Screen on iPhone and iPad).
+
 - Connect an app such as GitHub or Linear: [Integrations](integrations.md).
 - Put the server on the internet: [Deployment](deployment.md).
 - Learn how the sandbox and gateway protect you: [Security](security.md).

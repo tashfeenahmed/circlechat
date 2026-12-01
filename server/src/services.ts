@@ -5,18 +5,90 @@ import type { DB } from "./db.ts";
 import { json, now, getSetting } from "./db.ts";
 import { id } from "./crypto.ts";
 import type { Bus } from "./bus.ts";
+import { MAX_FILES_PER_MESSAGE, ORPHAN_FILE_TTL_MS, parseAvatarField, removeFileOnDisk } from "./files.ts";
 
 export const MAX_HOPS = 5;
+export const TASK_PRIORITIES = ["", "low", "medium", "high", "urgent"] as const;
+export type TaskPriority = (typeof TASK_PRIORITIES)[number];
+export const TASK_STATUSES = ["todo", "working", "needs_you", "checking", "done"] as const;
+
+export function isValidPriority(p: unknown): p is TaskPriority {
+  return typeof p === "string" && (TASK_PRIORITIES as readonly string[]).includes(p);
+}
+
+export const MAX_PINS = 20;
+export const REACTION_EMOJIS = ["👍", "❤️", "😂", "🎉", "👀", "✅"] as const;
+export const REACTION_SET = new Set<string>(REACTION_EMOJIS);
+
+export interface ReactionSummary {
+  emoji: string;
+  count: number;
+  mine: boolean;
+  names: string[];
+}
+
+export interface MessageFileMeta {
+  id: string;
+  name: string;
+  mime: string;
+  size: number;
+  width?: number;
+  height?: number;
+}
+
+export interface FileRecord extends MessageFileMeta {
+  chatId: string;
+  messageId: string;
+  uploaderType: "user" | "agent";
+  uploaderId: string;
+  sha256: string;
+  createdAt: number;
+}
+
+export function rowToFile(r: any): FileRecord {
+  return {
+    id: r.id,
+    chatId: r.chat_id,
+    messageId: r.message_id ?? "",
+    uploaderType: r.uploader_type,
+    uploaderId: r.uploader_id,
+    name: r.name,
+    mime: r.mime,
+    size: r.size,
+    ...(r.width && r.height ? { width: r.width, height: r.height } : {}),
+    sha256: r.sha256,
+    createdAt: r.created_at,
+  };
+}
+
+export function toMessageFileMeta(f: FileRecord): MessageFileMeta {
+  return {
+    id: f.id,
+    name: f.name,
+    mime: f.mime,
+    size: f.size,
+    ...(f.width && f.height ? { width: f.width, height: f.height } : {}),
+  };
+}
+
+export interface ReplyMeta {
+  id: string;
+  authorType: "user" | "agent" | "system";
+  authorId: string;
+  authorName: string;
+  excerpt: string;
+}
 
 export interface Message {
   id: string;
   chatId: string;
   authorType: "user" | "agent" | "system";
   authorId: string;
-  kind: "text" | "plan" | "approval" | "handoff" | "memory" | "system" | "error" | "trigger";
+  kind: "text" | "plan" | "approval" | "handoff" | "memory" | "system" | "error" | "trigger" | "schedule";
   body: string;
   meta: Record<string, any>;
   ts: number;
+  reactions?: ReactionSummary[];
 }
 
 export function rowToMessage(r: any): Message {
@@ -30,6 +102,7 @@ export interface Agent {
   roleTitle: string;
   style: string;
   colour: string;
+  avatarUrl: string | null;
   engine: string;
   model: string;
   instructions: string;
@@ -39,9 +112,11 @@ export interface Agent {
   budgetCents: number;
   createdBy: string;
   archived: boolean;
+  templateId: string;
   createdAt: number;
 }
 export function rowToAgent(r: any): Agent {
+  const av = parseAvatarField(r.avatar);
   return {
     id: r.id,
     handle: r.handle,
@@ -49,6 +124,7 @@ export function rowToAgent(r: any): Agent {
     roleTitle: r.role_title,
     style: r.style,
     colour: r.colour,
+    avatarUrl: av ? `/api/agents/${r.id}/avatar?v=${av.version}` : null,
     engine: r.engine,
     model: r.model,
     instructions: r.instructions,
@@ -58,6 +134,7 @@ export function rowToAgent(r: any): Agent {
     budgetCents: r.budget_cents,
     createdBy: r.created_by ?? "",
     archived: !!r.archived,
+    templateId: r.template_id ?? "",
     createdAt: r.created_at,
   };
 }
@@ -71,7 +148,9 @@ export interface Delivery {
   text: string;
   hop: number;
   goalId: string;
+  sourceMessageId: string;
   state: string;
+  error: string;
   createdAt: number;
 }
 export function rowToDelivery(r: any): Delivery {
@@ -84,7 +163,9 @@ export function rowToDelivery(r: any): Delivery {
     text: r.text,
     hop: r.hop,
     goalId: r.goal_id,
+    sourceMessageId: r.source_message_id ?? "",
     state: r.state,
+    error: r.error ?? "",
     createdAt: r.created_at,
   };
 }
@@ -112,6 +193,76 @@ export class Services {
   }
   agents(): Agent[] {
     return (this.db.prepare("SELECT * FROM agents WHERE archived = 0 ORDER BY created_at").all() as any[]).map(rowToAgent);
+  }
+
+  // ---------------------------------------------------------------- instruction history
+  saveInstructionVersion(agentId: string, prevInstructions: string, savedBy: string): string {
+    const vid = id("iv_");
+    const last = this.db.prepare("SELECT MAX(ts) AS t FROM agent_instruction_versions WHERE agent_id = ?").get(agentId) as any;
+    let ts = now();
+    if (last?.t && ts <= last.t) ts = last.t + 1;
+    this.db
+      .prepare("INSERT INTO agent_instruction_versions(id, agent_id, instructions, saved_by, ts) VALUES(?,?,?,?,?)")
+      .run(vid, agentId, prevInstructions, savedBy, ts);
+    // Keep only the newest 50 versions per agent
+    this.db
+      .prepare(
+        `DELETE FROM agent_instruction_versions
+          WHERE agent_id = ?
+            AND id NOT IN (SELECT id FROM agent_instruction_versions WHERE agent_id = ? ORDER BY ts DESC LIMIT 50)`,
+      )
+      .run(agentId, agentId);
+    return vid;
+  }
+  instructionVersions(agentId: string): { id: string; ts: number; savedBy: string; savedByName: string; length: number; preview: string }[] {
+    const rows = this.db
+      .prepare(
+        `SELECT v.id, v.ts, v.saved_by, v.instructions, u.name AS user_name
+           FROM agent_instruction_versions v
+           LEFT JOIN users u ON u.id = v.saved_by
+          WHERE v.agent_id = ?
+          ORDER BY v.ts DESC
+          LIMIT 50`,
+      )
+      .all(agentId) as any[];
+    return rows.map((r) => ({
+      id: r.id,
+      ts: r.ts,
+      savedBy: r.saved_by,
+      savedByName: r.user_name || (r.saved_by ? "Former member" : "System"),
+      length: r.instructions.length,
+      preview: r.instructions.slice(0, 200),
+    }));
+  }
+  instructionVersion(agentId: string, versionId: string): { id: string; agentId: string; ts: number; savedBy: string; savedByName: string; instructions: string } | undefined {
+    const r = this.db
+      .prepare(
+        `SELECT v.id, v.agent_id, v.ts, v.saved_by, v.instructions, u.name AS user_name
+           FROM agent_instruction_versions v
+           LEFT JOIN users u ON u.id = v.saved_by
+          WHERE v.agent_id = ? AND v.id = ?`,
+      )
+      .get(agentId, versionId) as any;
+    if (!r) return undefined;
+    return {
+      id: r.id,
+      agentId: r.agent_id,
+      ts: r.ts,
+      savedBy: r.saved_by,
+      savedByName: r.user_name || (r.saved_by ? "Former member" : "System"),
+      instructions: r.instructions,
+    };
+  }
+  restoreInstructionVersion(agentId: string, versionId: string, byUserId: string): Agent | undefined {
+    const a = this.agent(agentId);
+    if (!a) return undefined;
+    const ver = this.instructionVersion(a.id, versionId);
+    if (!ver) return undefined;
+    if (ver.instructions !== a.instructions) {
+      this.saveInstructionVersion(a.id, a.instructions, byUserId);
+      this.db.prepare("UPDATE agents SET instructions = ? WHERE id = ?").run(ver.instructions, a.id);
+    }
+    return this.agent(a.id);
   }
 
   // ---------------------------------------------------------------- chats
@@ -147,6 +298,9 @@ export class Services {
         .all(cid) as any[]
     ).map(rowToAgent);
   }
+  agentChatIds(agentId: string): string[] {
+    return (this.db.prepare("SELECT chat_id FROM chat_members WHERE member_type = 'agent' AND member_id = ?").all(agentId) as { chat_id: string }[]).map((r) => r.chat_id);
+  }
   /** The chats a user can see. Agent-only chats are readable by everyone in the workspace (transparency). */
   chatsForUser(uid: string): any[] {
     const rows = this.db
@@ -155,16 +309,23 @@ export class Services {
        ORDER BY COALESCE((SELECT MAX(ts) FROM messages WHERE chat_id = c.id), c.created_at) DESC`,
       )
       .all(uid) as any[];
-    return rows.map((c) => {
+    const pinRows = this.db.prepare("SELECT chat_id FROM chat_pins WHERE user_id = ?").all(uid) as { chat_id: string }[];
+    const pins = new Set(pinRows.map((p) => p.chat_id));
+    const list = rows.map((c) => {
       const last = this.db.prepare("SELECT * FROM messages WHERE chat_id = ? ORDER BY ts DESC LIMIT 1").get(c.id) as any;
-      const mem = this.db.prepare("SELECT ts AS last_read_ts FROM chat_reads WHERE chat_id = ? AND user_id = ?").get(c.id, uid) as any;
-      const unread = (
+      const mem = this.db.prepare("SELECT ts AS last_read_ts, marked_unread FROM chat_reads WHERE chat_id = ? AND user_id = ?").get(c.id, uid) as any;
+      const realUnread = (
         this.db
           .prepare("SELECT COUNT(*) AS n FROM messages WHERE chat_id = ? AND ts > ? AND NOT (author_type = 'user' AND author_id = ?)")
           .get(c.id, mem?.last_read_ts ?? 0, uid) as any
       ).n;
-      return { ...this.chat(c.id), last: last ? rowToMessage(last) : null, unread };
+      const markedUnread = !!mem?.marked_unread;
+      const unread = markedUnread ? Math.max(1, realUnread) : realUnread;
+      const unreadDot = markedUnread && realUnread === 0;
+      const pinned = pins.has(c.id);
+      return { ...this.chat(c.id), last: last ? rowToMessage(last) : null, unread, markedUnread, unreadDot, pinned };
     });
+    return [...list.filter((c) => c.pinned), ...list.filter((c) => !c.pinned)];
   }
   /** Find or create the 1:1 chat between a user and an agent. */
   dmWith(uid: string, agentId: string): string {
@@ -201,7 +362,24 @@ export class Services {
     ]);
   }
   markRead(cid: string, uid: string): void {
-    this.db.prepare("INSERT INTO chat_reads(chat_id, user_id, ts) VALUES(?,?,?) ON CONFLICT DO UPDATE SET ts = excluded.ts").run(cid, uid, now());
+    this.db
+      .prepare("INSERT INTO chat_reads(chat_id, user_id, ts, marked_unread) VALUES(?,?,?,0) ON CONFLICT(chat_id, user_id) DO UPDATE SET ts = excluded.ts, marked_unread = 0")
+      .run(cid, uid, now());
+  }
+  markUnread(cid: string, uid: string): void {
+    this.db
+      .prepare("INSERT INTO chat_reads(chat_id, user_id, ts, marked_unread) VALUES(?,?,0,1) ON CONFLICT(chat_id, user_id) DO UPDATE SET marked_unread = 1")
+      .run(cid, uid);
+  }
+  pinChat(cid: string, uid: string): void {
+    const already = this.db.prepare("SELECT 1 FROM chat_pins WHERE chat_id = ? AND user_id = ?").get(cid, uid);
+    if (already) return;
+    const count = (this.db.prepare("SELECT COUNT(*) AS n FROM chat_pins WHERE user_id = ?").get(uid) as any).n;
+    if (count >= MAX_PINS) throw new Error(`You can pin up to ${MAX_PINS} chats`);
+    this.db.prepare("INSERT INTO chat_pins(chat_id, user_id, ts) VALUES(?,?,?)").run(cid, uid, now());
+  }
+  unpinChat(cid: string, uid: string): void {
+    this.db.prepare("DELETE FROM chat_pins WHERE chat_id = ? AND user_id = ?").run(cid, uid);
   }
 
   // ---------------------------------------------------------------- messages
@@ -211,9 +389,246 @@ export class Services {
       .all(cid, before ?? Number.MAX_SAFE_INTEGER, limit) as any[];
     return rows.reverse().map(rowToMessage);
   }
+  messagesWithReactions(cid: string, viewerId: string, before?: number, limit = 100): Message[] {
+    const list = this.messages(cid, before, limit);
+    const byMsg = this.reactionsForMessages(
+      list.map((m) => m.id),
+      viewerId,
+    );
+    return list.map((m) => ({ ...m, reactions: byMsg.get(m.id) ?? [] }));
+  }
+  /** Load reactions for a page of messages in one query (no N+1). */
+  reactionsForMessages(messageIds: string[], viewerId: string): Map<string, ReactionSummary[]> {
+    const out = new Map<string, ReactionSummary[]>();
+    if (!messageIds.length) return out;
+    const placeholders = messageIds.map(() => "?").join(",");
+    const rows = this.db
+      .prepare(
+        `SELECT r.message_id, r.emoji, r.user_id, u.name
+         FROM reactions r
+         JOIN users u ON u.id = r.user_id
+         WHERE r.message_id IN (${placeholders})
+         ORDER BY r.ts ASC`,
+      )
+      .all(...messageIds) as { message_id: string; emoji: string; user_id: string; name: string }[];
+    const byMsg = new Map<string, Map<string, ReactionSummary>>();
+    for (const r of rows) {
+      let em = byMsg.get(r.message_id);
+      if (!em) {
+        em = new Map();
+        byMsg.set(r.message_id, em);
+      }
+      let entry = em.get(r.emoji);
+      if (!entry) {
+        entry = { emoji: r.emoji, count: 0, mine: false, names: [] };
+        em.set(r.emoji, entry);
+      }
+      entry.count++;
+      if (r.user_id === viewerId) entry.mine = true;
+      if (entry.names.length < 10) entry.names.push(r.name);
+    }
+    for (const [mid, em] of byMsg) out.set(mid, [...em.values()]);
+    return out;
+  }
+  addReaction(messageId: string, userId: string, emoji: string): ReactionSummary[] {
+    const m = this.message(messageId);
+    if (!m) return [];
+    this.db.prepare("INSERT OR IGNORE INTO reactions(message_id, user_id, emoji, ts) VALUES(?,?,?,?)").run(messageId, userId, emoji, now());
+    const reactions = this.reactionsForMessages([messageId], userId).get(messageId) ?? [];
+    this.bus.emitEvent({
+      type: "reaction",
+      chatId: m.chatId,
+      messageId,
+      emoji,
+      userId,
+      added: true,
+      reactions: reactions.map(({ emoji: e, count, names }) => ({ emoji: e, count, names })),
+    });
+    return reactions;
+  }
+  removeReaction(messageId: string, userId: string, emoji: string): ReactionSummary[] {
+    const m = this.message(messageId);
+    if (!m) return [];
+    this.db.prepare("DELETE FROM reactions WHERE message_id = ? AND user_id = ? AND emoji = ?").run(messageId, userId, emoji);
+    const reactions = this.reactionsForMessages([messageId], userId).get(messageId) ?? [];
+    this.bus.emitEvent({
+      type: "reaction",
+      chatId: m.chatId,
+      messageId,
+      emoji,
+      userId,
+      added: false,
+      reactions: reactions.map(({ emoji: e, count, names }) => ({ emoji: e, count, names })),
+    });
+    return reactions;
+  }
   message(mid: string): Message | undefined {
     const r = this.db.prepare("SELECT * FROM messages WHERE id = ?").get(mid);
     return r ? rowToMessage(r) : undefined;
+  }
+  messagesAround(cid: string, mid: string, limit = 30): Message[] {
+    const target = this.db.prepare("SELECT * FROM messages WHERE id = ? AND chat_id = ?").get(mid, cid) as any;
+    if (!target) return [];
+    const cap = Math.min(100, Math.max(1, limit));
+    const beforeCount = Math.floor((cap - 1) / 2);
+    const afterCount = cap - 1 - beforeCount;
+    const before = (
+      this.db.prepare("SELECT * FROM messages WHERE chat_id = ? AND ts < ? ORDER BY ts DESC LIMIT ?").all(cid, target.ts, beforeCount) as any[]
+    ).reverse();
+    const after = this.db.prepare("SELECT * FROM messages WHERE chat_id = ? AND ts > ? ORDER BY ts ASC LIMIT ?").all(cid, target.ts, afterCount) as any[];
+    return [...before, target, ...after].map(rowToMessage);
+  }
+  /**
+   * Multi-word, case-insensitive message search restricted to `chatIds`.
+   * Caps the scanned window so a broad query cannot stall SQLite synchronously.
+   */
+  searchMessages(opts: {
+    chatIds: string[];
+    query: string;
+    kinds?: Message["kind"][];
+    fromTs?: number;
+    toTs?: number;
+    authors?: { type: "user" | "agent"; id: string }[];
+    includeFiles?: boolean;
+    limit?: number;
+    scanCap?: number;
+  }): Message[] {
+    const terms = searchTerms(opts.query);
+    if (!opts.chatIds.length || !terms.length) return [];
+    const limit = Math.min(50, Math.max(1, opts.limit ?? 20));
+    const scanCap = Math.min(20_000, Math.max(limit, opts.scanCap ?? 5000));
+
+    const innerWhere: string[] = [`chat_id IN (${opts.chatIds.map(() => "?").join(",")})`];
+    const innerArgs: any[] = [...opts.chatIds];
+    if (opts.kinds?.length) {
+      innerWhere.push(`kind IN (${opts.kinds.map(() => "?").join(",")})`);
+      innerArgs.push(...opts.kinds);
+    }
+    if (opts.fromTs !== undefined) {
+      innerWhere.push("ts >= ?");
+      innerArgs.push(opts.fromTs);
+    }
+    if (opts.toTs !== undefined) {
+      innerWhere.push("ts <= ?");
+      innerArgs.push(opts.toTs);
+    }
+    if (opts.authors?.length) {
+      innerWhere.push(`(${opts.authors.map(() => "(author_type = ? AND author_id = ?)").join(" OR ")})`);
+      for (const a of opts.authors) innerArgs.push(a.type, a.id);
+    }
+
+    const outerWhere = opts.includeFiles
+      ? terms.map(() => "(LOWER(m.body) LIKE ? ESCAPE '\\' OR EXISTS (SELECT 1 FROM files f WHERE f.message_id = m.id AND LOWER(f.name) LIKE ? ESCAPE '\\'))")
+      : terms.map(() => "LOWER(m.body) LIKE ? ESCAPE '\\'");
+    const outerArgs = opts.includeFiles
+      ? terms.flatMap((w) => {
+          const pat = `%${escapeLike(w)}%`;
+          return [pat, pat];
+        })
+      : terms.map((w) => `%${escapeLike(w)}%`);
+
+    const sql = `SELECT * FROM (
+        SELECT * FROM messages WHERE ${innerWhere.join(" AND ")} ORDER BY ts DESC LIMIT ?
+      ) m WHERE ${outerWhere.join(" AND ")} ORDER BY m.ts DESC LIMIT ?`;
+    const rows = this.db.prepare(sql).all(...innerArgs, scanCap, ...outerArgs, limit) as any[];
+    return rows.map(rowToMessage);
+  }
+  authorName(authorType: "user" | "agent" | "system", authorId: string, meta?: Record<string, any>): string {
+    if (authorType === "agent") {
+      const a = this.db.prepare("SELECT name FROM agents WHERE id = ?").get(authorId) as { name: string } | undefined;
+      return a?.name ?? "Agent";
+    }
+    if (authorType === "user") {
+      if (meta?.displayName) return String(meta.displayName);
+      const u = this.db.prepare("SELECT name FROM users WHERE id = ?").get(authorId) as { name: string } | undefined;
+      return u?.name ?? "Someone";
+    }
+    return "CircleChat";
+  }
+  buildReplyMeta(chatId: string, replyToId: string): ReplyMeta | undefined {
+    const orig = this.message(replyToId);
+    if (!orig || orig.chatId !== chatId || orig.kind !== "text") return undefined;
+    const files: MessageFileMeta[] = Array.isArray(orig.meta?.files) ? orig.meta.files : [];
+    const fallback = files.length ? files.map((f) => f.name).join(", ") : "";
+    return {
+      id: orig.id,
+      authorType: orig.authorType,
+      authorId: orig.authorId,
+      authorName: this.authorName(orig.authorType, orig.authorId, orig.meta),
+      excerpt: plainExcerpt(orig.body || fallback, 140),
+    };
+  }
+
+  // ---------------------------------------------------------------- files
+  insertFile(f: {
+    id: string;
+    chatId: string;
+    messageId?: string;
+    uploaderType: "user" | "agent";
+    uploaderId: string;
+    name: string;
+    mime: string;
+    size: number;
+    width?: number;
+    height?: number;
+    sha256: string;
+    createdAt?: number;
+  }): FileRecord {
+    const ts = f.createdAt ?? now();
+    this.db
+      .prepare(
+        "INSERT INTO files(id, chat_id, message_id, uploader_type, uploader_id, name, mime, size, width, height, sha256, created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+      )
+      .run(f.id, f.chatId, f.messageId ?? "", f.uploaderType, f.uploaderId, f.name, f.mime, f.size, f.width ?? null, f.height ?? null, f.sha256, ts);
+    return this.file(f.id)!;
+  }
+  file(fid: string): FileRecord | undefined {
+    const r = this.db.prepare("SELECT * FROM files WHERE id = ?").get(fid);
+    return r ? rowToFile(r) : undefined;
+  }
+  filesForMessage(messageId: string): FileRecord[] {
+    if (!messageId) return [];
+    return (this.db.prepare("SELECT * FROM files WHERE message_id = ? ORDER BY created_at, rowid").all(messageId) as any[]).map(rowToFile);
+  }
+  /** Validate that every file id belongs to this user in this chat and has not been attached yet. */
+  validatePendingUserFiles(fileIds: unknown, chatId: string, userId: string): FileRecord[] {
+    if (!Array.isArray(fileIds)) throw new Error("files must be a list of file ids");
+    if (fileIds.length > MAX_FILES_PER_MESSAGE) throw new Error(`You can attach up to ${MAX_FILES_PER_MESSAGE} files per message`);
+    const seen = new Set<string>();
+    const out: FileRecord[] = [];
+    for (const raw of fileIds) {
+      if (typeof raw !== "string" || !raw.trim()) throw new Error("each file id must be a string");
+      if (seen.has(raw)) throw new Error("duplicate file id");
+      seen.add(raw);
+      const f = this.file(raw);
+      if (!f || f.chatId !== chatId || f.uploaderType !== "user" || f.uploaderId !== userId || f.messageId !== "") {
+        throw new Error("one or more files could not be attached");
+      }
+      out.push(f);
+    }
+    return out;
+  }
+  markFilesAttached(fileIds: string[], messageId: string): void {
+    const stmt = this.db.prepare("UPDATE files SET message_id = ? WHERE id = ? AND message_id = ''");
+    for (const fid of fileIds) stmt.run(messageId, fid);
+  }
+  /** Delete a chat along with all of its files on disk. */
+  deleteChat(chatId: string, dataDir: string): void {
+    const rows = this.db.prepare("SELECT id FROM files WHERE chat_id = ?").all(chatId) as { id: string }[];
+    this.db.prepare("DELETE FROM chats WHERE id = ?").run(chatId);
+    for (const r of rows) removeFileOnDisk(dataDir, r.id);
+  }
+  /** Remove uploaded files that were never attached to a message within maxAgeMs (default 24h). */
+  cleanupOrphanFiles(dataDir: string, maxAgeMs = ORPHAN_FILE_TTL_MS): number {
+    const cutoff = now() - maxAgeMs;
+    const rows = this.db.prepare("SELECT id FROM files WHERE message_id = '' AND created_at < ?").all(cutoff) as { id: string }[];
+    if (!rows.length) return 0;
+    const del = this.db.prepare("DELETE FROM files WHERE id = ? AND message_id = ''");
+    for (const r of rows) {
+      del.run(r.id);
+      removeFileOnDisk(dataDir, r.id);
+    }
+    return rows.length;
   }
   insertMessage(m: Omit<Message, "id" | "ts"> & { ts?: number }): Message {
     const msg: Message = { id: id("m_"), ts: m.ts ?? now(), ...m } as Message;
@@ -249,6 +664,7 @@ export class Services {
     meta?: Record<string, any>;
     hop?: number;
     goalId?: string;
+    attachFileIds?: string[];
   }): Message {
     const msg = this.insertMessage({
       chatId: input.chatId,
@@ -258,6 +674,7 @@ export class Services {
       body: input.body,
       meta: input.meta ?? {},
     });
+    if (input.attachFileIds?.length) this.markFilesAttached(input.attachFileIds, msg.id);
     if (input.authorType === "system" || (input.kind && input.kind !== "text")) return msg;
     const chat = this.chat(input.chatId);
     if (!chat) return msg;
@@ -266,6 +683,7 @@ export class Services {
     if (chat.kind === "dm" && input.authorType === "user") for (const a of agentsHere) targets.add(a.id);
     // a group with just one agent: that agent answers every message from a person, no @ needed
     if (chat.kind === "group" && input.authorType === "user" && agentsHere.length === 1) targets.add(agentsHere[0].id);
+    const replyTo = input.meta?.replyTo as ReplyMeta | undefined;
     const named = mentions(input.body);
     // @all (or @everyone, @agents, @here) from a person: every agent in the chat answers.
     // Agents can't use it, so they can't start a pile-on.
@@ -273,6 +691,11 @@ export class Services {
     for (const h of named) {
       const a = agentsHere.find((x) => x.handle === h);
       if (a && !(input.authorType === "agent" && a.id === input.authorId)) targets.add(a.id);
+    }
+    // A person's reply to an agent's message goes to that agent, unless they @mentioned someone else.
+    if (!targets.size && !named.length && input.authorType === "user" && replyTo?.authorType === "agent") {
+      const a = agentsHere.find((x) => x.id === replyTo.authorId);
+      if (a) targets.add(a.id);
     }
     // A group with several agents and no @: the agent that spoke last carries on the conversation.
     // A message that @mentions only people (or anyone who isn't an agent here) is for them, not an agent.
@@ -285,13 +708,14 @@ export class Services {
     }
     const hop = input.authorType === "agent" ? (input.hop ?? 0) + 1 : 0;
     const goalId = input.goalId || (input.authorType === "user" ? msg.id : "");
+    const deliveryText = replyTo ? `In reply to ${replyTo.authorName}: "${replyTo.excerpt}"\n${input.body}` : input.body;
     for (const t of targets)
       this.deliver({
         agentId: t,
         chatId: input.chatId,
         fromType: input.authorType,
         fromId: input.authorId,
-        text: input.body,
+        text: deliveryText,
         hop,
         goalId: goalId || msg.id,
         sourceMessageId: msg.id,
@@ -326,9 +750,9 @@ export class Services {
     try {
       this.db
         .prepare(
-          "INSERT INTO deliveries(id, agent_id, chat_id, from_type, from_id, text, hop, goal_id, state, idem, created_at, updated_at) VALUES(?,?,?,?,?,?,?,?, 'queued', ?, ?, ?)",
+          "INSERT INTO deliveries(id, agent_id, chat_id, from_type, from_id, text, hop, goal_id, source_message_id, state, idem, created_at, updated_at) VALUES(?,?,?,?,?,?,?,?,?, 'queued', ?, ?, ?)",
         )
-        .run(did, d.agentId, d.chatId, d.fromType, d.fromId, d.text, d.hop, d.goalId, d.idem ?? null, now(), now());
+        .run(did, d.agentId, d.chatId, d.fromType, d.fromId, d.text, d.hop, d.goalId, d.sourceMessageId ?? "", d.idem ?? null, now(), now());
     } catch (e) {
       if (String((e as Error).message).includes("UNIQUE")) return null; // idempotent re-delivery
       throw e;
@@ -449,33 +873,62 @@ export class Services {
   }
 
   // ---------------------------------------------------------------- tasks
-  createTask(t: { chatId: string; title: string; assigneeType?: string; assigneeId?: string; status?: string; planId?: string; createdBy: string }): any {
+  createTask(t: {
+    chatId: string;
+    title: string;
+    assigneeType?: string;
+    assigneeId?: string;
+    status?: string;
+    planId?: string;
+    description?: string;
+    priority?: string;
+    createdBy: string;
+  }): any {
+    const priority = t.priority ?? "";
+    if (!isValidPriority(priority)) throw new Error("priority must be low, medium, high or urgent");
+    const description = typeof t.description === "string" ? t.description.slice(0, 10_000) : "";
     const tid = id("t_");
     this.db
       .prepare(
-        "INSERT INTO tasks(id, chat_id, title, assignee_type, assignee_id, status, plan_id, created_by, created_at, updated_at) VALUES(?,?,?,?,?,?,?,?,?,?)",
+        "INSERT INTO tasks(id, chat_id, title, assignee_type, assignee_id, status, plan_id, description, priority, created_by, created_at, updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
       )
-      .run(tid, t.chatId, t.title.slice(0, 500), t.assigneeType ?? "", t.assigneeId ?? "", t.status ?? "todo", t.planId ?? "", t.createdBy, now(), now());
+      .run(
+        tid,
+        t.chatId,
+        t.title.slice(0, 500),
+        t.assigneeType ?? "",
+        t.assigneeId ?? "",
+        t.status ?? "todo",
+        t.planId ?? "",
+        description,
+        priority,
+        t.createdBy,
+        now(),
+        now(),
+      );
     const task = this.task(tid);
     this.bus.emitEvent({ type: "task", chatId: t.chatId, task });
     return task;
   }
   task(tid: string): any {
     const r = this.db.prepare("SELECT * FROM tasks WHERE id = ?").get(tid) as any;
-    return (
-      r && {
-        id: r.id,
-        chatId: r.chat_id,
-        title: r.title,
-        assigneeType: r.assignee_type,
-        assigneeId: r.assignee_id,
-        status: r.status,
-        planId: r.plan_id,
-        createdBy: r.created_by,
-        createdAt: r.created_at,
-        updatedAt: r.updated_at,
-      }
-    );
+    if (!r) return undefined;
+    const commentCount = (this.db.prepare("SELECT COUNT(*) AS n FROM task_comments WHERE task_id = ?").get(r.id) as any).n;
+    return {
+      id: r.id,
+      chatId: r.chat_id,
+      title: r.title,
+      description: r.description ?? "",
+      priority: (r.priority ?? "") as TaskPriority,
+      assigneeType: r.assignee_type,
+      assigneeId: r.assignee_id,
+      status: r.status,
+      planId: r.plan_id,
+      createdBy: r.created_by,
+      createdAt: r.created_at,
+      updatedAt: r.updated_at,
+      commentCount,
+    };
   }
   tasks(chatId?: string): any[] {
     const rows = chatId
@@ -483,16 +936,100 @@ export class Services {
       : this.db.prepare("SELECT id FROM tasks ORDER BY created_at").all();
     return (rows as any[]).map((r) => this.task(r.id));
   }
-  updateTask(tid: string, patch: { status?: string; title?: string; assigneeType?: string; assigneeId?: string }): any {
+  updateTask(tid: string, patch: { status?: string; title?: string; assigneeType?: string; assigneeId?: string; description?: string; priority?: string }): any {
     const t = this.task(tid);
     if (!t) throw new Error("no such task");
+    if (patch.status !== undefined && !(TASK_STATUSES as readonly string[]).includes(patch.status)) throw new Error("bad status");
+    if (patch.priority !== undefined && !isValidPriority(patch.priority)) throw new Error("priority must be low, medium, high or urgent");
+    const nextTitle = typeof patch.title === "string" && patch.title.trim() ? patch.title.trim().slice(0, 500) : t.title;
+    const nextDesc = patch.description !== undefined ? String(patch.description).slice(0, 10_000) : t.description;
+    const nextPriority = patch.priority !== undefined ? patch.priority : t.priority;
     this.db
-      .prepare("UPDATE tasks SET status = ?, title = ?, assignee_type = ?, assignee_id = ?, updated_at = ? WHERE id = ?")
-      .run(patch.status ?? t.status, patch.title ?? t.title, patch.assigneeType ?? t.assigneeType, patch.assigneeId ?? t.assigneeId, now(), tid);
+      .prepare("UPDATE tasks SET status = ?, title = ?, assignee_type = ?, assignee_id = ?, description = ?, priority = ?, updated_at = ? WHERE id = ?")
+      .run(
+        patch.status ?? t.status,
+        nextTitle,
+        patch.assigneeType ?? t.assigneeType,
+        patch.assigneeId ?? t.assigneeId,
+        nextDesc,
+        nextPriority,
+        now(),
+        tid,
+      );
     const task = this.task(tid);
     this.bus.emitEvent({ type: "task", chatId: task.chatId, task });
     if (t.planId) this.refreshPlanCard(t.planId);
     return task;
+  }
+  taskComment(cid: string): any {
+    const r = this.db.prepare("SELECT * FROM task_comments WHERE id = ?").get(cid) as any;
+    return (
+      r && {
+        id: r.id,
+        taskId: r.task_id,
+        authorType: r.author_type as "user" | "agent",
+        authorId: r.author_id,
+        body: r.body,
+        ts: r.ts,
+      }
+    );
+  }
+  taskComments(taskId: string): any[] {
+    const rows = this.db.prepare("SELECT * FROM task_comments WHERE task_id = ? ORDER BY ts ASC, rowid ASC").all(taskId) as any[];
+    return rows.map((r) => ({
+      id: r.id,
+      taskId: r.task_id,
+      authorType: r.author_type as "user" | "agent",
+      authorId: r.author_id,
+      body: r.body,
+      ts: r.ts,
+    }));
+  }
+  addTaskComment(input: { taskId: string; authorType: "user" | "agent"; authorId: string; body: string }): any {
+    const t = this.task(input.taskId);
+    if (!t) throw new Error("no such task");
+    const body = String(input.body ?? "").trim().slice(0, 4000);
+    if (!body) throw new Error("comment is required");
+    const cid = id("tc_");
+    let ts = now();
+    const last = this.db.prepare("SELECT MAX(ts) AS t FROM task_comments WHERE task_id = ?").get(t.id) as any;
+    if (last?.t && ts <= last.t) ts = last.t + 1;
+    this.db
+      .prepare("INSERT INTO task_comments(id, task_id, author_type, author_id, body, ts) VALUES(?,?,?,?,?,?)")
+      .run(cid, t.id, input.authorType, input.authorId, body, ts);
+    const comment = this.taskComment(cid);
+    const updated = this.task(t.id);
+    this.bus.emitEvent({ type: "task_comment", chatId: t.chatId, taskId: t.id, comment });
+    this.bus.emitEvent({ type: "task", chatId: t.chatId, task: updated });
+    if (t.planId) this.refreshPlanCard(t.planId);
+    // Wake the assigned agent only when a person @mentions them on their task.
+    if (input.authorType === "user" && t.assigneeType === "agent" && t.assigneeId) {
+      const ag = this.agent(t.assigneeId);
+      if (ag && this.isMember(t.chatId, "agent", ag.id) && mentions(body).includes(ag.handle)) {
+        this.deliver({
+          agentId: ag.id,
+          chatId: t.chatId,
+          fromType: "user",
+          fromId: input.authorId,
+          text: `Comment on task "${t.title}" (${t.id}):\n${body}`,
+          hop: 0,
+          goalId: cid,
+        });
+      }
+    }
+    return comment;
+  }
+  deleteTaskComment(cid: string): void {
+    const cm = this.taskComment(cid);
+    if (!cm) throw new Error("no such comment");
+    const t = this.task(cm.taskId);
+    this.db.prepare("DELETE FROM task_comments WHERE id = ?").run(cid);
+    if (t) {
+      const updated = this.task(t.id);
+      this.bus.emitEvent({ type: "task_comment", chatId: t.chatId, taskId: t.id, commentId: cid, deleted: true });
+      this.bus.emitEvent({ type: "task", chatId: t.chatId, task: updated });
+      if (t.planId) this.refreshPlanCard(t.planId);
+    }
   }
   /** Plan cards in chat mirror their tasks. */
   refreshPlanCard(planId: string): void {
@@ -535,8 +1072,65 @@ export function mentions(text: string): string[] {
   return [...out];
 }
 
+export function plainExcerpt(text: string, max = 140): string {
+  const plain =
+    text
+      .replace(/```[^\n]*\n?([\s\S]*?)(```|$)/g, " $1 ")
+      .replace(/!?\[([^\]]*)\]\([^)]*\)/g, "$1")
+      .replace(/^\s{0,3}(#{1,6}|>|[-*+]|\d+[.)])\s+/gm, "")
+      .replace(/(\*\*|__|\*|_|~~|`)(?=\S)([^\n]*?\S)\1/g, "$2")
+      .replace(/^\s*\|?[-:| ]+\|?\s*$/gm, " ")
+      .replace(/\|/g, " ")
+      .replace(/\s+/g, " ")
+      .trim() || text.replace(/\s+/g, " ").trim();
+  if (plain.length <= max) return plain;
+  const cut = plain.slice(0, max - 1);
+  const sp = cut.lastIndexOf(" ");
+  return (sp > max * 0.6 ? cut.slice(0, sp) : cut).trimEnd() + "…";
+}
+
 export function looksSecret(text: string): boolean {
   return /(gh[pousr]_[A-Za-z0-9]{20,}|sk-[A-Za-z0-9_-]{16,}|xox[abpr]-|AKIA[0-9A-Z]{16}|-----BEGIN [A-Z ]*PRIVATE KEY-----|\bpassword\s*[:=]\s*\S{4,})/i.test(
     text,
   );
+}
+
+/** Escape SQLite LIKE wildcards using backslash as the escape character. */
+export function escapeLike(s: string): string {
+  return s.replace(/[\\%_]/g, "\\$&");
+}
+
+/** Split a search query into unique lower-cased words (capped at 200 chars, 12 words). */
+export function searchTerms(query: string): string[] {
+  const clean = query.trim().slice(0, 200);
+  if (!clean) return [];
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const part of clean.split(/\s+/)) {
+    const w = part.toLowerCase();
+    if (!w || seen.has(w)) continue;
+    seen.add(w);
+    out.push(w);
+    if (out.length >= 12) break;
+  }
+  return out;
+}
+
+/** Build a ~240-character single-line snippet centered around the first matching word. */
+export function snippetAround(body: string, terms: string[], maxLen = 240): string {
+  const flat = body.replace(/\s+/g, " ").trim();
+  if (flat.length <= maxLen) return flat;
+  const lower = flat.toLowerCase();
+  let hit = -1;
+  for (const t of terms) {
+    const idx = lower.indexOf(t.toLowerCase());
+    if (idx >= 0 && (hit < 0 || idx < hit)) hit = idx;
+  }
+  if (hit < 0) return flat.slice(0, maxLen - 3).trimEnd() + "...";
+  let start = Math.max(0, hit - Math.floor(maxLen / 3));
+  let end = Math.min(flat.length, start + maxLen);
+  if (end - start < maxLen) start = Math.max(0, end - maxLen);
+  const prefix = start > 0 ? "..." : "";
+  const suffix = end < flat.length ? "..." : "";
+  return prefix + flat.slice(start, end).trim() + suffix;
 }

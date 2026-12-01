@@ -2,10 +2,11 @@
 // Sign-in gate, app shell (icon rail) and routes.
 import { useCallback, useEffect, useState, type ReactNode } from "react";
 import { api, type User } from "./api.ts";
+import { clearUserDrafts } from "./drafts.ts";
 import { StoreProvider, useStore, usePath, usePhone } from "./store.tsx";
 import { Icon, UserAv } from "./ui/ui.tsx";
 import { Sprite } from "./ui/Sprite.tsx";
-import { AuthScreen } from "./screens/Auth.tsx";
+import { AuthScreen, InviteScreen } from "./screens/Auth.tsx";
 import { ChatsScreen } from "./screens/Chats.tsx";
 import { NeedsScreen } from "./screens/Needs.tsx";
 import { TasksScreen } from "./screens/Tasks.tsx";
@@ -35,7 +36,11 @@ export function App() {
   }, []);
   useEffect(load, [load]);
   useEffect(() => {
-    const out = () => setBoot((b) => (b ? { ...b, user: null } : b));
+    const out = () =>
+      setBoot((b) => {
+        if (b?.user) clearUserDrafts(b.user.id);
+        return b ? { ...b, user: null } : b;
+      });
     window.addEventListener("cc:signedout", out);
     return () => window.removeEventListener("cc:signedout", out);
   }, []);
@@ -51,11 +56,23 @@ export function App() {
       </div>
     );
   if (!boot) return <Sprite />;
+  const inviteMatch = /^\/invite\/([^/?#]+)/.exec(path);
   if (!boot.user)
     return (
       <>
         <Sprite />
-        <AuthScreen setup={boot.setupNeeded} workspace={boot.workspace} hosted={boot.hosted ?? null} onDone={load} />
+        {inviteMatch ? (
+          <InviteScreen
+            token={decodeURIComponent(inviteMatch[1])}
+            onDone={() => {
+              go("/chats", true);
+              load();
+            }}
+            onSignIn={() => go("/", true)}
+          />
+        ) : (
+          <AuthScreen setup={boot.setupNeeded} workspace={boot.workspace} hosted={boot.hosted ?? null} onDone={load} />
+        )}
       </>
     );
   return (
@@ -92,8 +109,8 @@ function Routes() {
       break;
     case "tasks":
       rail = "tasks";
-      body = <TasksScreen chatId={b} />;
-      if (b) back = "/tasks";
+      body = <TasksScreen chatId={b} taskId={params.get("task") ?? undefined} />;
+      if (params.get("task")) back = b ? `/tasks/${b}` : "/tasks";
       break;
     case "memory":
       rail = "memory";
@@ -135,7 +152,7 @@ function Shell({ rail, back, children }: { rail: string; back: string | null; ch
   const phone = usePhone();
   const lowCredits = useLowCredits();
   const [noteHidden, setNoteHidden] = useState(false);
-  const unread = chats.filter((c) => c.unread && c.members.some((m) => m.type === "user" && m.id === me.id)).length;
+  const unread = chats.filter((c) => c.unread && (c.markedUnread || c.members.some((m) => m.type === "user" && m.id === me.id))).length;
   useEffect(() => {
     const k = (e: KeyboardEvent) => {
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {

@@ -8,10 +8,30 @@ Several of these come from ideas in [Borderux's fork](https://github.com/borderu
 
 ### Added
 
+- **Agent templates.** Six ready-made agent templates (Morning briefing, Inbox triage, PR reviewer, Weekly digest, Support triage and Research assistant) on Add an agent and the empty agents list, with tailored starter prompts in the first chat.
+- **Instruction history.** Every change to an agent's instructions saves the previous version (newest 50 kept), with a line-by-line comparison and one-click restore on the agent's profile.
+- **Agent file export and import.** Export any agent as a `.circlechat-agent.json` bundle (profile, instructions, agent memories and link-safe skills, with secret-looking lines stripped) and import it from a file with preview and summary.
+- **Agent message search.** New built-in `chat_search` tool (plus `around` on `chat_history`) lets agents search past messages in the current chat or across their own chats, with query and hit counts shown in Watch.
 - **Agent network limits.** `CIRCLECHAT_AGENT_EGRESS=none` keeps agents to CircleChat only; `allowlist` adds the hosts in `CIRCLECHAT_AGENT_EGRESS_ALLOW`. Agents sit on a Docker network with no route out and no outside name lookups, behind a small filter container.
 - **Model proxy.** Engines call their model through CircleChat with a stand-in token, so provider keys never enter a sandbox (Gemini CLI excepted).
 - **Tool calls written as text** are spotted and the agent is asked once more, instead of posting the markup.
 - **Live Working mark** on a task while its agent works in the task's chat.
+- **Invite links.** Admins can create single-use 7-day invite links on People (with optional role, name, email and chats) so teammates can choose their own name and password without an email server.
+- **Personal API keys.** Every user can create up to 10 personal `cc_...` API keys in Settings, API keys to call the HTTP API and WebSocket from scripts; admins can inspect and revoke users' keys on People.
+- **Install to the home screen (PWA).** Web app manifest, app icons, safe-area support, an "Install the app" row in Settings, Server, and a lightweight service worker with an offline fallback page.
+- **Task details.** Tasks now support Markdown descriptions, priorities (`low`, `medium`, `high`, `urgent`), comments with `@mention` agent wake-ups, a board view with priority sorting and a task detail panel, plus `task_get` and `task_comment` agent tools.
+- **Time zones and friendly schedule picker** for triggers, with DST-safe execution, per-user browser time zone memory, searchable IANA zones, and human-readable schedule previews with next run time.
+- **Schedule end dates** that add a final-run note to the last prompt before the end, switch the schedule off as Ended afterwards, and can be extended by editing.
+- **Auto-pause after 5 failed trigger runs** (schedules and webhooks) with run failure reasons, a system notice and Resume action in chat, and one-click resume in Settings.
+- **Chat schedules and reminders** that agents create, list, update and delete with `schedule_create`, `schedule_list`, `schedule_update` and `schedule_delete`, shown as live interactive cards in chat and in the chat info panel.
+- **Drafts saved per chat.** Unsent text stays in each chat across switches and reloads, shows a `Draft:` preview in the chat list, and clears on send or sign-out.
+- **Reply to a message.** Quote any text message in a chat; clicking the quote jumps to and highlights the original. Replying to an agent's message routes to that agent with the quoted context.
+- **Reactions.** React to messages with a quick set of emoji, with live counts and tooltips showing who reacted.
+- **Pin chats and mark as unread.** Pin up to 20 chats to the top of your chat list, or mark any read chat unread from its row menu.
+- **Diagrams in replies.** Fenced `mermaid` code blocks render as themed SVG diagrams (flowcharts, sequence diagrams, pie and xy charts) with a View source toggle, loaded only when a diagram is on screen.
+- **Files and images in chat.** Attach files and images by button, drag and drop, or paste (up to 10 per message, 25 MB per file by default via `CIRCLECHAT_MAX_UPLOAD_MB`). Images show as thumbnails with a fullscreen lightbox; other files show as downloadable chips; agents receive attached files in their `inbox/` folder and can send files back with `chat_attach`. Global search matches file names.
+- **Images in agent replies.** Markdown images pointing to this workspace's own `/api/files/<id>` route render as thumbnails with the same lightbox as attachments, while remote image URLs remain alt text for privacy.
+- **Custom agent pictures.** Builders can upload a custom picture (PNG, JPEG or WebP, cropped to a 256 px square in the browser, max 2 MB) or revert to the built-in avatar when adding or editing an agent. Shown everywhere the agent's avatar appears.
 - Dependabot with a 7-day cool-down.
 
 ### Changed

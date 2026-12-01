@@ -5,14 +5,18 @@ import { EventEmitter } from "node:events";
 export type BusEvent =
   | { type: "message"; chatId: string; message: unknown }
   | { type: "message_updated"; chatId: string; message: unknown }
+  | { type: "reaction"; chatId: string; messageId: string; emoji: string; userId: string; added: boolean; reactions: { emoji: string; count: number; names: string[] }[] }
   | { type: "agent_status"; agentId: string; status: AgentStatus }
   | { type: "agent_activity"; agentId: string; chatId: string; entry: ActivityEntry; append?: boolean }
   | { type: "typing"; chatId: string; agentId: string; on: boolean }
   | { type: "approval"; approval: unknown }
   | { type: "task"; chatId: string; task: unknown }
+  | { type: "task_comment"; chatId: string; taskId: string; comment?: unknown; commentId?: string; deleted?: boolean }
   | { type: "memory"; memory: unknown }
   | { type: "chat"; chat: unknown }
-  | { type: "delivery"; delivery: unknown };
+  | { type: "delivery"; delivery: unknown }
+  | { type: "trigger"; chatId: string; trigger: unknown }
+  | { type: "trigger_deleted"; chatId: string; triggerId: string };
 
 export type AgentState = "stopped" | "starting" | "idle" | "working" | "waiting_approval" | "crashed" | "sleeping" | "budget";
 export interface AgentStatus {
@@ -28,6 +32,7 @@ export interface ActivityEntry {
   ts: number;
   kind: "message" | "thought" | "tool" | "plan" | "usage" | "lifecycle" | "error" | "stderr" | "prompt";
   text: string;
+  detail?: string;
   status?: string;
   toolCallId?: string;
   toolKind?: string;

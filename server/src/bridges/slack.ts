@@ -63,7 +63,12 @@ export class SlackBridge {
       const m: any = e.message;
       if (m.meta?.source === "slack" || m.kind === "approval") return;
       const name = m.authorType === "agent" ? this.agentName(m.authorId) : m.authorType === "system" ? "CircleChat" : (m.meta?.displayName ?? "CircleChat");
-      void this.api("chat.postMessage", { channel: this.cfg.channel, text: m.body, username: name, unfurl_links: false }).catch(() => {});
+      const rt = m.meta?.replyTo;
+      const files: { name: string }[] = Array.isArray(m.meta?.files) ? m.meta.files : [];
+      const bodyParts = [rt ? `> ${rt.authorName}: ${rt.excerpt}\n${m.body}` : m.body, ...files.map((f) => `[file: ${f.name}]`)].filter((p) => p && p.trim());
+      const text = bodyParts.join("\n");
+      if (!text) return;
+      void this.api("chat.postMessage", { channel: this.cfg.channel, text, username: name, unfurl_links: false }).catch(() => {});
     });
     await this.connect();
   }

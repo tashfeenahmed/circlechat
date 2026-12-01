@@ -2,18 +2,37 @@
 // JSON API used by the web and desktop apps.
 import { Hono, type Context } from "hono";
 import { getCookie, setCookie, deleteCookie } from "hono/cookie";
-import { readFileSync, existsSync } from "node:fs";
+import { readFileSync, existsSync, statSync, createReadStream } from "node:fs";
+import { Readable } from "node:stream";
 import { join } from "node:path";
 import type { App } from "./app.ts";
-import { now, getSetting, setSetting, json } from "./db.ts";
-import { id, token, hashPassword, verifyPassword } from "./crypto.ts";
+import { now, getSetting, setSetting, json, type DB } from "./db.ts";
+import { id, token, hashPassword, verifyPassword, sha256 } from "./crypto.ts";
 import { verifyChain } from "./toollog.ts";
 import { ENGINES, agentDirs } from "./agents/engines.ts";
-import { inspectAgentFolder, copySkills } from "./importer.ts";
+import { inspectAgentFolder, copySkills, readAgentSkills, writeAgentSkills, validateSkillPath, stripSecretLines, MAX_IMPORT_FILE_BYTES, MAX_IMPORT_MEMORIES, MAX_SKILL_FILES, MAX_SKILL_FILE_BYTES } from "./importer.ts";
 import { slug } from "./gateway.ts";
-import { MENTION_ALL } from "./services.ts";
+import { MENTION_ALL, looksSecret, isValidPriority, REACTION_SET, toMessageFileMeta } from "./services.ts";
+import {
+  INLINE_IMAGE_MIMES,
+  MAX_AVATAR_BYTES,
+  FileTooLargeError,
+  avatarDiskPath,
+  cleanFileName,
+  contentDisposition,
+  fileDiskPath,
+  maxUploadBytes,
+  parseAvatarField,
+  removeAgentAvatar,
+  removeFileOnDisk,
+  saveAgentAvatar,
+  saveStreamToFile,
+  sniffFile,
+} from "./files.ts";
 import { APP_CATALOG, preset, presetConfig, checkPreset } from "./apps.ts";
-import { requestIsHttps, exportWorkspace, eraseWorkspace, hosting, useSsoToken, hostingFetch } from "./hosting.ts";
+import { AGENT_TEMPLATES, templateById } from "./templates.ts";
+import { requestIsHttps, requestOrigin, exportWorkspace, eraseWorkspace, hosting, useSsoToken, hostingFetch } from "./hosting.ts";
+import { describeTriggerSchedule, isValidTimeZone, nextTriggerRunAt } from "./triggers.ts";
 
 type Role = "owner" | "admin" | "builder" | "member";
 interface User {
@@ -21,8 +40,21 @@ interface User {
   email: string;
   name: string;
   role: Role;
+  tz: string;
 }
-type Env = { Variables: { user: User } };
+type Env = { Variables: { user: User; authKind: "session" | "key" } };
+
+/** Authenticate a personal API key (cc_...) and record last_used_at at most once per minute. */
+export function authenticateApiKey(db: DB, raw: string): { userId: string; keyId: string } | undefined {
+  if (!raw.startsWith("cc_") || raw.length > 200) return undefined;
+  const row = db.prepare("SELECT id, user_id, last_used_at FROM api_keys WHERE key_hash = ? AND revoked_at IS NULL").get(sha256(raw)) as any;
+  if (!row) return undefined;
+  const t = now();
+  if (!row.last_used_at || t - row.last_used_at >= 60_000) {
+    db.prepare("UPDATE api_keys SET last_used_at = ? WHERE id = ?").run(t, row.id);
+  }
+  return { userId: row.user_id, keyId: row.id };
+}
 
 const STYLES = ["classic", "twin", "curly", "spring", "heart", "leafy", "bulb", "trio", "stubby", "halo", "nightlight", "huggy", "feelers"];
 const COLOURS = ["coral", "peach", "butter", "mint", "green", "sky", "lilac", "pink", "cloud", "midnight"];
@@ -77,6 +109,7 @@ export class FailureLimiter {
 
 export function buildApi(app: App): Hono<Env> {
   const loginLimiter = new FailureLimiter({ ip: 20, acct: 10 });
+  const inviteLimiter = new FailureLimiter({ ip: 20 });
   const { db, svc, gateway } = app;
   const api = new Hono<Env>();
 
@@ -87,13 +120,32 @@ export function buildApi(app: App): Hono<Env> {
   });
 
   // ---------------------------------------------------------------- auth
-  const userById = (uid: string): User | undefined => db.prepare("SELECT id, email, name, role FROM users WHERE id = ?").get(uid) as any;
-  const sessionUser = (c: Context): User | undefined => {
-    const t = getCookie(c, "cc_session") ?? c.req.header("authorization")?.replace(/^Bearer\s+/i, "");
-    if (!t) return undefined;
-    const s = db.prepare("SELECT user_id, expires_at FROM sessions WHERE token = ?").get(t) as any;
+  const userById = (uid: string): User | undefined => db.prepare("SELECT id, email, name, role, tz FROM users WHERE id = ?").get(uid) as any;
+  const authUser = (c: Context): { user: User; kind: "session" | "key" } | undefined => {
+    const cookieTok = getCookie(c, "cc_session");
+    if (cookieTok) {
+      const s = db.prepare("SELECT user_id, expires_at FROM sessions WHERE token = ?").get(cookieTok) as any;
+      if (s && s.expires_at >= now()) {
+        const u = userById(s.user_id);
+        if (u) return { user: u, kind: "session" };
+      }
+    }
+    const auth = c.req.header("authorization");
+    const bearer = auth && /^Bearer\s+/i.test(auth) ? auth.replace(/^Bearer\s+/i, "").trim() : "";
+    if (!bearer) return undefined;
+    if (bearer.startsWith("cc_")) {
+      const k = authenticateApiKey(db, bearer);
+      if (!k) return undefined;
+      const u = userById(k.userId);
+      return u ? { user: u, kind: "key" } : undefined;
+    }
+    const s = db.prepare("SELECT user_id, expires_at FROM sessions WHERE token = ?").get(bearer) as any;
     if (!s || s.expires_at < now()) return undefined;
-    return userById(s.user_id);
+    const u = userById(s.user_id);
+    return u ? { user: u, kind: "session" } : undefined;
+  };
+  const requireSession = (c: Context<Env>) => {
+    if (c.get("authKind") !== "session") throw new HttpError(403, "API keys can't do that. Sign in with a browser session.");
   };
   const isHttps = (c: Context) => requestIsHttps(c.req.url, (n) => c.req.header(n), !!app.cfg.trustProxy);
   const login = (c: Context, uid: string) => {
@@ -112,7 +164,7 @@ export function buildApi(app: App): Hono<Env> {
 
   api.get("/api/state", (c) => {
     const users = (db.prepare("SELECT COUNT(*) AS n FROM users").get() as any).n;
-    const u = sessionUser(c);
+    const u = authUser(c)?.user;
     const h = hosting(app);
     return c.json({
       setupNeeded: users === 0,
@@ -145,6 +197,7 @@ export function buildApi(app: App): Hono<Env> {
 
   // Hosted: the control plane's "Open workspace" lands here with a one-time token.
   api.get("/sso", (c) => {
+    if (/^Bearer\s+cc_/i.test(c.req.header("authorization") ?? "")) throw new HttpError(403, "API keys can't use /sso");
     const r = useSsoToken(app, c.req.query("token") ?? "");
     if ("error" in r) {
       console.warn(`[sso] refused: ${r.error}`);
@@ -185,11 +238,92 @@ export function buildApi(app: App): Hono<Env> {
     return c.json({ ok: true });
   });
 
-  // everything below needs a session
+  // Public invite routes: rate-limited per IP and return a single generic 404 for any dead token.
+  const INVITE_DEAD = "This invite link is no longer valid.";
+  const lookupInvite = (c: Context) => {
+    const ipKey = `ip:${clientIp(c)}`;
+    const wait = inviteLimiter.blocked([ipKey]);
+    if (wait) throw new HttpError(429, `Too many tries. Wait ${Math.ceil(wait / 60_000)} minutes and try again.`);
+    const raw = c.req.param("token") ?? "";
+    if (!raw || raw.length > 200) {
+      inviteLimiter.fail([ipKey]);
+      throw new HttpError(404, INVITE_DEAD);
+    }
+    const row = db.prepare("SELECT * FROM invites WHERE token_hash = ?").get(sha256(raw)) as any;
+    if (!row || row.used_at || row.revoked_at || row.expires_at <= now()) {
+      inviteLimiter.fail([ipKey]);
+      throw new HttpError(404, INVITE_DEAD);
+    }
+    return { row, ipKey };
+  };
+  api.get("/api/invites/accept/:token", (c) => {
+    const { row } = lookupInvite(c);
+    const inviter = row.created_by ? userById(row.created_by) : undefined;
+    const out: Record<string, unknown> = {
+      workspace: getSetting(db, "workspace_name") ?? "",
+      invitedBy: inviter?.name ?? "",
+      role: row.role,
+    };
+    if (row.name) out.name = row.name;
+    if (row.email) out.email = row.email;
+    return c.json(out);
+  });
+  api.post("/api/invites/accept/:token", async (c) => {
+    const { row, ipKey } = lookupInvite(c);
+    const b = await c.req.json();
+    const name = String(need(b.name, "name")).slice(0, 60);
+    const email = String(need(b.email, "email")).toLowerCase().slice(0, 120);
+    if (!/^[^@\s]+@[^@\s]+$/.test(email)) throw bad("that email doesn't look right");
+    if (row.email && email !== row.email) throw bad("This invite is for a different email address");
+    const pw = String(b.password ?? "");
+    if (pw.length < 8) throw bad("password needs at least 8 characters");
+    const passHash = hashPassword(pw);
+    const uid = id("u_");
+    const ts = now();
+    const chatIds = json<string[]>(row.chats, []);
+    const joined: string[] = [];
+    db.exec("BEGIN IMMEDIATE");
+    try {
+      const claimed = db
+        .prepare("UPDATE invites SET used_at = ?, used_by = ? WHERE id = ? AND used_at IS NULL AND revoked_at IS NULL AND expires_at > ?")
+        .run(ts, uid, row.id, ts);
+      if (claimed.changes !== 1) {
+        db.exec("ROLLBACK");
+        inviteLimiter.fail([ipKey]);
+        throw new HttpError(404, INVITE_DEAD);
+      }
+      try {
+        db.prepare("INSERT INTO users(id, email, name, pass_hash, role, created_at) VALUES(?,?,?,?,?,?)").run(uid, email, name, passHash, row.role, ts);
+      } catch {
+        db.exec("ROLLBACK");
+        throw bad("someone with that email already exists");
+      }
+      const addMem = db.prepare("INSERT OR IGNORE INTO chat_members(chat_id, member_type, member_id) VALUES(?, 'user', ?)");
+      for (const cid of chatIds) {
+        const ch = svc.chat(cid);
+        if (ch && ch.kind !== "dm") {
+          addMem.run(cid, uid);
+          joined.push(cid);
+        }
+      }
+      db.exec("COMMIT");
+    } catch (e) {
+      try {
+        db.exec("ROLLBACK");
+      } catch {}
+      throw e;
+    }
+    for (const cid of joined) app.bus.emitEvent({ type: "chat", chat: svc.chat(cid) });
+    login(c, uid);
+    return c.json({ user: userById(uid) });
+  });
+
+  // everything below needs a session or personal API key
   api.use("/api/*", async (c, next) => {
-    const u = sessionUser(c);
-    if (!u) throw new HttpError(401, "Please sign in");
-    c.set("user", u);
+    const a = authUser(c);
+    if (!a) throw new HttpError(401, "Please sign in");
+    c.set("user", a.user);
+    c.set("authKind", a.kind);
     await next();
   });
 
@@ -198,7 +332,13 @@ export function buildApi(app: App): Hono<Env> {
     const u = c.get("user");
     const b = await c.req.json();
     if (b.name) db.prepare("UPDATE users SET name = ? WHERE id = ?").run(String(b.name).slice(0, 60), u.id);
+    if (b.tz !== undefined) {
+      const tz = String(b.tz).trim();
+      if (!isValidTimeZone(tz)) throw bad(`unknown time zone "${tz}"`);
+      db.prepare("UPDATE users SET tz = ? WHERE id = ?").run(tz, u.id);
+    }
     if (b.password !== undefined) {
+      requireSession(c);
       const row = db.prepare("SELECT pass_hash FROM users WHERE id = ?").get(u.id) as any;
       if (!verifyPassword(String(b.currentPassword ?? ""), row.pass_hash)) throw new HttpError(403, "Your current password is wrong");
       if (String(b.password).length < 8) throw bad("password needs at least 8 characters");
@@ -206,8 +346,47 @@ export function buildApi(app: App): Hono<Env> {
       // sign out other sessions
       const current = getCookie(c, "cc_session") ?? "";
       db.prepare("DELETE FROM sessions WHERE user_id = ? AND token != ?").run(u.id, current);
+      if (b.revokeKeys === true) db.prepare("UPDATE api_keys SET revoked_at = ? WHERE user_id = ? AND revoked_at IS NULL").run(now(), u.id);
     }
     return c.json({ user: userById(u.id) });
+  });
+
+  // ---------------------------------------------------------------- personal API keys (session only)
+  const MAX_API_KEYS = 10;
+  const keyOut = (r: any) => ({
+    id: r.id,
+    name: r.name,
+    prefix: r.prefix,
+    createdAt: r.created_at,
+    lastUsedAt: r.last_used_at ?? null,
+  });
+  api.get("/api/keys", (c) => {
+    requireSession(c);
+    const rows = db.prepare("SELECT id, name, prefix, created_at, last_used_at FROM api_keys WHERE user_id = ? AND revoked_at IS NULL ORDER BY created_at DESC").all(c.get("user").id) as any[];
+    return c.json({ keys: rows.map(keyOut) });
+  });
+  api.post("/api/keys", async (c) => {
+    requireSession(c);
+    const u = c.get("user");
+    const b = await c.req.json();
+    const name = String(need(b.name, "name")).slice(0, 60);
+    const active = (db.prepare("SELECT COUNT(*) AS n FROM api_keys WHERE user_id = ? AND revoked_at IS NULL").get(u.id) as any).n;
+    if (active >= MAX_API_KEYS) throw bad(`You can have at most ${MAX_API_KEYS} active API keys. Revoke one first.`);
+    const raw = `cc_${token(30)}`; // cc_ + 40 url-safe base64url chars
+    const prefix = raw.slice(0, 7);
+    const kid = id("key_");
+    const t = now();
+    db.prepare("INSERT INTO api_keys(id, user_id, name, prefix, key_hash, created_at) VALUES(?,?,?,?,?,?)").run(kid, u.id, name, prefix, sha256(raw), t);
+    const row = db.prepare("SELECT id, name, prefix, created_at, last_used_at FROM api_keys WHERE id = ?").get(kid);
+    return c.json({ key: keyOut(row), token: raw });
+  });
+  api.delete("/api/keys/:id", (c) => {
+    requireSession(c);
+    const res = db
+      .prepare("UPDATE api_keys SET revoked_at = ? WHERE id = ? AND user_id = ? AND revoked_at IS NULL")
+      .run(now(), c.req.param("id"), c.get("user").id);
+    if (!res.changes) throw new HttpError(404, "not found");
+    return c.json({ ok: true });
   });
 
   // ---------------------------------------------------------------- people
@@ -242,9 +421,110 @@ export function buildApi(app: App): Hono<Env> {
     if (b.role && ["admin", "builder", "member"].includes(b.role)) db.prepare("UPDATE users SET role = ? WHERE id = ?").run(b.role, target.id);
     return c.json({ user: userById(target.id) });
   });
+  api.get("/api/users/:id/keys", (c) => {
+    requireSession(c);
+    requireRole(c.get("user"), "admin");
+    const target = userById(c.req.param("id"));
+    if (!target) throw new HttpError(404, "not found");
+    const rows = db.prepare("SELECT id, name, prefix, created_at, last_used_at FROM api_keys WHERE user_id = ? AND revoked_at IS NULL ORDER BY created_at DESC").all(target.id) as any[];
+    return c.json({ keys: rows.map(keyOut) });
+  });
+  api.delete("/api/users/:id/keys/:keyId", (c) => {
+    requireSession(c);
+    requireRole(c.get("user"), "admin");
+    const target = userById(c.req.param("id"));
+    if (!target) throw new HttpError(404, "not found");
+    const res = db
+      .prepare("UPDATE api_keys SET revoked_at = ? WHERE id = ? AND user_id = ? AND revoked_at IS NULL")
+      .run(now(), c.req.param("keyId"), target.id);
+    if (!res.changes) throw new HttpError(404, "not found");
+    return c.json({ ok: true });
+  });
+
+  // ---------------------------------------------------------------- invites
+  const INVITE_TTL_MS = 7 * 86400_000;
+  const MAX_PENDING_INVITES = 50;
+  const inviteOut = (r: any) => {
+    const t = now();
+    const status = r.revoked_at ? "revoked" : r.used_at ? "used" : r.expires_at <= t ? "expired" : "pending";
+    return {
+      id: r.id,
+      role: r.role as Role,
+      name: r.name,
+      email: r.email,
+      chats: json<string[]>(r.chats, []),
+      createdBy: r.created_by,
+      createdByName: r.created_by ? (userById(r.created_by)?.name ?? "") : "",
+      createdAt: r.created_at,
+      expiresAt: r.expires_at,
+      usedAt: r.used_at ?? null,
+      usedBy: r.used_by ?? null,
+      usedByName: r.used_by ? (userById(r.used_by)?.name ?? "") : "",
+      revokedAt: r.revoked_at ?? null,
+      status,
+    };
+  };
+  api.get("/api/invites", (c) => {
+    requireSession(c);
+    requireRole(c.get("user"), "admin");
+    const rows = db.prepare("SELECT * FROM invites ORDER BY created_at DESC LIMIT 200").all() as any[];
+    return c.json({ invites: rows.map(inviteOut) });
+  });
+  api.post("/api/invites", async (c) => {
+    requireSession(c);
+    const me = c.get("user");
+    requireRole(me, "admin");
+    const b = await c.req.json();
+    const roleRaw = b.role ?? "member";
+    if (!["member", "builder", "admin"].includes(roleRaw)) throw bad("role must be member, builder or admin");
+    const role = roleRaw as Role;
+    const name = typeof b.name === "string" ? b.name.trim().slice(0, 60) : "";
+    const email = typeof b.email === "string" ? b.email.trim().toLowerCase().slice(0, 120) : "";
+    if (email) {
+      if (!/^[^@\s]+@[^@\s]+$/.test(email)) throw bad("that email doesn't look right");
+      if (db.prepare("SELECT 1 FROM users WHERE email = ?").get(email)) throw bad("someone with that email already exists");
+    }
+    const rawChats = Array.isArray(b.chats) ? b.chats.slice(0, 50) : [];
+    const chats: string[] = [];
+    for (const cid of rawChats) {
+      const ch = svc.chat(String(cid));
+      if (ch && ch.kind !== "dm" && !chats.includes(ch.id)) chats.push(ch.id);
+    }
+    const t = now();
+    const pendingCount = (
+      db.prepare("SELECT COUNT(*) AS n FROM invites WHERE used_at IS NULL AND revoked_at IS NULL AND expires_at > ?").get(t) as any
+    ).n;
+    if (pendingCount >= MAX_PENDING_INVITES) throw bad(`At most ${MAX_PENDING_INVITES} pending invites are allowed. Revoke one first.`);
+    const rawTok = token(32);
+    const iid = id("inv_");
+    db.prepare("INSERT INTO invites(id, token_hash, role, name, email, chats, created_by, created_at, expires_at) VALUES(?,?,?,?,?,?,?,?,?)").run(
+      iid,
+      sha256(rawTok),
+      role,
+      name,
+      email,
+      JSON.stringify(chats),
+      me.id,
+      t,
+      t + INVITE_TTL_MS,
+    );
+    const origin = requestOrigin(c.req.url, (n) => c.req.header(n), !!app.cfg.trustProxy);
+    const row = db.prepare("SELECT * FROM invites WHERE id = ?").get(iid);
+    return c.json({ invite: inviteOut(row), link: `${origin}/invite/${rawTok}` });
+  });
+  api.delete("/api/invites/:id", (c) => {
+    requireSession(c);
+    requireRole(c.get("user"), "admin");
+    const r = db.prepare("SELECT * FROM invites WHERE id = ?").get(c.req.param("id")) as any;
+    if (!r) throw new HttpError(404, "not found");
+    if (r.used_at) throw new HttpError(409, "That invite was already used");
+    if (!r.revoked_at) db.prepare("UPDATE invites SET revoked_at = ? WHERE id = ?").run(now(), r.id);
+    return c.json({ ok: true });
+  });
 
   // ---------------------------------------------------------------- agents
   const agentOut = (a: any) => ({ ...a, status: app.runtime.statusOf(a.id), monthCostMicros: svc.monthCostMicros(a.id) });
+  api.get("/api/agent-templates", (c) => c.json({ templates: AGENT_TEMPLATES }));
   api.get("/api/agents", (c) => c.json({ agents: svc.agents().map(agentOut) }));
   api.get("/api/agents/:id", (c) => {
     const a = svc.agent(c.req.param("id"));
@@ -301,6 +581,11 @@ export function buildApi(app: App): Hono<Env> {
       out.sandbox = b.sandbox;
     }
     if (b.budgetCents !== undefined) out.budget_cents = Math.max(0, Math.round(Number(b.budgetCents) || 0));
+    if (b.templateId !== undefined) {
+      const tid = String(b.templateId).trim();
+      if (tid && !templateById(tid)) throw bad("unknown template");
+      out.template_id = tid;
+    }
     return out;
   };
   api.post("/api/agents", async (c) => {
@@ -313,8 +598,8 @@ export function buildApi(app: App): Hono<Env> {
     const style = f.style ?? STYLES[Math.floor(Math.random() * STYLES.length)];
     const colour = f.colour ?? COLOURS[Math.floor(Math.random() * COLOURS.length)]; // new agents get a random colour
     db.prepare(
-      `INSERT INTO agents(id, handle, name, role_title, style, colour, engine, model, instructions, autonomy, sandbox, email, budget_cents, created_by, created_at)
-       VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+      `INSERT INTO agents(id, handle, name, role_title, style, colour, engine, model, instructions, autonomy, sandbox, email, budget_cents, template_id, created_by, created_at)
+       VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
     ).run(
       aid,
       f.handle,
@@ -329,6 +614,7 @@ export function buildApi(app: App): Hono<Env> {
       f.sandbox ?? "docker",
       `${f.handle}@agents.local`,
       f.budget_cents ?? 0,
+      f.template_id ?? "",
       u.id,
       now(),
     );
@@ -337,16 +623,125 @@ export function buildApi(app: App): Hono<Env> {
     return c.json({ agent: agentOut(svc.agent(aid)) });
   });
   api.patch("/api/agents/:id", async (c) => {
-    requireRole(c.get("user"), "builder");
+    const u = c.get("user");
+    requireRole(u, "builder");
     const a = svc.agent(c.req.param("id"));
     if (!a) throw new HttpError(404, "no such agent");
     const f = validAgentFields(await c.req.json(), true);
     if (f.handle && f.handle !== a.handle && svc.agent(f.handle)) throw bad(`@${f.handle} is taken`);
+    if (f.instructions !== undefined && f.instructions !== a.instructions) {
+      svc.saveInstructionVersion(a.id, a.instructions, u.id);
+    }
     const keys = Object.keys(f);
     if (keys.length) db.prepare(`UPDATE agents SET ${keys.map((k) => `${k} = ?`).join(", ")} WHERE id = ?`).run(...keys.map((k) => f[k]), a.id);
     // engine, model or sandbox changes need a fresh process
     if (f.engine || f.model !== undefined || f.sandbox) await app.runtime.worker(a.id).stop();
     return c.json({ agent: agentOut(svc.agent(a.id)) });
+  });
+  api.get("/api/agents/:id/instructions/history", (c) => {
+    requireRole(c.get("user"), "builder");
+    const a = svc.agent(c.req.param("id"));
+    if (!a) throw new HttpError(404, "no such agent");
+    return c.json({ versions: svc.instructionVersions(a.id) });
+  });
+  api.get("/api/agents/:id/instructions/history/:vid", (c) => {
+    requireRole(c.get("user"), "builder");
+    const a = svc.agent(c.req.param("id"));
+    if (!a) throw new HttpError(404, "no such agent");
+    const version = svc.instructionVersion(a.id, c.req.param("vid"));
+    if (!version) throw new HttpError(404, "no such version");
+    return c.json({ version });
+  });
+  api.post("/api/agents/:id/instructions/history/:vid/restore", (c) => {
+    const u = c.get("user");
+    requireRole(u, "builder");
+    const a = svc.agent(c.req.param("id"));
+    if (!a) throw new HttpError(404, "no such agent");
+    const updated = svc.restoreInstructionVersion(a.id, c.req.param("vid"), u.id);
+    if (!updated) throw new HttpError(404, "no such version");
+    return c.json({ agent: agentOut(updated) });
+  });
+  api.put("/api/agents/:id/avatar", async (c) => {
+    requireRole(c.get("user"), "builder");
+    const a = svc.agent(c.req.param("id"));
+    if (!a) throw new HttpError(404, "no such agent");
+    const ct = (c.req.header("content-type") ?? "").toLowerCase();
+    const cl = Number(c.req.header("content-length") ?? 0);
+    let saved: { field: string; mime: string; version: string; size: number };
+    try {
+      if (ct.startsWith("multipart/form-data")) {
+        if (cl > MAX_AVATAR_BYTES + 1024 * 1024) throw new FileTooLargeError(MAX_AVATAR_BYTES);
+        const form = await c.req.formData();
+        let entry: File | null = null;
+        for (const k of ["file", "avatar"]) {
+          const v = form.get(k);
+          if (v instanceof File) {
+            entry = v;
+            break;
+          }
+        }
+        if (!entry) {
+          for (const v of form.values()) {
+            if (v instanceof File) {
+              entry = v;
+              break;
+            }
+          }
+        }
+        if (!entry) throw bad("image is required");
+        saved = await saveAgentAvatar(app.cfg.dataDir, a.id, entry.stream(), MAX_AVATAR_BYTES);
+      } else {
+        if (cl > MAX_AVATAR_BYTES) throw new FileTooLargeError(MAX_AVATAR_BYTES);
+        const body = c.req.raw.body;
+        if (!body) throw bad("image is required");
+        saved = await saveAgentAvatar(app.cfg.dataDir, a.id, body, MAX_AVATAR_BYTES);
+      }
+    } catch (e) {
+      if (e instanceof FileTooLargeError) throw new HttpError(413, e.message);
+      if (e instanceof HttpError) throw e;
+      throw bad((e as Error).message || "could not save picture");
+    }
+    db.prepare("UPDATE agents SET avatar = ? WHERE id = ?").run(saved.field, a.id);
+    return c.json({ agent: agentOut(svc.agent(a.id)) });
+  });
+  api.delete("/api/agents/:id/avatar", (c) => {
+    requireRole(c.get("user"), "builder");
+    const a = svc.agent(c.req.param("id"));
+    if (!a) throw new HttpError(404, "no such agent");
+    db.prepare("UPDATE agents SET avatar = '' WHERE id = ?").run(a.id);
+    removeAgentAvatar(app.cfg.dataDir, a.id);
+    return c.json({ agent: agentOut(svc.agent(a.id)) });
+  });
+  api.get("/api/agents/:id/avatar", (c) => {
+    const key = c.req.param("id");
+    const row = db.prepare("SELECT id, avatar FROM agents WHERE id = ? OR handle = ?").get(key, key.toLowerCase()) as { id: string; avatar?: string } | undefined;
+    const parsed = parseAvatarField(row?.avatar);
+    if (!row || !parsed) throw new HttpError(404, "no custom picture");
+    let diskPath: string;
+    try {
+      diskPath = avatarDiskPath(app.cfg.dataDir, row.id);
+    } catch {
+      throw new HttpError(404, "no custom picture");
+    }
+    if (!existsSync(diskPath)) throw new HttpError(404, "picture missing");
+    const etag = `"${parsed.version}"`;
+    const cacheHeader = "private, max-age=31536000, immutable";
+    const inm = c.req.header("if-none-match") ?? "";
+    if (inm && inm.split(",").some((t) => t.trim().replace(/^W\//, "") === etag)) {
+      return new Response(null, { status: 304, headers: { etag, "cache-control": cacheHeader } });
+    }
+    const st = statSync(diskPath);
+    const stream = Readable.toWeb(createReadStream(diskPath)) as unknown as ReadableStream;
+    return new Response(stream, {
+      status: 200,
+      headers: {
+        "content-type": parsed.mime,
+        "content-length": String(st.size),
+        etag,
+        "cache-control": cacheHeader,
+        "x-content-type-options": "nosniff",
+      },
+    });
   });
   api.delete("/api/agents/:id", async (c) => {
     requireRole(c.get("user"), "admin");
@@ -457,6 +852,187 @@ export function buildApi(app: App): Hono<Env> {
     }
     return c.json({ agent: agentOut(svc.agent(aid)), imported: { memories: mems, skills } });
   });
+  api.get("/api/agents/:id/export", (c) => {
+    requireRole(c.get("user"), "builder");
+    const a = svc.agent(c.req.param("id"));
+    if (!a) throw new HttpError(404, "no such agent");
+    const inst = stripSecretLines(a.instructions);
+    let skipped = inst.skipped;
+    const rawMems = db
+      .prepare("SELECT text, created_at FROM memories WHERE scope = 'agent' AND scope_id = ? AND forgotten_at IS NULL ORDER BY created_at ASC LIMIT 200")
+      .all(a.id) as { text: string; created_at: number }[];
+    const memories: { text: string; createdAt: number }[] = [];
+    for (const m of rawMems) {
+      if (looksSecret(m.text)) {
+        skipped++;
+        continue;
+      }
+      memories.push({ text: m.text, createdAt: m.created_at });
+    }
+    const { home } = agentDirs(app.cfg.dataDir, a.id);
+    const sk = readAgentSkills(home);
+    skipped += sk.skipped;
+    const payload = {
+      format: "circlechat-agent",
+      version: 1,
+      exportedAt: new Date().toISOString(),
+      skipped,
+      agent: {
+        name: a.name,
+        handle: a.handle,
+        roleTitle: a.roleTitle,
+        style: a.style,
+        colour: a.colour,
+        engine: a.engine,
+        model: a.model,
+        autonomy: a.autonomy,
+        instructions: inst.text,
+        ...(a.templateId ? { templateId: a.templateId } : {}),
+      },
+      memories,
+      skills: sk.skills,
+    };
+    return new Response(JSON.stringify(payload, null, 2), {
+      headers: {
+        "content-type": "application/json; charset=utf-8",
+        "content-disposition": `attachment; filename="${a.handle}.circlechat-agent.json"`,
+        "cache-control": "no-store",
+        "x-circlechat-skipped": String(skipped),
+      },
+    });
+  });
+  api.post("/api/agents/import-file", async (c) => {
+    const u = c.get("user");
+    requireRole(u, "builder");
+    const lenHdr = Number(c.req.header("content-length") ?? 0);
+    if (lenHdr > MAX_IMPORT_FILE_BYTES) throw bad("file is too large (max 5 MB)");
+    const raw = await c.req.text();
+    if (Buffer.byteLength(raw, "utf8") > MAX_IMPORT_FILE_BYTES) throw bad("file is too large (max 5 MB)");
+    let b: any;
+    try {
+      b = JSON.parse(raw);
+    } catch {
+      throw bad("file is not valid JSON");
+    }
+    if (!b || typeof b !== "object" || Array.isArray(b)) throw bad("invalid agent file");
+    if (b.format !== "circlechat-agent") throw bad("this file is not a CircleChat agent export");
+    if (b.version !== 1) throw bad(`unsupported agent file version (${String(b.version)}); this server supports version 1`);
+    if (!b.agent || typeof b.agent !== "object" || Array.isArray(b.agent)) throw bad("missing agent details");
+
+    const f = validAgentFields(b.agent, false);
+    const warnings: string[] = [];
+    const baseHandle: string = f.handle;
+    let handle = baseHandle;
+    if (svc.agent(handle)) {
+      let n = 2;
+      while (svc.agent(handle)) {
+        const suffix = String(n++);
+        handle = `${baseHandle.slice(0, 30 - suffix.length)}${suffix}`;
+      }
+      warnings.push(`Handle @${baseHandle} was already taken, so this agent was imported as @${handle}.`);
+    }
+
+    const instClean = stripSecretLines(f.instructions ?? "");
+    let skipped = instClean.skipped;
+
+    if (b.memories !== undefined && !Array.isArray(b.memories)) throw bad("memories must be a list");
+    const rawMemories: any[] = b.memories ?? [];
+    if (rawMemories.length > MAX_IMPORT_MEMORIES) {
+      warnings.push(`Only the first ${MAX_IMPORT_MEMORIES} memories were imported.`);
+    }
+    const cleanMemories: string[] = [];
+    for (const item of rawMemories.slice(0, MAX_IMPORT_MEMORIES)) {
+      const txt = typeof item === "string" ? item : item && typeof item === "object" && typeof item.text === "string" ? item.text : null;
+      if (txt === null) throw bad("each memory must have a text string");
+      const trimmed = txt.trim().slice(0, 2000);
+      if (!trimmed) continue;
+      if (looksSecret(trimmed)) {
+        skipped++;
+        continue;
+      }
+      cleanMemories.push(trimmed);
+    }
+
+    if (b.skills !== undefined && !Array.isArray(b.skills)) throw bad("skills must be a list");
+    const rawSkills: any[] = b.skills ?? [];
+    if (rawSkills.length > MAX_SKILL_FILES) throw bad(`too many skill files (max ${MAX_SKILL_FILES})`);
+    const cleanSkills: { path: string; content: string }[] = [];
+    const seenPaths = new Set<string>();
+    for (const item of rawSkills) {
+      if (!item || typeof item !== "object" || typeof item.content !== "string") throw bad("each skill must have a path and content");
+      let rel: string;
+      try {
+        rel = validateSkillPath(item.path);
+      } catch (e) {
+        throw bad((e as Error).message);
+      }
+      if (Buffer.byteLength(item.content, "utf8") > MAX_SKILL_FILE_BYTES) {
+        throw bad(`skill file ${rel} is too large (max 100 kB)`);
+      }
+      if (seenPaths.has(rel)) continue;
+      seenPaths.add(rel);
+      const cleaned = stripSecretLines(item.content);
+      skipped += cleaned.skipped;
+      cleanSkills.push({ path: rel, content: cleaned.text });
+    }
+
+    const engineId: string = f.engine ?? "hermes";
+    if (!engineId.startsWith("mock")) {
+      const statuses = await app.engineStatus();
+      const eng = statuses.find((e) => e.id === engineId);
+      if (eng && !eng.installed) {
+        warnings.push(`${eng.name} is not installed yet. Install it in Settings, Engines before chatting.`);
+      }
+    }
+
+    const aid = id("a_");
+    const style = f.style ?? STYLES[Math.floor(Math.random() * STYLES.length)];
+    const colour = f.colour ?? COLOURS[Math.floor(Math.random() * COLOURS.length)];
+    const sandbox = f.sandbox ?? (engineId.startsWith("mock") ? "local" : "docker");
+    db.prepare(
+      `INSERT INTO agents(id, handle, name, role_title, style, colour, engine, model, instructions, autonomy, sandbox, email, budget_cents, template_id, created_by, created_at)
+       VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+    ).run(
+      aid,
+      handle,
+      f.name,
+      f.role_title ?? "",
+      style,
+      colour,
+      engineId,
+      f.model ?? "",
+      instClean.text,
+      f.autonomy ?? "act",
+      sandbox,
+      `${handle}@agents.local`,
+      0,
+      f.template_id ?? "",
+      u.id,
+      now(),
+    );
+
+    const { home } = agentDirs(app.cfg.dataDir, aid);
+    const skillsWritten = writeAgentSkills(home, cleanSkills);
+
+    let memsAdded = 0;
+    if (cleanMemories.length && svc.memoryPaused()) {
+      warnings.push("Memory is paused, so memories were not imported.");
+    } else {
+      for (const m of cleanMemories) {
+        try {
+          svc.remember({ scope: "agent", scopeId: aid, text: m, source: "imported from file", byType: "user", byId: u.id });
+          memsAdded++;
+        } catch {
+          skipped++;
+        }
+      }
+    }
+
+    return c.json({
+      agent: agentOut(svc.agent(aid)),
+      summary: { memories: memsAdded, skills: skillsWritten, skipped, warnings },
+    });
+  });
 
   // ---------------------------------------------------------------- chats + messages
   const canSee = (u: User, cid: string) => {
@@ -497,17 +1073,132 @@ export function buildApi(app: App): Hono<Env> {
     return c.json({ chat: svc.chat(chat.id) });
   });
   api.get("/api/chats/:id/messages", (c) => {
-    const chat = canSee(c.get("user"), c.req.param("id"));
+    const u = c.get("user");
+    const chat = canSee(u, c.req.param("id"));
     const before = c.req.query("before") ? Number(c.req.query("before")) : undefined;
-    return c.json({ messages: svc.messages(chat.id, before, Math.min(Number(c.req.query("limit") ?? 100), 200)) });
+    return c.json({ messages: svc.messagesWithReactions(chat.id, u.id, before, Math.min(Number(c.req.query("limit") ?? 100), 200)) });
+  });
+  api.post("/api/chats/:id/files", async (c) => {
+    const u = c.get("user");
+    const chat = canSee(u, c.req.param("id"));
+    const limit = maxUploadBytes(app.cfg.maxUploadMb);
+    const ct = (c.req.header("content-type") ?? "").toLowerCase();
+    const cl = Number(c.req.header("content-length") ?? 0);
+    const fid = id("f_");
+    let rawName = "";
+    let saved: { size: number; sha256: string; head: Buffer };
+    try {
+      if (ct.startsWith("multipart/form-data")) {
+        if (cl > limit + 1024 * 1024) throw new FileTooLargeError(limit);
+        const form = await c.req.formData();
+        let entry: File | null = null;
+        const f = form.get("file");
+        if (f instanceof File) entry = f;
+        else {
+          for (const v of form.values()) {
+            if (v instanceof File) {
+              entry = v;
+              break;
+            }
+          }
+        }
+        if (!entry) throw bad("file is required");
+        rawName = entry.name || String(form.get("name") ?? "file");
+        saved = await saveStreamToFile(app.cfg.dataDir, fid, entry.stream(), limit);
+      } else {
+        if (cl > limit) throw new FileTooLargeError(limit);
+        const hdrName = c.req.header("x-file-name") ?? c.req.query("name") ?? "file";
+        try {
+          rawName = decodeURIComponent(hdrName);
+        } catch {
+          rawName = hdrName;
+        }
+        const body = c.req.raw.body;
+        const empty = async function* () {
+          /* zero-byte file */
+        };
+        saved = await saveStreamToFile(app.cfg.dataDir, fid, body ?? empty(), limit);
+      }
+    } catch (e) {
+      removeFileOnDisk(app.cfg.dataDir, fid);
+      if (e instanceof FileTooLargeError) throw new HttpError(413, e.message);
+      if (e instanceof HttpError) throw e;
+      throw bad((e as Error).message || "upload failed");
+    }
+    const name = cleanFileName(rawName);
+    const sniffed = sniffFile(saved.head, name);
+    const file = svc.insertFile({
+      id: fid,
+      chatId: chat.id,
+      uploaderType: "user",
+      uploaderId: u.id,
+      name,
+      mime: sniffed.mime,
+      size: saved.size,
+      width: sniffed.width,
+      height: sniffed.height,
+      sha256: saved.sha256,
+    });
+    return c.json({ file });
+  });
+  api.get("/api/files/:id", (c) => {
+    const u = c.get("user");
+    const f = svc.file(c.req.param("id"));
+    if (!f) throw new HttpError(404, "no such file");
+    canSee(u, f.chatId);
+    let diskPath: string;
+    try {
+      diskPath = fileDiskPath(app.cfg.dataDir, f.id);
+    } catch {
+      throw new HttpError(404, "no such file");
+    }
+    if (!existsSync(diskPath)) throw new HttpError(404, "file missing");
+    const st = statSync(diskPath);
+    const inline = INLINE_IMAGE_MIMES.has(f.mime) && c.req.query("download") !== "1";
+    const stream = Readable.toWeb(createReadStream(diskPath)) as unknown as ReadableStream;
+    return new Response(stream, {
+      status: 200,
+      headers: {
+        "content-type": inline ? f.mime : "application/octet-stream",
+        "content-disposition": contentDisposition(inline ? "inline" : "attachment", f.name),
+        "content-length": String(st.size),
+        "x-content-type-options": "nosniff",
+        "cache-control": "private, max-age=3600",
+      },
+    });
   });
   api.post("/api/chats/:id/messages", async (c) => {
     const u = c.get("user");
     const chat = canSee(u, c.req.param("id"));
     if (chat.kind === "agents" && !svc.isMember(chat.id, "user", u.id)) svc.addMember(chat.id, "user", u.id); // stepping in
     const b = await c.req.json();
-    const body = String(need(b.body, "message")).slice(0, 20000);
-    const m = svc.post({ chatId: chat.id, authorType: "user", authorId: u.id, body });
+    let attachedFiles: ReturnType<typeof svc.validatePendingUserFiles> = [];
+    if (b.files !== undefined && b.files !== null) {
+      try {
+        attachedFiles = svc.validatePendingUserFiles(b.files, chat.id, u.id);
+      } catch (e) {
+        throw bad((e as Error).message);
+      }
+    }
+    const rawBody = typeof b.body === "string" ? b.body.trim() : "";
+    if (!rawBody && attachedFiles.length === 0) throw bad("message is required");
+    const body = rawBody.slice(0, 20000);
+    const meta: Record<string, any> = {};
+    if (b.replyTo !== undefined && b.replyTo !== null && b.replyTo !== "") {
+      if (typeof b.replyTo !== "string") throw bad("replyTo must be a message id");
+      const replyMeta = svc.buildReplyMeta(chat.id, b.replyTo);
+      if (!replyMeta) throw bad("replyTo must be a text message in this chat");
+      meta.replyTo = replyMeta;
+    }
+    if (attachedFiles.length) meta.files = attachedFiles.map(toMessageFileMeta);
+    const m = svc.post({
+      chatId: chat.id,
+      authorType: "user",
+      authorId: u.id,
+      body,
+      meta: Object.keys(meta).length ? meta : undefined,
+      attachFileIds: attachedFiles.map((f) => f.id),
+    });
     svc.markRead(chat.id, u.id);
     return c.json({ message: m });
   });
@@ -520,6 +1211,47 @@ export function buildApi(app: App): Hono<Env> {
     const chat = canSee(c.get("user"), c.req.param("id"));
     svc.markRead(chat.id, c.get("user").id);
     return c.json({ ok: true });
+  });
+  api.post("/api/chats/:id/unread", (c) => {
+    const u = c.get("user");
+    const chat = canSee(u, c.req.param("id"));
+    svc.markUnread(chat.id, u.id);
+    return c.json({ ok: true });
+  });
+  api.put("/api/chats/:id/pin", (c) => {
+    const u = c.get("user");
+    const chat = canSee(u, c.req.param("id"));
+    try {
+      svc.pinChat(chat.id, u.id);
+    } catch (e) {
+      throw bad((e as Error).message);
+    }
+    return c.json({ pinned: true });
+  });
+  api.delete("/api/chats/:id/pin", (c) => {
+    const u = c.get("user");
+    const chat = canSee(u, c.req.param("id"));
+    svc.unpinChat(chat.id, u.id);
+    return c.json({ pinned: false });
+  });
+  api.put("/api/messages/:id/reactions", async (c) => {
+    const u = c.get("user");
+    const msg = svc.message(c.req.param("id"));
+    if (!msg) throw new HttpError(404, "no such message");
+    canSee(u, msg.chatId);
+    const b = await c.req.json();
+    const emoji = typeof b.emoji === "string" ? b.emoji : "";
+    if (!REACTION_SET.has(emoji)) throw bad("unsupported reaction emoji");
+    return c.json({ reactions: svc.addReaction(msg.id, u.id, emoji) });
+  });
+  api.delete("/api/messages/:id/reactions/:emoji", (c) => {
+    const u = c.get("user");
+    const msg = svc.message(c.req.param("id"));
+    if (!msg) throw new HttpError(404, "no such message");
+    canSee(u, msg.chatId);
+    const emoji = c.req.param("emoji");
+    if (!REACTION_SET.has(emoji)) throw bad("unsupported reaction emoji");
+    return c.json({ reactions: svc.removeReaction(msg.id, u.id, emoji) });
   });
 
   // ---------------------------------------------------------------- approvals ("Needs you")
@@ -610,26 +1342,56 @@ export function buildApi(app: App): Hono<Env> {
   api.post("/api/tasks", async (c) => {
     const b = await c.req.json();
     canSee(c.get("user"), String(need(b.chatId, "chatId")));
+    if (b.priority !== undefined && !isValidPriority(b.priority)) throw bad("priority must be low, medium, high or urgent");
+    if (b.description !== undefined && typeof b.description !== "string") throw bad("description must be text");
     return c.json({
       task: svc.createTask({
         chatId: b.chatId,
         title: need(b.title, "title"),
         assigneeType: b.assigneeType,
         assigneeId: b.assigneeId,
+        description: b.description,
+        priority: b.priority,
         createdBy: c.get("user").id,
       }),
     });
   });
+  api.get("/api/tasks/:id", (c) => {
+    const t = svc.task(c.req.param("id"));
+    if (!t || !seesChat(c.get("user"), t.chatId)) throw new HttpError(404, "no such task");
+    return c.json({ task: t, comments: svc.taskComments(t.id) });
+  });
   api.patch("/api/tasks/:id", async (c) => {
     const b = await c.req.json();
     if (b.status && !["todo", "working", "needs_you", "checking", "done"].includes(b.status)) throw bad("bad status");
+    if (b.priority !== undefined && !isValidPriority(b.priority)) throw bad("priority must be low, medium, high or urgent");
+    if (b.description !== undefined && typeof b.description !== "string") throw bad("description must be text");
     const t = svc.task(c.req.param("id"));
     if (!t || !seesChat(c.get("user"), t.chatId)) throw new HttpError(404, "no such task");
     try {
       return c.json({ task: svc.updateTask(t.id, b) });
     } catch (e) {
-      throw new HttpError(404, (e as Error).message);
+      throw bad((e as Error).message);
     }
+  });
+  api.post("/api/tasks/:id/comments", async (c) => {
+    const u = c.get("user");
+    const t = svc.task(c.req.param("id"));
+    if (!t || !seesChat(u, t.chatId)) throw new HttpError(404, "no such task");
+    const b = await c.req.json();
+    const body = String(need(b.body, "comment")).slice(0, 4000);
+    const comment = svc.addTaskComment({ taskId: t.id, authorType: "user", authorId: u.id, body });
+    return c.json({ comment, task: svc.task(t.id) });
+  });
+  api.delete("/api/tasks/:id/comments/:cid", (c) => {
+    const u = c.get("user");
+    const t = svc.task(c.req.param("id"));
+    if (!t || !seesChat(u, t.chatId)) throw new HttpError(404, "no such task");
+    const cm = svc.taskComment(c.req.param("cid"));
+    if (!cm || cm.taskId !== t.id) throw new HttpError(404, "no such comment");
+    if (!(cm.authorType === "user" && cm.authorId === u.id) && !isAdmin(u)) throw new HttpError(403, "You can only delete your own comments");
+    svc.deleteTaskComment(cm.id);
+    return c.json({ ok: true, task: svc.task(t.id) });
   });
 
   // ---------------------------------------------------------------- integrations: connections
@@ -891,21 +1653,89 @@ export function buildApi(app: App): Hono<Env> {
   });
 
   // ---------------------------------------------------------------- triggers
-  const trgOut = (t: any) => ({ ...t, secret: undefined, hasSecret: !!t.secret, url: `/hooks/${t.id}`, runs: app.triggers.runs(t.id, 5) });
-  api.get("/api/triggers", (c) => c.json({ triggers: app.triggers.list().map(trgOut) }));
+  const trgOut = (t: any) => ({
+    ...t,
+    secret: undefined,
+    hasSecret: !!t.secret,
+    url: `/hooks/${t.id}`,
+    scheduleText: describeTriggerSchedule(t),
+    nextRunAt: nextTriggerRunAt(t),
+    runs: app.triggers.runs(t.id, 5),
+  });
+  const canManageSchedule = (u: User, cid: string, t: any) => {
+    if (!svc.chat(cid)) throw new HttpError(404, "no such chat");
+    const chat = svc.chat(cid);
+    const inChat = chat.kind === "agents" || svc.isMember(cid, "user", u.id);
+    if (!isAdmin(u) && !inChat) throw new HttpError(403, "You're not in that chat");
+    if (!t || t.chatId !== cid) throw new HttpError(404, "no such schedule");
+    if (isAdmin(u) || (RANK[u.role] >= RANK.builder && inChat) || (t.requestedBy && t.requestedBy === u.id && inChat)) return;
+    throw new HttpError(403, "You can't change this schedule");
+  };
+  api.get("/api/chats/:id/schedules", (c) => {
+    const u = c.get("user");
+    const cid = c.req.param("id");
+    if (!isAdmin(u)) canSee(u, cid);
+    else if (!svc.chat(cid)) throw new HttpError(404, "no such chat");
+    return c.json({
+      schedules: app.triggers
+        .listByChat(cid)
+        .filter((t) => t.kind === "schedule")
+        .map(trgOut),
+    });
+  });
+  api.patch("/api/chats/:id/schedules/:tid", async (c) => {
+    const u = c.get("user");
+    const cid = c.req.param("id");
+    const tid = c.req.param("tid");
+    const existing = app.triggers.get(tid);
+    canManageSchedule(u, cid, existing);
+    const b = await c.req.json();
+    const patch: any = {};
+    if (b.name !== undefined) patch.name = String(need(b.name, "name")).slice(0, 80);
+    if (b.prompt !== undefined) patch.prompt = String(need(b.prompt, "prompt")).slice(0, 4000);
+    if (b.schedule !== undefined) patch.schedule = String(b.schedule).slice(0, 100);
+    if (b.tz !== undefined) patch.tz = String(b.tz).trim();
+    if (b.untilTs !== undefined) patch.untilTs = b.untilTs === null || b.untilTs === "" ? 0 : Number(b.untilTs);
+    if (b.runAt !== undefined) patch.runAt = b.runAt === null || b.runAt === "" ? 0 : Number(b.runAt);
+    if (b.enabled !== undefined) patch.enabled = !!b.enabled;
+    try {
+      return c.json({ schedule: trgOut(app.triggers.update(tid, patch)) });
+    } catch (e) {
+      throw bad((e as Error).message);
+    }
+  });
+  api.delete("/api/chats/:id/schedules/:tid", (c) => {
+    const u = c.get("user");
+    const cid = c.req.param("id");
+    const tid = c.req.param("tid");
+    const existing = app.triggers.get(tid);
+    canManageSchedule(u, cid, existing);
+    app.triggers.remove(tid);
+    return c.json({ ok: true });
+  });
+  api.get("/api/triggers", (c) => {
+    const u = c.get("user");
+    const ids = chatIdsFor(u);
+    return c.json({ triggers: app.triggers.list().filter((t) => seesChat(u, t.chatId, ids)).map(trgOut) });
+  });
   api.post("/api/triggers", async (c) => {
     requireRole(c.get("user"), "builder");
     const b = await c.req.json();
     try {
+      const untilTs = b.untilTs !== undefined && b.untilTs !== null && b.untilTs !== "" ? Number(b.untilTs) : 0;
+      const runAt = b.runAt !== undefined && b.runAt !== null && b.runAt !== "" ? Number(b.runAt) : 0;
       const t = app.triggers.create({
         kind: b.kind === "schedule" ? "schedule" : "webhook",
-        name: need(b.name, "name"),
-        secret: b.secret ?? "",
-        schedule: b.schedule ?? "",
+        name: String(need(b.name, "name")).slice(0, 80),
+        secret: String(b.secret ?? "").slice(0, 200),
+        schedule: String(b.schedule ?? "").slice(0, 100),
+        tz: b.tz !== undefined ? String(b.tz).trim() : "",
+        untilTs,
+        runAt,
         filter: b.filter ?? {},
         chatId: need(b.chatId, "chatId"),
         agentId: svc.agent(need(b.agentId, "agentId"))?.id ?? b.agentId,
-        prompt: need(b.prompt, "prompt"),
+        prompt: String(need(b.prompt, "prompt")).slice(0, 4000),
         enabled: b.enabled,
       });
       return c.json({ trigger: trgOut(t) });
@@ -915,8 +1745,21 @@ export function buildApi(app: App): Hono<Env> {
   });
   api.patch("/api/triggers/:id", async (c) => {
     requireRole(c.get("user"), "builder");
+    const b = await c.req.json();
+    const patch: any = {};
+    if (b.name !== undefined) patch.name = String(need(b.name, "name")).slice(0, 80);
+    if (b.secret !== undefined) patch.secret = String(b.secret).slice(0, 200);
+    if (b.schedule !== undefined) patch.schedule = String(b.schedule).slice(0, 100);
+    if (b.tz !== undefined) patch.tz = String(b.tz).trim();
+    if (b.untilTs !== undefined) patch.untilTs = b.untilTs === null || b.untilTs === "" ? 0 : Number(b.untilTs);
+    if (b.runAt !== undefined) patch.runAt = b.runAt === null || b.runAt === "" ? 0 : Number(b.runAt);
+    if (b.filter !== undefined) patch.filter = b.filter;
+    if (b.chatId !== undefined) patch.chatId = String(b.chatId);
+    if (b.agentId !== undefined) patch.agentId = svc.agent(String(b.agentId))?.id ?? String(b.agentId);
+    if (b.prompt !== undefined) patch.prompt = String(need(b.prompt, "prompt")).slice(0, 4000);
+    if (b.enabled !== undefined) patch.enabled = !!b.enabled;
     try {
-      return c.json({ trigger: trgOut(app.triggers.update(c.req.param("id"), await c.req.json())) });
+      return c.json({ trigger: trgOut(app.triggers.update(c.req.param("id"), patch)) });
     } catch (e) {
       throw bad((e as Error).message);
     }
@@ -1166,20 +2009,23 @@ export function buildApi(app: App): Hono<Env> {
   // ---------------------------------------------------------------- search
   api.get("/api/search", (c) => {
     const u = c.get("user");
-    const q = String(c.req.query("q") ?? "").trim();
+    const q = String(c.req.query("q") ?? "").trim().slice(0, 200);
     if (q.length < 2) return c.json({ agents: [], chats: [], messages: [], tasks: [] });
-    const like = `%${q.replace(/[%_]/g, "")}%`;
-    const visible = new Set(svc.chatsForUser(u.id).map((x: any) => x.id));
-    const messages = (db.prepare("SELECT * FROM messages WHERE body LIKE ? ORDER BY ts DESC LIMIT 100").all(like) as any[])
-      .filter((m) => visible.has(m.chat_id))
-      .slice(0, 30)
-      .map((m) => ({ id: m.id, chatId: m.chat_id, authorType: m.author_type, authorId: m.author_id, body: m.body, ts: m.ts }));
+    const visibleChats = svc.chatsForUser(u.id);
+    const visibleIds = visibleChats.map((x: any) => x.id as string);
+    const visible = new Set(visibleIds);
+    const messages = svc
+      .searchMessages({ chatIds: visibleIds, query: q, includeFiles: true, limit: 30 })
+      .map((m) => {
+        const files = Array.isArray(m.meta?.files) ? m.meta.files : [];
+        return { id: m.id, chatId: m.chatId, authorType: m.authorType, authorId: m.authorId, body: m.body, ts: m.ts, ...(files.length ? { files } : {}) };
+      });
     return c.json({
       agents: svc
         .agents()
         .filter((a) => (a.name + " " + a.handle + " " + a.roleTitle).toLowerCase().includes(q.toLowerCase()))
         .map(agentOut),
-      chats: svc.chatsForUser(u.id).filter((x: any) => x.name.toLowerCase().includes(q.toLowerCase())),
+      chats: visibleChats.filter((x: any) => x.name.toLowerCase().includes(q.toLowerCase())),
       messages,
       tasks: svc.tasks().filter((t) => visible.has(t.chatId) && t.title.toLowerCase().includes(q.toLowerCase())),
     });
@@ -1196,6 +2042,7 @@ export function staticHandler(webDist: string) {
     ".png": "image/png",
     ".svg": "image/svg+xml",
     ".json": "application/json",
+    ".webmanifest": "application/manifest+json",
     ".woff2": "font/woff2",
     ".ico": "image/x-icon",
   };

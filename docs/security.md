@@ -82,6 +82,8 @@ The agent waits for an answer. No answer within 24 hours counts as no. Admins, t
 | Passwords | scrypt (N=16384, r=8, p=1, 16-byte salt). At least 8 characters. |
 | Login limits | 20 wrong passwords per address and 10 per account in a sliding 15-minute window. Kept in memory, so a restart resets them. |
 | Sessions | A random 32-byte token in an `httpOnly`, `SameSite=Lax` cookie, valid for 30 days. `Secure` when the request is HTTPS, or `X-Forwarded-Proto: https` with `CIRCLECHAT_TRUST_PROXY=1`. |
+| Invite links | 32 random bytes, single use, valid 7 days; only the SHA-256 hash is stored. Public accept routes are rate limited per IP and return a generic 404 for unknown, expired, used or revoked tokens. |
+| Personal API keys | Format `cc_` + 40 url-safe random characters; only the SHA-256 hash is stored and the full key is shown once. Up to 10 active keys per user. Keys inherit the user's live role and chat access, are deleted when the user is removed, and cannot manage API keys, manage invites, change the password or use `/sso`. Password changes keep keys by default and offer an option to revoke them. |
 | Password change | Needs the current password. Signs out every other session. |
 | Live updates | The websocket sends each person only events for chats they may see. |
 | Hosted sign-in | On circlechat.co, the control plane's "Open workspace" button uses a one-time HMAC-signed token, valid for 2 minutes, for the owner only. |

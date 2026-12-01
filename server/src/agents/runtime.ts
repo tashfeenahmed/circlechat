@@ -9,9 +9,10 @@ import { promisify } from "node:util";
 import type { DB } from "../db.ts";
 import { now, getSetting, json } from "../db.ts";
 import { AcpConnection, type PermissionRequest, type PermissionOutcome } from "./acp.ts";
-import { engineById, agentDirs, sandboxMemory, type ModelProvider } from "./engines.ts";
+import { engineById, agentDirs, copyFileInHome, sandboxMemory, type ModelProvider } from "./engines.ts";
 import type { Services, Agent, Delivery } from "../services.ts";
 import { MENTION_ALL, mentions } from "../services.ts";
+import { cleanFileName, fileDiskPath, formatBytes, MAX_DELIVERY_COPY_BYTES } from "../files.ts";
 import type { Gateway } from "../gateway.ts";
 import type { Bus, AgentStatus, ActivityEntry, AgentState } from "../bus.ts";
 import { appendToolCall } from "../toollog.ts";
@@ -57,6 +58,7 @@ export class AgentWorker {
   private containerName = "";
   private agentToken = "";
   private modelToken = "";
+  private lastSearch?: { title: string; detail: string; ts: number };
   currentRequester?: { type: string; id: string };
   get currentChat(): string | undefined {
     return this.activeChat;
@@ -88,6 +90,22 @@ export class AgentWorker {
   markWaiting(waiting: boolean, detail: string): void {
     if (waiting) this.setState("waiting_approval", detail, this.activeChat);
     else if (this.status.state === "waiting_approval") this.setState("working", detail, this.activeChat);
+  }
+  noteToolDone(tool: string, args: any, result: string, isError: boolean): void {
+    if (tool !== "chat_search" || isError) return;
+    const q = String(args?.query ?? "").trim().slice(0, 80);
+    const m = /^Found (\d+) messages?/.exec(result);
+    const n = m ? Number(m[1]) : 0;
+    const firstHit = result
+      .split("\n")
+      .slice(1)
+      .find((l) => l.startsWith("- "))
+      ?.replace(/^- \[[^\]]+\] \[[^\]]+\] /, "");
+    this.lastSearch = {
+      title: `chat_search "${q}" · ${n} ${n === 1 ? "hit" : "hits"}`,
+      detail: firstHit ? firstHit.slice(0, 200) : n === 0 ? "No matching messages" : "",
+      ts: now(),
+    };
   }
   private setState(state: AgentState, detail = "", chatId?: string): void {
     this.status = { state, detail, since: now(), heartbeat: now(), chatId };
@@ -408,7 +426,13 @@ export class AgentWorker {
   }
 
   private async runDelivery(d: Delivery): Promise<void> {
-    const a = this.agent();
+    let a: Agent;
+    try {
+      a = this.agent();
+    } catch {
+      this.svc.setDeliveryState(d.id, "failed", "agent missing or archived");
+      return;
+    }
     if (this.svc.overBudget(a.id)) {
       this.svc.setDeliveryState(d.id, "failed", "budget reached");
       this.svc.insertMessage({
@@ -457,10 +481,11 @@ export class AgentWorker {
     this.activeSession = session.sessionId;
     this.activeChat = d.chatId;
     this.replyBuf.set(session.sessionId, "");
-    this.setState("working", firstLine(d.text), d.chatId);
+    this.setState("working", firstLine(d.text) || "reading attached files", d.chatId);
     this.svc.bus.emitEvent({ type: "typing", chatId: d.chatId, agentId: a.id, on: true });
-    const text = this.compose(a, d, session);
-    this.log({ kind: "prompt", text: `${this.rt.gateway.authorName(d.fromType === "trigger" ? "system" : d.fromType, d.fromId)}: ${d.text}` }, d.chatId);
+    const attachmentNote = this.stageDeliveryFiles(a, d);
+    const text = this.compose(a, d, session, attachmentNote);
+    this.log({ kind: "prompt", text: `${this.rt.gateway.authorName(d.fromType === "trigger" ? "system" : d.fromType, d.fromId)}: ${d.text || "(attached files)"}` }, d.chatId);
     session.primed = true;
     session.lastSeenTs = now();
     let timer: NodeJS.Timeout | undefined;
@@ -532,8 +557,41 @@ export class AgentWorker {
     }
   }
 
+  /** Copy files attached to the delivered message into the agent's home/inbox, capped per delivery. */
+  private stageDeliveryFiles(a: Agent, d: Delivery): string {
+    if (!d.sourceMessageId) return "";
+    const files = this.svc.filesForMessage(d.sourceMessageId);
+    if (!files.length) return "";
+    const { home } = agentDirs(this.rt.opts.dataDir, a.id);
+    const lines: string[] = [];
+    let copiedBytes = 0;
+    for (const f of files) {
+      const clean = cleanFileName(f.name);
+      const src = fileDiskPath(this.rt.opts.dataDir, f.id);
+      if (!existsSync(src)) {
+        lines.push(`- ${clean} (${f.mime}, ${formatBytes(f.size)}) (skipped: file missing)`);
+        continue;
+      }
+      if (copiedBytes + f.size > MAX_DELIVERY_COPY_BYTES) {
+        lines.push(`- ${clean} (${f.mime}, ${formatBytes(f.size)}) (skipped: exceeds ${Math.round(MAX_DELIVERY_COPY_BYTES / (1024 * 1024))} MB per-delivery limit)`);
+        continue;
+      }
+      const relInbox = `inbox/${d.chatId}/${f.id}-${clean}`;
+      const hostDest = join(home, "inbox", d.chatId, `${f.id}-${clean}`);
+      try {
+        copyFileInHome(home, hostDest, src);
+        copiedBytes += f.size;
+        const visiblePath = a.sandbox === "docker" ? `/home/agent/${relInbox}` : hostDest;
+        lines.push(`- ${visiblePath} (${f.mime}, ${formatBytes(f.size)})`);
+      } catch {
+        lines.push(`- ${clean} (${f.mime}, ${formatBytes(f.size)}) (skipped: could not copy)`);
+      }
+    }
+    return lines.length ? `Attached files (in your home folder):\n${lines.join("\n")}` : "";
+  }
+
   /** What the CLI agent actually receives. The briefing goes in once per session. */
-  private compose(a: Agent, d: Delivery, s: SessionInfo): string {
+  private compose(a: Agent, d: Delivery, s: SessionInfo, attachmentNote = ""): string {
     const parts: string[] = [];
     const chat = this.svc.chat(d.chatId);
     if (!s.primed) {
@@ -557,8 +615,10 @@ export class AgentWorker {
         [
           "Rules:",
           "- Your final reply each turn is posted to the chat for you. Keep it short, friendly and in plain words. Don't use emoji as decoration.",
-          "- This conversation is your short-term memory. When asked about something said earlier, look back at the messages above first.",
-          "- Use the circlechat tools: handoff (ask another agent), remember / recall (long-term notes that outlive this chat), propose_plan, task_update, chat_history (older messages you can't see).",
+          "- A fenced ```mermaid code block is drawn as a diagram in the chat. Use it when a picture is clearer than text.",
+          "- This conversation is your short-term memory. When asked about something said earlier, look back at the messages above first, then use chat_search before saying you don't know.",
+          "- Use the circlechat tools: handoff (ask another agent), remember / recall (long-term notes), propose_plan, task_create / task_get / task_update / task_comment (tasks with description, priority and comments), schedule_create / schedule_list / schedule_update / schedule_delete (recurring schedules and one-off reminders), chat_search / chat_history (past messages), and chat_attach (send a file or picture from your home folder).",
+          "- Schedule times default to the time zone of the person asking. After creating or changing a schedule, confirm what you set up in one short sentence.",
           "- Only @mention another agent when you really need them. Never reply just to say thanks or OK.",
           "- Some tools need a person's approval. If something is denied or blocked, say so briefly and stop.",
           "- Never ask for, store or repeat passwords or keys.",
@@ -573,13 +633,17 @@ export class AgentWorker {
       // Show what happened in the chat since the agent last looked, so it isn't blind to others.
       const since = this.svc
         .messages(d.chatId, undefined, 30)
-        .filter((m) => m.ts > s.lastSeenTs && !(m.authorType === "agent" && m.authorId === a.id) && m.body !== d.text);
+        .filter((m) => m.ts > s.lastSeenTs && !(m.authorType === "agent" && m.authorId === a.id) && m.body !== d.text && !(d.text.includes("\n") && d.text.endsWith("\n" + m.body)));
       if (since.length)
         parts.push(
           "Since your last turn:\n" +
             since
               .slice(-15)
-              .map((m) => `${this.rt.gateway.authorName(m.authorType, m.authorId)}: ${firstLine(m.body, 300)}`)
+              .map((m) => {
+                const files: any[] = Array.isArray(m.meta?.files) ? m.meta.files : [];
+                const fileNote = files.length ? `${m.body ? " " : ""}[files: ${files.map((f) => f.name).join(", ")}]` : "";
+                return `${this.rt.gateway.authorName(m.authorType, m.authorId)}: ${firstLine(m.body, 300)}${fileNote}`;
+              })
               .join("\n"),
         );
     }
@@ -587,9 +651,11 @@ export class AgentWorker {
       d.fromType === "trigger"
         ? `trigger "${d.fromId}"`
         : `${this.rt.gateway.authorName(d.fromType, d.fromId)} (${d.fromType === "agent" ? "an agent" : "a person"})`;
-    if (d.fromType === "user" && mentions(d.text).some((h) => MENTION_ALL.has(h)) && this.svc.chatAgents(d.chatId).length > 1)
+    const msgBody = d.text.startsWith("In reply to ") && d.text.includes("\n") ? d.text.slice(d.text.indexOf("\n") + 1) : d.text;
+    if (d.fromType === "user" && mentions(msgBody).some((h) => MENTION_ALL.has(h)) && this.svc.chatAgents(d.chatId).length > 1)
       parts.push("This message went to every agent in the chat at once. Answer only the part that fits your job, keep it short, and don't repeat what the others will say.");
-    parts.push(`<<<MESSAGE>>>\nFrom ${from}:\n${d.text}\n<<<END>>>`);
+    const msgBlock = [d.text, attachmentNote].filter(Boolean).join("\n\n");
+    parts.push(`<<<MESSAGE>>>\nFrom ${from}:\n${msgBlock}\n<<<END>>>`);
     return parts.filter(Boolean).join("\n\n");
   }
 
@@ -606,13 +672,24 @@ export class AgentWorker {
       case "agent_thought_chunk":
         if (u.content?.type === "text") this.chunk("thought", u.content.text);
         break;
-      case "tool_call":
-        this.log({ kind: "tool", text: u.title ?? "tool", status: u.status ?? "pending", toolCallId: u.toolCallId, toolKind: u.kind });
-        if (this.status.state === "working") this.setState("working", u.title ?? this.status.detail, this.activeChat);
+      case "tool_call": {
+        let text = u.title ?? "tool";
+        if (text === "chat_search" && u.rawInput?.query) text = `chat_search "${String(u.rawInput.query).slice(0, 80)}"`;
+        this.log({ kind: "tool", text, status: u.status ?? "pending", toolCallId: u.toolCallId, toolKind: u.kind });
+        if (this.status.state === "working") this.setState("working", text || this.status.detail, this.activeChat);
         break;
-      case "tool_call_update":
-        this.log({ kind: "tool", text: u.title ?? "", status: u.status ?? "", toolCallId: u.toolCallId, toolKind: u.kind });
+      }
+      case "tool_call_update": {
+        let text = u.title ?? "";
+        let detail: string | undefined = typeof u.detail === "string" ? u.detail : undefined;
+        if (this.lastSearch && now() - this.lastSearch.ts < 5000 && (!text || text.includes("chat_search"))) {
+          if (!text || text === "chat_search") text = this.lastSearch.title;
+          if (!detail && this.lastSearch.detail) detail = this.lastSearch.detail;
+          this.lastSearch = undefined;
+        }
+        this.log({ kind: "tool", text, detail, status: u.status ?? "", toolCallId: u.toolCallId, toolKind: u.kind });
         break;
+      }
       case "plan":
         this.log({
           kind: "plan",
@@ -714,6 +791,9 @@ export class AgentRuntime {
     gateway.onWaiting = (agentId, waiting, detail) => {
       const w = this.workers.get(agentId);
       if (w && w.status.state !== "stopped") w.markWaiting(waiting, detail);
+    };
+    gateway.onToolDone = (agentId, _chatId, tool, args, result, isError) => {
+      this.workers.get(agentId)?.noteToolDone(tool, args, result, isError);
     };
     gateway.resolveContext = (agentId) => {
       const w = this.workers.get(agentId);

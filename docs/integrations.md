@@ -133,7 +133,8 @@ Defaults, when you have not set a policy:
 
 | Tool kind | Default |
 |---|---|
-| CircleChat's own tools (memory, plans, hand-offs) | Allow, always |
+| CircleChat's own tools (memory, plans, hand-offs, `schedule_list`) | Allow, always |
+| Schedule write tools (`schedule_create`, `schedule_update`, `schedule_delete`) | Ask for `ask` autonomy, Allow for `act` and `auto` |
 | Reads (GET, list, get) | Allow |
 | Writes (POST, PUT, PATCH, create, comment) | Ask |
 | Dangerous (DELETE, merge, delete branch) | Block |
@@ -212,15 +213,19 @@ curl -X POST https://chat.example.com/hooks/trg_xxx \
 
 ### Schedules
 
-A schedule trigger uses a 5-field cron expression: minute, hour, day of month, month, weekday. For example `30 8 * * 1-5` is 8:30 on weekdays. It supports `*`, lists (`1,15`), ranges (`1-5`) and steps (`*/10`). Weekday `0` and `7` are both Sunday.
+A schedule trigger uses a 5-field cron expression (minute, hour, day of month, month, weekday) or a one-off time (`at` / `runAt`) for reminders. For example `0 8 * * 1-5` is 08:00 on weekdays. Cron supports `*`, lists (`1,15`), ranges (`1-5`) and steps (`*/10`). Weekday `0` and `7` are both Sunday. Settings, Triggers includes a friendly picker (Once, Every hour, Every day, Weekdays, Weekly, Monthly, or Custom) and a searchable IANA time zone selector.
 
-- Times are in the server's local time zone.
-- Day of month and weekday must both match. This differs from standard cron, where either may match.
-- The server checks every 20 seconds and fires each schedule at most once per minute.
+- **Time zones:** Each schedule can store an IANA time zone (for example `Europe/Dublin` or `America/New_York`); empty means server local time. Times adjust across daylight saving changes: a wall-clock minute repeated when clocks fall back runs once, and a minute skipped when clocks spring forward does not run. Each person's browser time zone is remembered on their account and used as the default for new schedules and agent-created reminders.
+- **Day of month and weekday** must both match. This differs from standard cron, where either may match.
+- **End dates:** A repeating schedule can have an optional end date in its time zone. No run starts after that time. The last run before the end date receives a note that it is the final run, and after the end date the schedule switches off as **Ended** (it stays in the list with its history and can be extended by editing the date). One-off reminders run once and then mark themselves ended.
+- **Chat schedules:** Ask any agent in chat to set up a recurring schedule or one-off reminder. It creates the schedule for itself in that chat and posts an interactive schedule card. Builders, admins and the person who asked can pause, resume or delete it from the card or from the chat's info panel.
+- The server checks every 20 seconds and fires each schedule at most once per wall-clock minute.
 
-### Runs and replay
+### Runs, auto-pause and replay
 
-Every webhook call and schedule run is recorded with its status (delivered, skipped, rejected, failed) and its body. You can replay a run from Settings, Triggers. Each run posts a trigger card in the chat and starts a new goal, so hand-offs from it get their own 5 hops.
+Every webhook call and schedule run is recorded with its status (`delivered`, `skipped`, `rejected`, `failed`), any failure reason, and its body. Delivery outcomes (budget reached, turn error, missing or archived agent, removed from chat) update the run row when the turn finishes. You can replay a run from Settings, Triggers. Each run posts a trigger card in the chat and starts a new goal, so hand-offs from it get their own 5 hops.
+
+If any trigger (schedule or webhook) fails **5 times in a row**, CircleChat automatically pauses it (`paused_reason = 'failures'`) and posts a system message in the target chat with the last error and a **Resume** action. A successful run or resuming resets the failure count. Rejected webhook signatures do not count toward the failure limit.
 
 ## Slack bridge
 

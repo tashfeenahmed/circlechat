@@ -7,7 +7,7 @@ import { join } from "node:path";
 import { hashPassword, verifyPassword, Vault, hmac, safeEqual } from "../server/src/crypto.ts";
 import { openDb } from "../server/src/db.ts";
 import { appendToolCall, verifyChain, redact } from "../server/src/toollog.ts";
-import { parseCron, cronMatches, matches, render } from "../server/src/triggers.ts";
+import { parseCron, cronMatches, matches, render, isValidTimeZone, nextRun, describeCron, formatInZone, minIntervalMinutes, parseIsoInZone } from "../server/src/triggers.ts";
 import { mentions, looksSecret } from "../server/src/services.ts";
 import { inspectAgentFolder } from "../server/src/importer.ts";
 import { newMasterKey } from "../server/src/app.ts";
@@ -65,6 +65,95 @@ test("cron parsing and matching", () => {
   assert.throws(() => parseCron("* * *"));
   assert.throws(() => parseCron("60 * * * *"));
   assert.throws(() => parseCron("*/0 * * * *"));
+});
+
+test("time zones: validation, cron matching, DST transitions and month ends", () => {
+  assert.ok(isValidTimeZone(""));
+  assert.ok(isValidTimeZone("UTC"));
+  assert.ok(isValidTimeZone("Europe/Dublin"));
+  assert.ok(isValidTimeZone("America/New_York"));
+  assert.ok(isValidTimeZone("Asia/Kolkata"));
+  assert.ok(!isValidTimeZone("Mars/Olympus"));
+  assert.ok(!isValidTimeZone("+05:00"));
+  assert.ok(!isValidTimeZone("not a zone"));
+
+  // Europe/Dublin: winter (GMT = UTC+0) vs summer (IST = UTC+1)
+  const weekdays8 = parseCron("0 8 * * 1-5");
+  assert.ok(cronMatches(weekdays8, new Date("2026-03-27T08:00:00Z"), "Europe/Dublin")); // Fri before DST
+  assert.ok(!cronMatches(weekdays8, new Date("2026-03-30T08:00:00Z"), "Europe/Dublin")); // Mon after DST (09:00 IST)
+  assert.ok(cronMatches(weekdays8, new Date("2026-03-30T07:00:00Z"), "Europe/Dublin")); // Mon after DST (08:00 IST)
+
+  // Europe/Dublin spring forward (Sun 29 Mar 2026: 01:00 GMT -> 02:00 IST)
+  assert.equal(
+    nextRun("30 1 * * *", "Europe/Dublin", new Date("2026-03-29T00:00:00Z"))?.toISOString(),
+    "2026-03-30T00:30:00.000Z",
+    "skipped 01:30 on Dublin spring-forward does not run",
+  );
+  assert.equal(
+    nextRun("0 8 * * 1-5", "Europe/Dublin", new Date("2026-03-27T08:00:00Z"))?.toISOString(),
+    "2026-03-30T07:00:00.000Z",
+    "weekday 08:00 shifts UTC instant across Dublin spring-forward",
+  );
+
+  // Europe/Dublin fall back (Sun 25 Oct 2026: 02:00 IST -> 01:00 GMT)
+  assert.equal(
+    nextRun("30 1 * * *", "Europe/Dublin", new Date("2026-10-25T00:00:00Z"))?.toISOString(),
+    "2026-10-25T00:30:00.000Z",
+    "first occurrence of 01:30 runs",
+  );
+  assert.equal(
+    nextRun("30 1 * * *", "Europe/Dublin", new Date("2026-10-25T00:30:00Z"))?.toISOString(),
+    "2026-10-26T01:30:00.000Z",
+    "second occurrence of 01:30 is skipped",
+  );
+
+  // America/New_York spring forward (Sun 8 Mar 2026: 02:00 EST -> 03:00 EDT)
+  assert.equal(
+    nextRun("30 2 * * *", "America/New_York", new Date("2026-03-08T06:00:00Z"))?.toISOString(),
+    "2026-03-09T06:30:00.000Z",
+    "skipped 02:30 on New York spring-forward does not run",
+  );
+  assert.equal(
+    nextRun("0 8 * * 1-5", "America/New_York", new Date("2026-03-06T13:00:00Z"))?.toISOString(),
+    "2026-03-09T12:00:00.000Z",
+    "weekday 08:00 shifts from 13:00Z to 12:00Z across New York spring-forward",
+  );
+
+  // America/New_York fall back (Sun 1 Nov 2026: 02:00 EDT -> 01:00 EST)
+  assert.equal(
+    nextRun("30 1 * * *", "America/New_York", new Date("2026-11-01T05:00:00Z"))?.toISOString(),
+    "2026-11-01T05:30:00.000Z",
+    "first 01:30 EDT runs",
+  );
+  assert.equal(
+    nextRun("30 1 * * *", "America/New_York", new Date("2026-11-01T05:30:00Z"))?.toISOString(),
+    "2026-11-02T06:30:00.000Z",
+    "second 01:30 EST is skipped",
+  );
+
+  // Month ends & leap year & day-of-month AND weekday
+  assert.equal(nextRun("0 9 31 * *", "UTC", new Date("2026-01-31T09:00:00Z"))?.toISOString(), "2026-03-31T09:00:00.000Z");
+  assert.equal(nextRun("0 9 29 2 *", "UTC", new Date("2026-01-01T00:00:00Z"))?.toISOString(), "2028-02-29T09:00:00.000Z");
+  assert.equal(nextRun("0 9 13 * 5", "UTC", new Date("2026-01-01T00:00:00Z"))?.toISOString(), "2026-02-13T09:00:00.000Z");
+
+  // Human-readable descriptions
+  assert.equal(describeCron("0 8 * * 1-5", "Europe/Dublin"), "Weekdays at 08:00, Europe/Dublin");
+  assert.equal(describeCron("15 * * * *", "UTC"), "Every hour at :15, UTC");
+  assert.equal(describeCron("30 9 * * *", ""), "Every day at 09:30, server time");
+  assert.equal(describeCron("0 10 * * 1,3,5", "America/New_York"), "Mon, Wed, Fri at 10:00, America/New_York");
+  assert.equal(describeCron("0 9 1 * *", "Europe/Dublin"), "Monthly on day 1 at 09:00, Europe/Dublin");
+  assert.equal(formatInZone(new Date("2026-12-02T08:00:00Z").getTime(), "Europe/Dublin"), "Wed 2 Dec, 08:00");
+
+  // Minimum repeat interval & ISO parsing in a zone
+  assert.equal(minIntervalMinutes(parseCron("* * * * *")), 1);
+  assert.equal(minIntervalMinutes(parseCron("*/4 * * * *")), 4);
+  assert.equal(minIntervalMinutes(parseCron("*/5 * * * *")), 5);
+  assert.equal(minIntervalMinutes(parseCron("0,3 9 * * *")), 3);
+  assert.equal(minIntervalMinutes(parseCron("2,58 8-9 * * *")), 4);
+  assert.equal(minIntervalMinutes(parseCron("0 8 * * 1-5")), Infinity);
+  assert.equal(new Date(parseIsoInZone("2026-07-01T09:00:00", "Europe/Dublin")).toISOString(), "2026-07-01T08:00:00.000Z");
+  assert.equal(new Date(parseIsoInZone("2026-12-01T09:00:00", "Europe/Dublin")).toISOString(), "2026-12-01T09:00:00.000Z");
+  assert.equal(new Date(parseIsoInZone("2026-12-01T09:00:00Z", "America/New_York")).toISOString(), "2026-12-01T09:00:00.000Z");
 });
 
 test("webhook filters and prompt templates", () => {
@@ -364,4 +453,40 @@ test("the open-source app ships no telemetry", async () => {
     assert.doesNotMatch(readFileSync(join(root, f), "utf8"), /neu\.so|openpanel|glitchtip|sentry_key/i, f);
   }
   assert.equal(existsSync(join(root, "web/public/monitoring.js")), false);
+});
+
+test("drafts: keyed by user and chat, capped at 20000 chars, debounced, cleared per user", async () => {
+  const { DraftWriter, loadUserDrafts, MAX_DRAFT_LEN } = await import("../web/src/drafts.ts");
+  const data = new Map<string, string>();
+  const storage = {
+    get length() {
+      return data.size;
+    },
+    key: (i: number) => [...data.keys()][i] ?? null,
+    getItem: (k: string) => data.get(k) ?? null,
+    setItem: (k: string, v: string) => void data.set(k, v),
+    removeItem: (k: string) => void data.delete(k),
+  };
+  const w = new DraftWriter(30, storage);
+  w.schedule("u_1", "c_a", "hello");
+  w.schedule("u_1", "c_a", "hello world");
+  assert.equal(data.size, 0, "write is debounced");
+  await new Promise((r) => setTimeout(r, 60));
+  assert.deepEqual(loadUserDrafts("u_1", storage), { c_a: "hello world" });
+  assert.deepEqual(loadUserDrafts("u_2", storage), {}, "other user does not see drafts");
+  // cap at 20,000 characters
+  w.schedule("u_1", "c_b", "x".repeat(MAX_DRAFT_LEN + 500));
+  w.flushAll();
+  assert.equal(loadUserDrafts("u_1", storage).c_b.length, MAX_DRAFT_LEN);
+  // user 2 draft stays separate
+  w.schedule("u_2", "c_a", "other account draft");
+  w.flushAll();
+  // clear single chat
+  w.clear("u_1", "c_a");
+  assert.equal(loadUserDrafts("u_1", storage).c_a, undefined);
+  assert.equal(loadUserDrafts("u_1", storage).c_b.length, MAX_DRAFT_LEN);
+  // clear all for user 1 on sign-out, leaving user 2 intact
+  w.clearUser("u_1");
+  assert.deepEqual(loadUserDrafts("u_1", storage), {});
+  assert.deepEqual(loadUserDrafts("u_2", storage), { c_a: "other account draft" });
 });

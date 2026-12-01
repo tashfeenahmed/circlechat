@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Engine definitions: how to start each CLI agent so it speaks ACP on stdio,
 // either inside its own Docker sandbox or (dev only) as a local process.
-import { mkdirSync, existsSync, lstatSync, unlinkSync, openSync, writeSync, closeSync, chmodSync, constants as FS } from "node:fs";
+import { mkdirSync, existsSync, lstatSync, unlinkSync, openSync, readSync, writeSync, closeSync, chmodSync, constants as FS } from "node:fs";
 import { join, resolve, dirname, relative, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createRequire } from "node:module";
@@ -77,7 +77,35 @@ function ensure(dir: string): string {
  * server file; writing through it would overwrite that file. Any link on the way is
  * removed and replaced with a real folder or file, and the final open refuses links.
  */
-export function writeInHome(home: string, path: string, content: string): void {
+export function writeInHome(home: string, path: string, content: string | Uint8Array): void {
+  const fd = openWriteInHome(home, path);
+  try {
+    if (typeof content === "string") writeSync(fd, content);
+    else writeSync(fd, content);
+  } finally {
+    closeSync(fd);
+  }
+}
+
+/** Copy a file into an agent's home without following links, streaming in 64 KB chunks. */
+export function copyFileInHome(home: string, destPath: string, srcPath: string): void {
+  const dstFd = openWriteInHome(home, destPath);
+  const srcFd = openSync(srcPath, FS.O_RDONLY);
+  try {
+    const buf = Buffer.allocUnsafe(64 * 1024);
+    for (;;) {
+      const n = readSync(srcFd, buf, 0, buf.length, null);
+      if (n <= 0) break;
+      let off = 0;
+      while (off < n) off += writeSync(dstFd, buf, off, n - off);
+    }
+  } finally {
+    closeSync(srcFd);
+    closeSync(dstFd);
+  }
+}
+
+function openWriteInHome(home: string, path: string): number {
   const rel = relative(home, path);
   if (!rel || rel.startsWith("..") || rel.startsWith(sep)) throw new Error(`refusing to write outside the agent home: ${path}`);
   const parts = rel.split(sep);
@@ -90,12 +118,7 @@ export function writeInHome(home: string, path: string, content: string): void {
   }
   const st = lstatSync(path, { throwIfNoEntry: false });
   if (st && !st.isFile()) unlinkSync(path); // a link (or anything else) where the file should be
-  const fd = openSync(path, FS.O_WRONLY | FS.O_CREAT | FS.O_TRUNC | FS.O_NOFOLLOW, 0o600);
-  try {
-    writeSync(fd, content);
-  } finally {
-    closeSync(fd);
-  }
+  return openSync(path, FS.O_WRONLY | FS.O_CREAT | FS.O_TRUNC | FS.O_NOFOLLOW, 0o600);
 }
 
 /** Path the engine sees for the agent home: /home/agent in docker, the real folder locally. */

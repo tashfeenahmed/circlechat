@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Search across agents, chats, messages and tasks.
 import { useEffect, useRef, useState, type ReactNode } from "react";
-import { api, type Agent, type Chat, type Task } from "../api.ts";
+import { api, type Agent, type Chat, type MessageFile, type Task } from "../api.ts";
 import { useStore } from "../store.tsx";
 import { AgentAv, Empty, Filters, Icon, UserAv, shortWhen } from "../ui/ui.tsx";
 import { ChatAvatar, TaskBox, chatTitle } from "./Chats.tsx";
@@ -9,7 +9,7 @@ import { ChatAvatar, TaskBox, chatTitle } from "./Chats.tsx";
 interface Results {
   agents: Agent[];
   chats: Chat[];
-  messages: { id: string; chatId: string; authorType: string; authorId: string; body: string; ts: number }[];
+  messages: { id: string; chatId: string; authorType: string; authorId: string; body: string; ts: number; files?: MessageFile[] }[];
   tasks: Task[];
 }
 
@@ -140,7 +140,17 @@ export function SearchScreen({ q: initial }: { q: string }) {
                         <div className="small muted">
                           <b style={{ color: "var(--ink)" }}>{who}</b> in {c ? chatTitle(c, agent) : "a chat"} · {shortWhen(m.ts)}
                         </div>
-                        <div>{hl(m.body, q)}</div>
+                        {m.body && <div>{hl(m.body, q)}</div>}
+                        {m.files && m.files.length > 0 && (
+                          <div className="search-files">
+                            {m.files.map((f) => (
+                              <span key={f.id} className="file-mark">
+                                <Icon n="file" size="sm" />
+                                <span>{hl(f.name, q)}</span>
+                              </span>
+                            ))}
+                          </div>
+                        )}
                       </div>
                     </div>
                   );
