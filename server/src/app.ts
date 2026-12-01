@@ -12,6 +12,7 @@ import { AgentRuntime } from "./agents/runtime.ts";
 import { ENGINES, dockerfileFor, REPO_ROOT, type ModelProvider } from "./agents/engines.ts";
 import { Triggers } from "./triggers.ts";
 import { SlackBridge } from "./bridges/slack.ts";
+import { maxUploadBytes } from "./files.ts";
 
 const execFileP = promisify(execFile);
 
@@ -25,6 +26,8 @@ export interface AppConfig {
   trustProxy?: boolean;
   /** start the most recently used agents at boot so the first reply is quick */
   warmOnBoot?: boolean;
+  /** max upload size in MB (default 25, env CIRCLECHAT_MAX_UPLOAD_MB) */
+  maxUploadMb?: number;
 }
 
 export interface StoredProvider {
@@ -46,6 +49,7 @@ export class App {
   triggers: Triggers;
   bridges = new Map<string, SlackBridge>();
   engineJobs = new Map<string, { state: "running" | "done" | "error"; log: string }>();
+  private orphanTimer?: NodeJS.Timeout;
 
   cfg: AppConfig;
 
@@ -54,7 +58,11 @@ export class App {
     this.db = openDb(join(cfg.dataDir, "circlechat.db"));
     this.vault = new Vault(cfg.masterKey);
     this.svc = new Services(this.db, this.bus);
-    this.gateway = new Gateway(this.db, this.svc, this.vault, { approvalTimeoutMs: cfg.approvalTtlMs });
+    this.gateway = new Gateway(this.db, this.svc, this.vault, {
+      approvalTimeoutMs: cfg.approvalTtlMs,
+      dataDir: cfg.dataDir,
+      maxUploadBytes: maxUploadBytes(cfg.maxUploadMb),
+    });
     this.runtime = new AgentRuntime(this.db, this.svc, this.gateway, this.bus, {
       dataDir: cfg.dataDir,
       idleSleepMs: cfg.idleSleepMs ?? 15 * 60_000,
@@ -64,6 +72,7 @@ export class App {
     });
     this.runtime.approvalTtlMs = cfg.approvalTtlMs;
     this.triggers = new Triggers(this.db, this.svc);
+    this.gateway.triggers = this.triggers;
   }
 
   start(): void {
@@ -76,8 +85,12 @@ export class App {
     });
     this.triggers.start();
     void this.startBridges();
+    this.svc.cleanupOrphanFiles(this.cfg.dataDir);
+    this.orphanTimer = setInterval(() => this.svc.cleanupOrphanFiles(this.cfg.dataDir), 3600_000);
+    this.orphanTimer.unref();
   }
   async stop(): Promise<void> {
+    clearInterval(this.orphanTimer);
     this.triggers.stop();
     for (const b of this.bridges.values()) b.stop();
     await this.runtime.shutdown();

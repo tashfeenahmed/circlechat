@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Settings: server (and, for the owner, data export and delete), engines, models and keys (with spend), Slack bridge,
 // and the integrations: apps, MCP servers, triggers and the tool log.
-import { useCallback, useEffect, useState } from "react";
-import { api } from "../api.ts";
+import { useCallback, useEffect, useState, type FormEvent } from "react";
+import { api, type ApiKey } from "../api.ts";
 import { useStore } from "../store.tsx";
-import { AgentAv, COLOURS, EngIcon, Empty, Icon, Modal, UserAv, dollars } from "../ui/ui.tsx";
+import { triggerInstall, usePwaInstall } from "../pwa.ts";
+import { AgentAv, COLOURS, EngIcon, Empty, Icon, Modal, UserAv, ago, dollars } from "../ui/ui.tsx";
 import { chatTitle } from "./Chats.tsx";
 import { Apps, McpServers, ToolLog, Triggers } from "./Integrations.tsx";
 
@@ -31,10 +32,11 @@ export function SettingsScreen({ section, id }: { section: string; id?: string }
         </div>
         <div className="scroll" style={{ marginTop: 8 }}>
           {it("server", "server", "Server", "Workspace, you, notifications")}
+          {it("keys", "key", "API keys", "Personal keys for scripts")}
           {hosted && isAdmin && it("credits", "dollar", "Credits", "AI credits for CircleChat models")}
           {hosted && isAdmin && it("hosting", "globe", "Hosting", "Plan, backups, server, domain")}
           {it("engines", "cpu", "Engines", "The CLI agents on this server")}
-          {it("models", "key", "Models and keys", "Providers and spending")}
+          {it("models", "sliders", "Models and keys", "Providers and spending")}
           {it("slack", "link", "Slack bridge", "Mirror a chat to Slack")}
           <div className="label" style={{ padding: "18px 24px 6px" }}>Integrations</div>
           {it("apps", "plug", "Apps", "Slack, Notion, GitHub and more")}
@@ -45,6 +47,7 @@ export function SettingsScreen({ section, id }: { section: string; id?: string }
       </div>
       <div className="convo pane" style={{ background: "var(--bg)" }}>
         {section === "server" && <Server />}
+        {section === "keys" && <ApiKeys />}
         {section === "hosting" && hosted && isAdmin && <Hosting />}
         {section === "credits" && hosted && isAdmin && <Credits />}
         {section === "engines" && <Engines />}
@@ -61,9 +64,11 @@ export function SettingsScreen({ section, id }: { section: string; id?: string }
 
 // ---------------------------------------------------------------- server
 function Server() {
-  const { workspace, setWorkspace, version, me, isAdmin, fail, toast, hosted } = useStore();
+  const { workspace, setWorkspace, version, me, isAdmin, fail, toast, hosted, clearAllDrafts } = useStore();
   const [name, setName] = useState(workspace);
   const [perm, setPerm] = useState(typeof Notification === "undefined" ? "unsupported" : Notification.permission);
+  const [changingPw, setChangingPw] = useState(false);
+  const pwa = usePwaInstall();
   const save = async () => {
     try {
       await api.put("/api/settings", { workspace: name });
@@ -74,6 +79,7 @@ function Server() {
     }
   };
   const logout = async () => {
+    clearAllDrafts();
     try {
       await api.post("/api/logout");
     } finally {
@@ -110,16 +116,16 @@ function Server() {
           <span className="right num">{version}</span>
         </div>
       </div>
-      <div className="sect">Desktop notifications</div>
+      <div className="sect">This device</div>
       <div className="group">
         <div className="it">
           <span className="ic">
             <Icon n="bell" />
           </span>
           <div className="grow">
-            When an agent needs your OK or messages you
+            Notifications
             <div className="small muted">
-              {perm === "granted" ? "On for this browser" : perm === "denied" ? "Blocked. Allow notifications for this site in your browser settings." : perm === "unsupported" ? "This browser can't show notifications." : "Off for this browser"}
+              {perm === "granted" ? "On for this browser" : perm === "denied" ? "Blocked. Allow notifications for this site in your browser settings." : perm === "unsupported" ? "This browser can't show notifications." : "When an agent needs your OK or messages you"}
             </div>
           </div>
           {perm === "default" && (
@@ -129,24 +135,316 @@ function Server() {
           )}
           {perm === "granted" && <span className="status done">On</span>}
         </div>
+        {!pwa.standalone && !pwa.desktop && (
+          <div className="it">
+            <span className="ic">
+              <Icon n="monitor" />
+            </span>
+            <div className="grow">
+              Install the app
+              <div className="small muted">
+                {pwa.iosSafari
+                  ? "Tap Share, then Add to Home Screen."
+                  : pwa.canPrompt
+                    ? "Open CircleChat in its own window with no browser bars."
+                    : "Use your browser menu to install or add to your home screen."}
+              </div>
+            </div>
+            {pwa.canPrompt && (
+              <button
+                className="btn sm primary"
+                onClick={async () => {
+                  const ok = await triggerInstall();
+                  if (ok) toast("Installing CircleChat");
+                }}
+              >
+                Install
+              </button>
+            )}
+          </div>
+        )}
       </div>
       <div className="sect">You</div>
       <div className="group">
         <div className="it">
           <UserAv u={me} />
-          <div className="grow">
+          <div className="grow" style={{ minWidth: 0 }}>
             <b style={{ fontWeight: 600 }}>{me.name}</b>
-            <div className="small muted">
+            <div className="small muted ellip">
               {me.email} · {me.role.charAt(0).toUpperCase() + me.role.slice(1)}
             </div>
           </div>
-          <button className="btn sm" onClick={logout}>
-            Sign out
-          </button>
+          <div className="it-actions">
+            <button className="btn sm" onClick={() => setChangingPw(true)}>
+              Change password
+            </button>
+            <button className="btn sm" onClick={logout}>
+              Sign out
+            </button>
+          </div>
         </div>
       </div>
       {me.role === "owner" && !hosted && <YourData workspace={workspace} />}
+      {changingPw && <ChangePasswordModal onClose={() => setChangingPw(false)} />}
     </div>
+  );
+}
+
+function ChangePasswordModal({ onClose }: { onClose: () => void }) {
+  const { fail, toast } = useStore();
+  const [currentPassword, setCurrentPassword] = useState("");
+  const [password, setPassword] = useState("");
+  const [revokeKeys, setRevokeKeys] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const save = async (e?: FormEvent) => {
+    e?.preventDefault();
+    if (busy || !currentPassword || password.length < 8) return;
+    setBusy(true);
+    try {
+      await api.patch("/api/me", { currentPassword, password, revokeKeys });
+      toast(revokeKeys ? "Password changed and API keys revoked" : "Password changed");
+      onClose();
+    } catch (err) {
+      fail(err);
+    } finally {
+      setBusy(false);
+    }
+  };
+  return (
+    <Modal
+      title="Change password"
+      onClose={onClose}
+      width={460}
+      footer={
+        <>
+          <button className="btn ghost" style={{ marginLeft: "auto" }} onClick={onClose}>
+            Cancel
+          </button>
+          <button className="btn primary" disabled={busy || !currentPassword || password.length < 8} onClick={() => save()}>
+            Save
+          </button>
+        </>
+      }
+    >
+      <form className="form" onSubmit={save}>
+        <div>
+          <label className="label" htmlFor="pw-cur">Current password</label>
+          <input id="pw-cur" className="input sm" type="password" value={currentPassword} onChange={(e) => setCurrentPassword(e.target.value)} autoFocus autoComplete="current-password" />
+        </div>
+        <div>
+          <label className="label" htmlFor="pw-new">New password</label>
+          <input id="pw-new" className="input sm" type="password" value={password} onChange={(e) => setPassword(e.target.value)} minLength={8} autoComplete="new-password" />
+          <div className="hint">At least 8 characters. Other browser sessions are signed out.</div>
+        </div>
+        <label className="check-row">
+          <input type="checkbox" checked={revokeKeys} onChange={(e) => setRevokeKeys(e.target.checked)} />
+          Also revoke my API keys
+        </label>
+        <button type="submit" hidden />
+      </form>
+    </Modal>
+  );
+}
+
+// ---------------------------------------------------------------- personal API keys
+function shortDate(ts: number): string {
+  return new Date(ts).toLocaleDateString(undefined, { day: "numeric", month: "short", year: "numeric" });
+}
+
+function ApiKeys() {
+  const { fail, toast } = useStore();
+  const [keys, setKeys] = useState<ApiKey[]>([]);
+  const [creating, setCreating] = useState(false);
+  const [created, setCreated] = useState<{ name: string; token: string } | null>(null);
+  const [copied, setCopied] = useState(false);
+  const [revoking, setRevoking] = useState<ApiKey | null>(null);
+  const [busy, setBusy] = useState(false);
+
+  const load = useCallback(() => {
+    api
+      .get<{ keys: ApiKey[] }>("/api/keys")
+      .then((r) => setKeys(r.keys))
+      .catch(fail);
+  }, [fail]);
+  useEffect(() => {
+    load();
+  }, [load]);
+
+  const copy = async (val: string) => {
+    try {
+      await navigator.clipboard.writeText(val);
+      setCopied(true);
+      toast("Key copied");
+      setTimeout(() => setCopied(false), 2000);
+    } catch {
+      toast("Select the key and copy it", true);
+    }
+  };
+
+  const confirmRevoke = async () => {
+    if (!revoking || busy) return;
+    setBusy(true);
+    try {
+      await api.del(`/api/keys/${revoking.id}`);
+      toast("Key revoked");
+      setRevoking(null);
+      load();
+    } catch (e) {
+      fail(e);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const curlExample = created
+    ? `curl -H "Authorization: Bearer ${created.token}" \\\n  ${location.origin}/api/chats`
+    : "";
+
+  return (
+    <div className="page">
+      <div className="row">
+        <h2 className="h2">API keys</h2>
+        <button className="btn primary sm" style={{ marginLeft: "auto" }} onClick={() => setCreating(true)} disabled={keys.length >= 10}>
+          <Icon n="plus" size="sm" />
+          New key
+        </button>
+      </div>
+      <p className="muted" style={{ marginTop: 4 }}>
+        Use a personal key to call the HTTP API from scripts. Keys act with your role and chat access.
+      </p>
+
+      {created && (
+        <div className="key-once" role="region" aria-label="New API key">
+          <div className="row">
+            <b>{created.name}</b>
+            <button className="btn sm ghost" style={{ marginLeft: "auto" }} onClick={() => setCreated(null)}>
+              Done
+            </button>
+          </div>
+          <div className="key-once-banner">You will not see this key again.</div>
+          <div className="copy-row">
+            <input
+              className="input sm mono"
+              readOnly
+              value={created.token}
+              aria-label="New API key value"
+              onFocus={(e) => e.currentTarget.select()}
+            />
+            <button type="button" className="btn primary sm" onClick={() => copy(created.token)}>
+              {copied ? "Copied" : "Copy"}
+            </button>
+          </div>
+          <div className="small muted">Try it from a terminal:</div>
+          <pre className="code-block">{curlExample}</pre>
+        </div>
+      )}
+
+      <div className="sect">Your keys</div>
+      <div className="group">
+        {keys.length === 0 && (
+          <div className="it small muted">No API keys yet. Create one to call the HTTP API from scripts.</div>
+        )}
+        {keys.map((k) => (
+          <div key={k.id} className="it">
+            <span className="ic">
+              <Icon n="key" size="sm" />
+            </span>
+            <div className="grow" style={{ minWidth: 0 }}>
+              <b style={{ fontWeight: 600 }}>{k.name}</b>{" "}
+              <code>{k.prefix}…</code>
+              <div className="small muted">
+                Created {shortDate(k.createdAt)} · Last used {k.lastUsedAt ? ago(k.lastUsedAt) : "never"}
+              </div>
+            </div>
+            <button className="btn sm ghost danger" onClick={() => setRevoking(k)}>
+              Revoke
+            </button>
+          </div>
+        ))}
+      </div>
+      <p className="small muted" style={{ marginTop: 12 }}>
+        Up to 10 active keys per person. API keys cannot manage keys, invites or change your password.
+      </p>
+
+      {creating && (
+        <NewKeyModal
+          onClose={() => setCreating(false)}
+          onCreated={(k) => {
+            setCreating(false);
+            setCreated(k);
+            setCopied(false);
+            load();
+          }}
+        />
+      )}
+      {revoking && (
+        <Modal
+          title={`Revoke "${revoking.name}"?`}
+          sub="Scripts using this key will stop working right away."
+          onClose={() => setRevoking(null)}
+          width={440}
+          footer={
+            <>
+              <button className="btn ghost" style={{ marginLeft: "auto" }} onClick={() => setRevoking(null)}>
+                Cancel
+              </button>
+              <button className="btn danger" disabled={busy} onClick={confirmRevoke}>
+                Revoke
+              </button>
+            </>
+          }
+        >
+          <div className="small muted">
+            Key prefix: <code>{revoking.prefix}…</code>
+          </div>
+        </Modal>
+      )}
+    </div>
+  );
+}
+
+function NewKeyModal({ onClose, onCreated }: { onClose: () => void; onCreated: (r: { name: string; token: string }) => void }) {
+  const { fail } = useStore();
+  const [name, setName] = useState("");
+  const [busy, setBusy] = useState(false);
+  const create = async (e?: FormEvent) => {
+    e?.preventDefault();
+    if (!name.trim() || busy) return;
+    setBusy(true);
+    try {
+      const r = await api.post<{ key: ApiKey; token: string }>("/api/keys", { name: name.trim() });
+      onCreated({ name: r.key.name, token: r.token });
+    } catch (err) {
+      fail(err);
+    } finally {
+      setBusy(false);
+    }
+  };
+  return (
+    <Modal
+      title="New API key"
+      onClose={onClose}
+      width={440}
+      footer={
+        <>
+          <button className="btn ghost" style={{ marginLeft: "auto" }} onClick={onClose}>
+            Cancel
+          </button>
+          <button className="btn primary" disabled={busy || !name.trim()} onClick={() => create()}>
+            Create key
+          </button>
+        </>
+      }
+    >
+      <form className="form" onSubmit={create}>
+        <div>
+          <label className="label" htmlFor="key-name">Name</label>
+          <input id="key-name" className="input sm" value={name} onChange={(e) => setName(e.target.value)} placeholder="CI deploy script" maxLength={60} autoFocus />
+          <div className="hint">A short name so you know what uses this key.</div>
+        </div>
+        <button type="submit" hidden />
+      </form>
+    </Modal>
   );
 }
 

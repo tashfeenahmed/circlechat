@@ -17,6 +17,7 @@
     "vite": "^8.3.8"
   },
   "dependencies": {
+    "mermaid": "^12.4.1",
     "react": "^19.3.1",
     "react-dom": "^19.3.1",
     "react-markdown": "10.1.0",

@@ -3,8 +3,26 @@
 // websocket, a tiny router and toasts.
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { api, type Agent, type Approval, type BusEvent, type Chat, type User } from "./api.ts";
+import { DraftWriter, clampDraft, loadUserDrafts } from "./drafts.ts";
 
 // ---------------------------------------------------------------- router
+// ---------------------------------------------------------------- phone layout
+// Under 760px the app shows one pane at a time: a list, or the thing picked
+// from it (with a back bar), and the rail becomes a tab bar at the bottom.
+export const PHONE_QUERY = "(max-width: 760px)";
+export const isPhone = (): boolean => typeof matchMedia === "function" && matchMedia(PHONE_QUERY).matches;
+export function usePhone(): boolean {
+  const [phone, setPhone] = useState(isPhone);
+  useEffect(() => {
+    if (typeof matchMedia !== "function") return;
+    const mq = matchMedia(PHONE_QUERY);
+    const on = () => setPhone(mq.matches);
+    mq.addEventListener("change", on);
+    return () => mq.removeEventListener("change", on);
+  }, []);
+  return phone;
+}
+
 export function usePath(): [string, (to: string, replace?: boolean) => void] {
   const [path, setPath] = useState(location.pathname + location.search);
   useEffect(() => {
@@ -105,6 +123,12 @@ interface Store {
   hosted: boolean;
   isBuilder: boolean;
   openChatId: string;
+  drafts: Record<string, string>;
+  typingDraftChatId: string;
+  setTypingDraftChatId: (chatId: string) => void;
+  setDraft: (chatId: string, text: string) => void;
+  clearDraft: (chatId: string) => void;
+  clearAllDrafts: () => void;
 }
 const Ctx = createContext<Store | null>(null);
 export const useStore = (): Store => {
@@ -114,7 +138,22 @@ export const useStore = (): Store => {
 };
 
 export function StoreProvider(props: { me: User; workspace: string; version: string; hosted?: boolean; children: ReactNode; path: string; go: (to: string, replace?: boolean) => void }) {
-  const { me, path, go } = props;
+  const { path, go } = props;
+  const [me, setMe] = useState<User>(props.me);
+  useEffect(() => setMe(props.me), [props.me]);
+  // Remember this person's browser time zone whenever it differs from what the server has.
+  useEffect(() => {
+    let browserTz = "";
+    try {
+      browserTz = Intl.DateTimeFormat().resolvedOptions().timeZone || "";
+    } catch {}
+    if (browserTz && browserTz !== (props.me.tz ?? "")) {
+      api
+        .patch<{ user: User }>("/api/me", { tz: browserTz })
+        .then((r) => r?.user && setMe(r.user))
+        .catch(() => {});
+    }
+  }, [props.me.id, props.me.tz]);
   const [workspace, setWorkspace] = useState(props.workspace);
   const [agents, setAgents] = useState<Agent[]>([]);
   const [users, setUsers] = useState<User[]>([]);
@@ -122,6 +161,63 @@ export function StoreProvider(props: { me: User; workspace: string; version: str
   const [pending, setPending] = useState<Approval[]>([]);
   const [toastMsg, setToast] = useState<{ msg: string; bad: boolean } | null>(null);
   const toastTimer = useRef<number | undefined>(undefined);
+  const draftWriter = useRef<DraftWriter | null>(null);
+  if (!draftWriter.current) draftWriter.current = new DraftWriter(250);
+  const [drafts, setDrafts] = useState<Record<string, string>>(() => loadUserDrafts(me.id));
+  const [typingDraftChatId, setTypingDraftChatId] = useState("");
+
+  useEffect(() => {
+    setDrafts(loadUserDrafts(me.id));
+    setTypingDraftChatId("");
+  }, [me.id]);
+
+  useEffect(() => {
+    const flush = () => draftWriter.current?.flushAll();
+    window.addEventListener("beforeunload", flush);
+    window.addEventListener("pagehide", flush);
+    return () => {
+      flush();
+      window.removeEventListener("beforeunload", flush);
+      window.removeEventListener("pagehide", flush);
+    };
+  }, []);
+
+  const setDraft = useCallback(
+    (chatId: string, text: string) => {
+      const capped = clampDraft(text);
+      setDrafts((prev) => {
+        if (capped.trim()) {
+          if (prev[chatId] === capped) return prev;
+          return { ...prev, [chatId]: capped };
+        }
+        if (!(chatId in prev)) return prev;
+        const next = { ...prev };
+        delete next[chatId];
+        return next;
+      });
+      draftWriter.current?.schedule(me.id, chatId, capped);
+    },
+    [me.id],
+  );
+
+  const clearDraft = useCallback(
+    (chatId: string) => {
+      setDrafts((prev) => {
+        if (!(chatId in prev)) return prev;
+        const next = { ...prev };
+        delete next[chatId];
+        return next;
+      });
+      draftWriter.current?.clear(me.id, chatId);
+    },
+    [me.id],
+  );
+
+  const clearAllDrafts = useCallback(() => {
+    setDrafts({});
+    setTypingDraftChatId("");
+    draftWriter.current?.clearUser(me.id);
+  }, [me.id]);
 
   const toast = useCallback((msg: string, bad = false) => {
     setToast({ msg, bad });
@@ -213,8 +309,14 @@ export function StoreProvider(props: { me: User; workspace: string; version: str
       hosted: !!props.hosted,
       isBuilder: me.role !== "member",
       openChatId,
+      drafts,
+      typingDraftChatId,
+      setTypingDraftChatId,
+      setDraft,
+      clearDraft,
+      clearAllDrafts,
     }),
-    [me, workspace, props.version, props.hosted, agents, users, chats, pending, online, path, go, toast, fail, reloadAgents, reloadUsers, reloadChats, reloadPending, openChatId],
+    [me, workspace, props.version, props.hosted, agents, users, chats, pending, online, path, go, toast, fail, reloadAgents, reloadUsers, reloadChats, reloadPending, openChatId, drafts, typingDraftChatId, setDraft, clearDraft, clearAllDrafts],
   );
   return (
     <Ctx.Provider value={value}>

@@ -163,6 +163,7 @@ SQLite through `node:sqlite`, one file in WAL mode with foreign keys on and a 5-
 | `chat_reads` | Last read time per person per chat. |
 | `messages` | Messages: author, kind (`text`, `plan`, `approval`, `handoff`, `memory`, `system`, `error`, `trigger`), body, metadata. Timestamps are strictly increasing per chat. |
 | `agent_sessions` | The engine session id per agent and chat. |
+| `agent_instruction_versions` | Up to 50 earlier instruction versions per agent, with who saved each one and when. |
 | `deliveries` | The work queue: target agent, chat, sender, text, hop, goal, state. |
 | `approvals` | Approval requests, their options, state and decision. |
 | `tool_calls` | The tool log, with `prev_hash` and `hash`. |

@@ -1,9 +1,24 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Agent profile, the live session view ("Watch"), and adding or importing an agent.
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { api, type ActivityEntry, type Agent, type AgentStatus, type Chat, type Delivery, type Memory } from "../api.ts";
-import { useBus, useStore } from "../store.tsx";
 import {
+  api,
+  loadTemplates,
+  uploadAgentAvatar,
+  type ActivityEntry,
+  type Agent,
+  type AgentStatus,
+  type AgentTemplate,
+  type Chat,
+  type Delivery,
+  type InstructionVersion,
+  type InstructionVersionSummary,
+  type Memory,
+} from "../api.ts";
+import { useBus, usePhone, useStore } from "../store.tsx";
+import { cropSquareAvatar } from "../ui/avatarCrop.ts";
+import {
+  APP_NAMES,
   AUTONOMY,
   AgentAv,
   Blob,
@@ -112,19 +127,37 @@ export function ProfileScreen({ id }: { id: string }) {
   const [mems, setMems] = useState<Memory[]>([]);
   const [loaded, setLoaded] = useState<Agent | null>(null);
   const [sessionPick, setSessionPick] = useState(false);
+  const [history, setHistory] = useState<InstructionVersionSummary[]>([]);
+  const [historyOpen, setHistoryOpen] = useState(false);
+  const [avatarBusy, setAvatarBusy] = useState(false);
+  const avatarInput = useRef<HTMLInputElement>(null);
   const { engines, models } = useEnginesAndModels();
   const a = agent(id) ?? loaded;
 
+  const loadHistory = useCallback(
+    (aid: string) => {
+      if (!isBuilder) return;
+      api
+        .get<{ versions: InstructionVersionSummary[] }>(`/api/agents/${aid}/instructions/history`)
+        .then((r) => setHistory(r.versions))
+        .catch(() => setHistory([]));
+    },
+    [isBuilder],
+  );
+
   useEffect(() => {
+    setHistory([]);
+    setHistoryOpen(false);
     api
       .get(`/api/agents/${id}`)
       .then((r) => {
         setLoaded(r.agent);
         setChats(r.chats.filter(Boolean));
         setMems(r.memories);
+        loadHistory(r.agent.id);
       })
       .catch(fail);
-  }, [id, fail]);
+  }, [id, fail, loadHistory]);
 
   const [draft, setDraft] = useState({ name: "", roleTitle: "", instructions: "", engine: "", model: "", sandbox: "docker" as Agent["sandbox"], budget: "" });
   useEffect(() => {
@@ -155,6 +188,7 @@ export function ProfileScreen({ id }: { id: string }) {
       const r = await api.patch(`/api/agents/${a.id}`, b);
       upsertAgent(r.agent);
       setLoaded(r.agent);
+      if (b.instructions !== undefined) loadHistory(a.id);
       toast(msg);
     } catch (e) {
       fail(e);
@@ -178,6 +212,28 @@ export function ProfileScreen({ id }: { id: string }) {
       fail(e);
     }
   };
+  const exportAgent = async () => {
+    try {
+      const res = await fetch(`/api/agents/${a.id}/export`, { credentials: "same-origin" });
+      if (!res.ok) {
+        const data = await res.json().catch(() => null);
+        throw new Error(data?.error || `Export failed (${res.status})`);
+      }
+      const skipped = Number(res.headers.get("x-circlechat-skipped") ?? 0);
+      const blob = await res.blob();
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement("a");
+      link.href = url;
+      link.download = `${a.handle}.circlechat-agent.json`;
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+      toast(skipped > 0 ? `Exported ${a.name} (${skipped} secret ${skipped === 1 ? "line" : "lines"} skipped)` : `Exported ${a.name}`);
+    } catch (e) {
+      fail(e);
+    }
+  };
   const remove = async () => {
     if (!confirm(`Remove ${a.name}? Its chats and history stay, but it stops working.`)) return;
     try {
@@ -187,6 +243,33 @@ export function ProfileScreen({ id }: { id: string }) {
       go("/people");
     } catch (e) {
       fail(e);
+    }
+  };
+  const uploadPicture = async (file: File) => {
+    setAvatarBusy(true);
+    try {
+      const cropped = await cropSquareAvatar(file);
+      const updated = await uploadAgentAvatar(a.id, cropped);
+      upsertAgent(updated);
+      setLoaded(updated);
+      toast("Picture updated");
+    } catch (e) {
+      fail(e);
+    } finally {
+      setAvatarBusy(false);
+    }
+  };
+  const removePicture = async () => {
+    setAvatarBusy(true);
+    try {
+      const r = await api.del(`/api/agents/${a.id}/avatar`);
+      upsertAgent(r.agent);
+      setLoaded(r.agent);
+      toast("Picture removed");
+    } catch (e) {
+      fail(e);
+    } finally {
+      setAvatarBusy(false);
     }
   };
   const v = vis(a.status);
@@ -212,7 +295,7 @@ export function ProfileScreen({ id }: { id: string }) {
       <div className="convo pane" style={{ background: "var(--bg)" }}>
         <div style={{ maxWidth: 580, margin: "0 auto", padding: "30px 24px 60px", width: "100%" }}>
           <div style={{ textAlign: "center" }}>
-            <Blob style={a.style} colour={a.colour} size={132} state={v} />
+            <Blob style={a.style} colour={a.colour} src={a.avatarUrl} size={132} state={v} />
             <h2 style={{ fontSize: 28, fontWeight: 700, letterSpacing: "-.02em", marginTop: 10 }}>{a.name}</h2>
             <div className="muted">
               {a.roleTitle || "Agent"} · @{a.handle} · joined {new Date(a.createdAt).toLocaleDateString(undefined, { day: "numeric", month: "short" })}
@@ -220,33 +303,61 @@ export function ProfileScreen({ id }: { id: string }) {
             <div style={{ marginTop: 10 }}>
               <StatusPill s={a.status} text={v === "working" ? `Working${workingIn ? ` in ${chatTitle(workingIn, agent)}` : ""}${a.status.detail ? `: ${a.status.detail.slice(0, 40)}` : ""}` : undefined} />
             </div>
-            <div className="row" style={{ justifyContent: "center", gap: 10, marginTop: 18 }}>
+            <div className="row" style={{ justifyContent: "center", gap: 10, marginTop: 18, flexWrap: "wrap" }}>
               {bigBtn("chat", "Message", message)}
               {bigBtn("monitor", "Watch", () => go(`/agents/${a.id}/watch`))}
               {bigBtn("memory", "Memory", () => go(`/memory?f=agent&id=${a.id}`))}
               {isBuilder && (paused ? bigBtn("play", "Wake", () => action("wake")) : bigBtn("pause", "Pause", () => action("pause")))}
+              {isBuilder && bigBtn("file", "Export", exportAgent)}
             </div>
           </div>
 
           <div className="sect">Look</div>
           <div className="group">
-            <div className="it" style={{ flexWrap: "wrap" }}>
-              <Blob style={a.style} colour={a.colour} size={44} />
+            <div className="it avatar-ctrl-row" style={{ flexWrap: "wrap" }}>
+              <Blob style={a.style} colour={a.colour} src={a.avatarUrl} size={44} />
               <div className="grow">
-                <b style={{ fontWeight: 600 }}>{STYLE_NAMES[a.style]}</b>
+                <b style={{ fontWeight: 600 }}>{a.avatarUrl ? "Custom picture" : STYLE_NAMES[a.style]}</b>
                 <div className="small muted" style={{ textTransform: "none" }}>
-                  {cap(a.colour)} · click a colour to change it
+                  {a.avatarUrl ? `${cap(a.colour)} bubble tint` : `${cap(a.colour)} · click a colour to change it`}
                 </div>
               </div>
+              {isBuilder && (
+                <div className="row avatar-ctrl-btns" style={{ gap: 6, flexWrap: "wrap" }}>
+                  <input
+                    ref={avatarInput}
+                    type="file"
+                    accept="image/png,image/jpeg,image/webp"
+                    style={{ display: "none" }}
+                    aria-label="Choose agent picture"
+                    onChange={(e) => {
+                      const f = e.target.files?.[0];
+                      e.target.value = "";
+                      if (f) void uploadPicture(f);
+                    }}
+                  />
+                  <button type="button" className="btn sm soft" disabled={avatarBusy} onClick={() => avatarInput.current?.click()}>
+                    Upload picture
+                  </button>
+                  {a.avatarUrl && (
+                    <button type="button" className="btn sm ghost" disabled={avatarBusy} onClick={removePicture}>
+                      Remove picture
+                    </button>
+                  )}
+                </div>
+              )}
+            </div>
+            <div className="it" style={{ flexWrap: "wrap" }}>
+              <span className="small muted grow">Colour</span>
               <div className="row" style={{ gap: 6, flexWrap: "wrap" }}>
                 {COLOUR_NAMES.map((c) => (
                   <Swatch key={c} c={c} on={c === a.colour} size={20} onClick={() => isBuilder && c !== a.colour && patch({ colour: c }, "Colour changed")} />
                 ))}
               </div>
             </div>
-            <div className="it" style={{ display: "grid", gridTemplateColumns: "repeat(13, 1fr)", gap: 4 }}>
+            <div className="it profile-styles">
               {STYLES.map((s) => (
-                <span key={s} className={"stylepick" + (s === a.style ? " on" : "")} title={STYLE_NAMES[s]} onClick={() => isBuilder && s !== a.style && patch({ style: s }, "Style changed")}>
+                <span key={s} className={"stylepick" + (!a.avatarUrl && s === a.style ? " on" : "")} title={STYLE_NAMES[s]} onClick={() => isBuilder && s !== a.style && patch({ style: s }, "Style changed")}>
                   <Blob style={s} colour={a.colour} size={34} />
                 </span>
               ))}
@@ -270,7 +381,14 @@ export function ProfileScreen({ id }: { id: string }) {
             </label>
             <textarea className="input" style={{ minHeight: 120 }} value={draft.instructions} onChange={(e) => setDraft({ ...draft, instructions: e.target.value })} disabled={!isBuilder} placeholder="How it works, what it should never do, who to ask." />
             {isBuilder && (
-              <div className="row" style={{ marginTop: 10, justifyContent: "flex-end" }}>
+              <div className="row" style={{ marginTop: 10, justifyContent: "space-between" }}>
+                <div>
+                  {history.length > 0 && (
+                    <button type="button" className="linkbtn small" onClick={() => setHistoryOpen(true)}>
+                      History
+                    </button>
+                  )}
+                </div>
                 <button
                   className="btn primary sm"
                   disabled={draft.instructions === a.instructions && draft.name === a.name && draft.roleTitle === a.roleTitle}
@@ -445,10 +563,270 @@ export function ProfileScreen({ id }: { id: string }) {
         </div>
       </div>
       {sessionPick && <NewSessionModal a={a} chats={chats} onClose={() => setSessionPick(false)} />}
+      {historyOpen && (
+        <InstructionHistoryModal
+          a={a}
+          versions={history}
+          onRestored={(updated) => {
+            upsertAgent(updated);
+            setLoaded(updated);
+            setDraft((d) => ({ ...d, instructions: updated.instructions }));
+            loadHistory(a.id);
+            setHistoryOpen(false);
+            toast("Instructions restored. Used in new sessions (use New session to apply now).");
+          }}
+          onClose={() => setHistoryOpen(false)}
+        />
+      )}
     </div>
   );
 }
 const cap = (s: string) => s.charAt(0).toUpperCase() + s.slice(1);
+
+// ================================================================ instruction history + LCS diff
+interface DiffLine {
+  type: "same" | "add" | "del";
+  text: string;
+}
+
+/** Line-by-line LCS diff comparing `base` (current) to `target` (chosen version). */
+function diffLines(base: string, target: string): DiffLine[] {
+  const a = base === "" ? [] : base.split("\n");
+  const b = target === "" ? [] : target.split("\n");
+  const n = a.length;
+  const m = b.length;
+  if (n * m > 250_000) {
+    let start = 0;
+    while (start < n && start < m && a[start] === b[start]) start++;
+    let endA = n - 1;
+    let endB = m - 1;
+    while (endA >= start && endB >= start && a[endA] === b[endB]) {
+      endA--;
+      endB--;
+    }
+    const out: DiffLine[] = [];
+    for (let i = 0; i < start; i++) out.push({ type: "same", text: a[i] });
+    for (let i = start; i <= endA; i++) out.push({ type: "del", text: a[i] });
+    for (let j = start; j <= endB; j++) out.push({ type: "add", text: b[j] });
+    for (let i = endA + 1; i < n; i++) out.push({ type: "same", text: a[i] });
+    return out;
+  }
+  const cols = m + 1;
+  const dp = new Uint32Array((n + 1) * cols);
+  for (let i = n - 1; i >= 0; i--) {
+    const row = i * cols;
+    const nextRow = (i + 1) * cols;
+    for (let j = m - 1; j >= 0; j--) {
+      if (a[i] === b[j]) dp[row + j] = dp[nextRow + j + 1] + 1;
+      else dp[row + j] = Math.max(dp[nextRow + j], dp[row + j + 1]);
+    }
+  }
+  const out: DiffLine[] = [];
+  let i = 0;
+  let j = 0;
+  while (i < n && j < m) {
+    if (a[i] === b[j]) {
+      out.push({ type: "same", text: a[i] });
+      i++;
+      j++;
+    } else if (dp[(i + 1) * cols + j] >= dp[i * cols + j + 1]) {
+      out.push({ type: "del", text: a[i] });
+      i++;
+    } else {
+      out.push({ type: "add", text: b[j] });
+      j++;
+    }
+  }
+  while (i < n) out.push({ type: "del", text: a[i++] });
+  while (j < m) out.push({ type: "add", text: b[j++] });
+  return out;
+}
+
+function formatVersionTime(ts: number): string {
+  return new Date(ts).toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short" });
+}
+
+function InstructionHistoryModal({
+  a,
+  versions,
+  onRestored,
+  onClose,
+}: {
+  a: Agent;
+  versions: InstructionVersionSummary[];
+  onRestored: (agent: Agent) => void;
+  onClose: () => void;
+}) {
+  const { fail } = useStore();
+  const phone = usePhone();
+  const [selectedId, setSelectedId] = useState<string>(() => (phone ? "" : (versions[0]?.id ?? "")));
+  const [loaded, setLoaded] = useState<Record<string, InstructionVersion>>({});
+  const [loading, setLoading] = useState(false);
+  const [confirming, setConfirming] = useState(false);
+  const [restoring, setRestoring] = useState(false);
+
+  useEffect(() => {
+    if (!phone && !selectedId && versions[0]) setSelectedId(versions[0].id);
+  }, [phone, selectedId, versions]);
+
+  useEffect(() => {
+    if (!selectedId || loaded[selectedId]) return;
+    let active = true;
+    setLoading(true);
+    api
+      .get<{ version: InstructionVersion }>(`/api/agents/${a.id}/instructions/history/${selectedId}`)
+      .then((r) => {
+        if (active) setLoaded((m) => ({ ...m, [selectedId]: r.version }));
+      })
+      .catch(fail)
+      .finally(() => {
+        if (active) setLoading(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, [a.id, selectedId, loaded, fail]);
+
+  const activeSummary = versions.find((v) => v.id === selectedId);
+  const activeVersion = selectedId ? loaded[selectedId] : undefined;
+  const diff = useMemo(
+    () => (activeVersion ? diffLines(a.instructions, activeVersion.instructions) : []),
+    [a.instructions, activeVersion],
+  );
+  const sameAsCurrent = activeVersion ? activeVersion.instructions === a.instructions : false;
+
+  const doRestore = async () => {
+    if (!selectedId) return;
+    setRestoring(true);
+    try {
+      const r = await api.post<{ agent: Agent }>(`/api/agents/${a.id}/instructions/history/${selectedId}/restore`);
+      onRestored(r.agent);
+    } catch (e) {
+      fail(e);
+      setRestoring(false);
+    }
+  };
+
+  const showList = !phone || !selectedId;
+  const showDetail = !phone || !!selectedId;
+
+  return (
+    <Modal title={`Instruction history for ${a.name}`} sub="Earlier versions are saved every time instructions change." onClose={onClose} width={840}>
+      <div className={"hist-layout" + (phone ? " phone" : "")}>
+        {showList && (
+          <div className="hist-list" role="listbox" aria-label="Earlier versions">
+            {versions.map((v) => {
+              const on = v.id === selectedId;
+              return (
+                <button
+                  key={v.id}
+                  type="button"
+                  role="option"
+                  aria-selected={on}
+                  className={"hist-item" + (on ? " on" : "")}
+                  onClick={() => {
+                    setSelectedId(v.id);
+                    setConfirming(false);
+                  }}
+                >
+                  <div className="hist-when">{formatVersionTime(v.ts)}</div>
+                  <div className="small muted">{v.savedByName}</div>
+                  <div className="hist-prev">{v.preview || "(empty)"}</div>
+                </button>
+              );
+            })}
+          </div>
+        )}
+        {showDetail && (
+          <div className="hist-pane">
+            {phone && (
+              <button
+                type="button"
+                className="btn sm ghost"
+                style={{ alignSelf: "flex-start", marginBottom: 8 }}
+                onClick={() => {
+                  setSelectedId("");
+                  setConfirming(false);
+                }}
+              >
+                <Icon n="left" size="sm" />
+                All versions
+              </button>
+            )}
+            {activeSummary && (
+              <div className="hist-bar">
+                <div className="grow" style={{ minWidth: 0 }}>
+                  <b>{formatVersionTime(activeSummary.ts)}</b>
+                  <div className="small muted">Saved by {activeSummary.savedByName}</div>
+                </div>
+                {!confirming && (
+                  <button
+                    type="button"
+                    className="btn primary sm"
+                    disabled={loading || !activeVersion || sameAsCurrent || restoring}
+                    onClick={() => setConfirming(true)}
+                  >
+                    Restore this version
+                  </button>
+                )}
+              </div>
+            )}
+            {confirming && (
+              <div className="hist-confirm" role="alert">
+                <div className="grow small">
+                  Restore these instructions? The current text will be saved in history. Used from the next session.
+                </div>
+                <div className="row" style={{ gap: 6 }}>
+                  <button type="button" className="btn sm ghost" disabled={restoring} onClick={() => setConfirming(false)}>
+                    Cancel
+                  </button>
+                  <button type="button" className="btn sm primary" autoFocus disabled={restoring} onClick={doRestore}>
+                    Confirm restore
+                  </button>
+                </div>
+              </div>
+            )}
+            {loading && !activeVersion && <div className="small muted" style={{ padding: 16 }}>Loading version…</div>}
+            {activeVersion && (
+              <>
+                <div className="diff-key">
+                  <span className="small muted">Compared against current instructions</span>
+                  <span className="diff-key-tags">
+                    <span className="diff-tag add">Added</span>
+                    <span className="diff-tag del">Removed</span>
+                  </span>
+                </div>
+                {sameAsCurrent ? (
+                  <div className="diff-box">
+                    <div className="small muted" style={{ padding: "8px 12px" }}>
+                      Matches the current instructions.
+                    </div>
+                    {activeVersion.instructions.split("\n").map((line, idx) => (
+                      <div key={idx} className="diff-line diff-same">
+                        <span className="diff-mark"> </span>
+                        <span>{line || " "}</span>
+                      </div>
+                    ))}
+                  </div>
+                ) : (
+                  <div className="diff-box" aria-label="Comparison with current instructions">
+                    {diff.length === 0 && <div className="small muted" style={{ padding: "8px 12px" }}>(empty)</div>}
+                    {diff.map((d, idx) => (
+                      <div key={idx} className={`diff-line diff-${d.type}`}>
+                        <span className="diff-mark">{d.type === "add" ? "+" : d.type === "del" ? "-" : " "}</span>
+                        <span>{d.text || " "}</span>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </>
+            )}
+          </div>
+        )}
+      </div>
+    </Modal>
+  );
+}
 
 function NewSessionModal({ a, chats, onClose }: { a: Agent; chats: Chat[]; onClose: () => void }) {
   const { agent, fail, toast } = useStore();
@@ -484,6 +862,7 @@ interface Line {
   kind: ActivityEntry["kind"];
   ts: number;
   text: string;
+  detail?: string;
   status?: string;
 }
 function toLines(entries: ActivityEntry[]): Line[] {
@@ -504,10 +883,11 @@ function toLines(entries: ActivityEntry[]): Line[] {
       const l = out[toolIdx.get(e.toolCallId)!];
       if (e.status) l.status = e.status;
       if (e.text && e.text !== "tool") l.text = e.text;
+      if (e.detail) l.detail = e.detail;
       return;
     }
     if (e.kind === "tool" && e.toolCallId) toolIdx.set(e.toolCallId, out.length);
-    out.push({ key: `${e.ts}-${i}`, kind: e.kind, ts: e.ts, text: e.text, status: e.status });
+    out.push({ key: `${e.ts}-${i}`, kind: e.kind, ts: e.ts, text: e.text, detail: e.detail, status: e.status });
   });
   return out;
 }
@@ -535,6 +915,7 @@ function TermLine({ l }: { l: Line }) {
           <span className="tp">⏺ </span>
           <span className="tw">{l.text}</span>
           {st && <span className={cls}>{`  ${st === "in_progress" ? "running" : st}`}</span>}
+          {l.detail && <span className="tresult">{l.detail}</span>}
         </>
       );
       break;
@@ -636,7 +1017,7 @@ export function WatchScreen({ id }: { id: string }) {
   return (
     <div className="main solo">
       <div className="convo">
-        <div className="convo-head">
+        <div className="convo-head watch-head">
           <AgentAv a={{ ...a, status: s }} size={44} onClick={() => go(`/agents/${a.id}`)} />
           <div style={{ minWidth: 0 }}>
             <h3>{a.name} · session</h3>
@@ -762,6 +1143,67 @@ export function WatchScreen({ id }: { id: string }) {
   );
 }
 
+// ================================================================ templates
+export function TemplateGrid({
+  templates,
+  selectedId,
+  onPick,
+  showBlank,
+  onBlank,
+}: {
+  templates: AgentTemplate[];
+  selectedId?: string;
+  onPick: (t: AgentTemplate) => void;
+  showBlank?: boolean;
+  onBlank?: () => void;
+}) {
+  return (
+    <div className="tpl-grid">
+      {showBlank && onBlank && (
+        <button type="button" className={"tpl-card tpl-blank" + (selectedId === "__blank__" ? " on" : "")} aria-pressed={selectedId === "__blank__"} onClick={onBlank}>
+          <span className="tpl-blank-ic">
+            <Icon n="plus" />
+          </span>
+          <div className="grow" style={{ minWidth: 0 }}>
+            <div className="tpl-title">Blank agent</div>
+            <div className="small muted">Start from scratch with your own name, look and instructions.</div>
+          </div>
+        </button>
+      )}
+      {templates.map((t) => {
+        const on = selectedId === t.id;
+        return (
+          <button key={t.id} type="button" className={"tpl-card" + (on ? " on" : "")} aria-pressed={on} onClick={() => onPick(t)}>
+            <div className="tpl-head">
+              <Blob style={t.style} colour={t.colour} size={44} />
+              <div className="grow" style={{ minWidth: 0 }}>
+                <div className="tpl-title">{t.title}</div>
+                <div className="small muted ellip">
+                  {t.name} · {t.roleTitle}
+                </div>
+              </div>
+            </div>
+            <div className="tpl-desc">{t.description}</div>
+            {t.apps.length > 0 && (
+              <div className="tpl-apps">
+                <span className="tpl-apps-lbl">Works best with:</span>
+                <span className="tpl-apps-list">
+                  {t.apps.map((aid) => (
+                    <span key={aid} className="tpl-app-chip" title={APP_NAMES[aid] ?? aid}>
+                      <img src={`/apps/${aid}.svg`} alt="" width={13} height={13} />
+                      <span>{APP_NAMES[aid] ?? aid}</span>
+                    </span>
+                  ))}
+                </span>
+              </div>
+            )}
+          </button>
+        );
+      })}
+    </div>
+  );
+}
+
 // ================================================================ add an agent
 const GREETINGS = (name: string, job: string, autonomy: Agent["autonomy"] = "ask") =>
   `Hi everyone, I'm ${name || "your new agent"}!${job ? ` I'll help with ${job.toLowerCase()}.` : ""} ${
@@ -769,7 +1211,7 @@ const GREETINGS = (name: string, job: string, autonomy: Agent["autonomy"] = "ask
   }`;
 
 export function AddAgentScreen() {
-  const { chats, agents, agent, go, fail, toast, reloadAgents, reloadChats, isBuilder, isAdmin, hosted } = useStore();
+  const { chats, agents, agent, path, go, fail, toast, reloadAgents, reloadChats, isBuilder, isAdmin, hosted } = useStore();
   const rnd = <T,>(l: T[]) => l[Math.floor(Math.random() * l.length)];
   const [f, setF] = useState(() => ({
     style: rnd(STYLES),
@@ -784,8 +1226,13 @@ export function AddAgentScreen() {
     sandbox: "docker" as Agent["sandbox"],
     autonomy: "act" as Agent["autonomy"],
     instructions: "",
+    templateId: "",
     chats: [] as string[],
   }));
+  const [templates, setTemplates] = useState<AgentTemplate[]>([]);
+  const [blankPicked, setBlankPicked] = useState(false);
+  const [baseline, setBaseline] = useState({ name: "", roleTitle: "", instructions: "" });
+  const [pendingPick, setPendingPick] = useState<AgentTemplate | "blank" | null>(null);
   const [engines, setEngines] = useState<EngineInfo[]>([]);
   const [providers, setProviders] = useState<(Provider & { label?: string; builtin?: boolean })[]>([]);
   const [busy, setBusy] = useState(false);
@@ -793,7 +1240,103 @@ export function AddAgentScreen() {
   const [editHandle, setEditHandle] = useState(false);
   const [more, setMore] = useState(false);
   const [addingModel, setAddingModel] = useState(false);
+  const tplSectionRef = useRef<HTMLDivElement>(null);
+  const formSectionRef = useRef<HTMLDivElement>(null);
+  const appliedQueryRef = useRef(false);
+  const [pendingAvatar, setPendingAvatar] = useState<{ blob: Blob; previewUrl: string } | null>(null);
+  const addAvatarInput = useRef<HTMLInputElement>(null);
   const set = (p: Partial<typeof f>) => setF((x) => ({ ...x, ...p }));
+
+  useEffect(() => {
+    loadTemplates().then(setTemplates);
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (pendingAvatar?.previewUrl) URL.revokeObjectURL(pendingAvatar.previewUrl);
+    };
+  }, [pendingAvatar]);
+
+  const pickPendingPicture = async (file: File) => {
+    try {
+      const blob = await cropSquareAvatar(file);
+      const previewUrl = URL.createObjectURL(blob);
+      setPendingAvatar((prev) => {
+        if (prev?.previewUrl) URL.revokeObjectURL(prev.previewUrl);
+        return { blob, previewUrl };
+      });
+    } catch (e) {
+      fail(e);
+    }
+  };
+  const clearPendingPicture = () => {
+    setPendingAvatar((prev) => {
+      if (prev?.previewUrl) URL.revokeObjectURL(prev.previewUrl);
+      return null;
+    });
+  };
+
+  const applyTemplate = useCallback(
+    (pick: AgentTemplate | "blank", scroll = true) => {
+      if (pick === "blank") {
+        setF((x) => ({
+          ...x,
+          name: "",
+          handle: "",
+          handleTouched: false,
+          roleTitle: "",
+          instructions: "",
+          autonomy: "act",
+          templateId: "",
+        }));
+        setBlankPicked(true);
+        setBaseline({ name: "", roleTitle: "", instructions: "" });
+        setEditHandle(false);
+      } else {
+        setF((x) => ({
+          ...x,
+          name: pick.name,
+          handle: "",
+          handleTouched: false,
+          roleTitle: pick.roleTitle,
+          style: pick.style,
+          colour: pick.colour,
+          instructions: pick.instructions,
+          autonomy: pick.autonomy,
+          templateId: pick.id,
+        }));
+        setBlankPicked(false);
+        setBaseline({ name: pick.name, roleTitle: pick.roleTitle, instructions: pick.instructions });
+        setEditHandle(false);
+        setMore(true);
+      }
+      if (scroll) requestAnimationFrame(() => formSectionRef.current?.scrollIntoView({ behavior: "smooth", block: "start" }));
+    },
+    [],
+  );
+
+  // Support deep links like /agents/new?template=morning-briefing (from empty agents list)
+  useEffect(() => {
+    if (appliedQueryRef.current || !templates.length) return;
+    const q = path.split("?")[1] ?? "";
+    const tid = new URLSearchParams(q).get("template");
+    if (!tid) return;
+    const found = templates.find((t) => t.id === tid);
+    if (found) {
+      appliedQueryRef.current = true;
+      applyTemplate(found, false);
+    }
+  }, [path, templates, applyTemplate]);
+
+  const formDirty = f.name !== baseline.name || f.roleTitle !== baseline.roleTitle || f.instructions !== baseline.instructions;
+  const chooseTemplate = (pick: AgentTemplate | "blank") => {
+    if (formDirty) {
+      setPendingPick(pick);
+      return;
+    }
+    applyTemplate(pick);
+  };
+  const selectedTemplate = f.templateId ? templates.find((t) => t.id === f.templateId) : undefined;
 
   const loadEngines = useCallback(
     () =>
@@ -887,8 +1430,16 @@ export function AddAgentScreen() {
         sandbox: f.sandbox,
         autonomy: f.autonomy,
         instructions: f.instructions,
+        templateId: f.templateId || undefined,
         chats: f.chats,
       });
+      if (pendingAvatar) {
+        try {
+          await uploadAgentAvatar(r.agent.id, pendingAvatar.blob);
+        } catch (e) {
+          fail(e);
+        }
+      }
       await Promise.all([reloadAgents(), reloadChats()]);
       toast(`${r.agent.name} joined${f.chats.length ? ` ${f.chats.length} ${f.chats.length === 1 ? "chat" : "chats"}` : ""}`);
       go(`/agents/${r.agent.id}`);
@@ -909,27 +1460,56 @@ export function AddAgentScreen() {
   const groups = chats.filter((c) => c.kind === "group");
   return (
     <div className="main solo">
-      <div className="convo pane" style={{ display: "grid", gridTemplateColumns: "minmax(0,1fr) 400px" }}>
-        <div style={{ padding: "34px 48px", maxWidth: 720 }} className="col">
+      <div className="convo pane add-agent" style={{ display: "grid", gridTemplateColumns: "minmax(0,1fr) 400px" }}>
+        <div style={{ padding: "34px 48px", maxWidth: 720 }} className="col add-agent-form">
           <div className="row">
             <h2 className="h2">Add an agent</h2>
             <button className="btn sm ghost" style={{ marginLeft: "auto" }} onClick={() => setImporting(true)}>
-              <Icon n="undo" size="sm" />
-              Import from OpenClaw or Hermes
+              <Icon n="file" size="sm" />
+              Import an agent
             </button>
           </div>
-          <p className="muted" style={{ margin: "4px 0 26px" }}>
-            Give it a name and a job. Everything else is ready to go.
+          <p className="muted" style={{ margin: "4px 0 22px" }}>
+            Pick a ready-made template or start from a blank form. Everything stays editable.
           </p>
 
-          <div className="field-row">
-            <div>
-              <label className="label">Name</label>
-              <input className="input" value={f.name} onChange={(e) => set({ name: e.target.value })} placeholder="Kit" autoFocus />
+          {templates.length > 0 && (
+            <div ref={tplSectionRef} style={{ marginBottom: 28 }}>
+              <label className="label" style={{ marginBottom: 10 }}>
+                Start from a template
+              </label>
+              <TemplateGrid
+                templates={templates}
+                selectedId={f.templateId || (blankPicked ? "__blank__" : undefined)}
+                onPick={(t) => chooseTemplate(t)}
+                showBlank
+                onBlank={() => chooseTemplate("blank")}
+              />
             </div>
-            <div>
-              <label className="label">Job</label>
-              <input className="input" value={f.roleTitle} onChange={(e) => set({ roleTitle: e.target.value })} placeholder="Sales" />
+          )}
+
+          <div ref={formSectionRef} style={{ scrollMarginTop: 24 }}>
+            {selectedTemplate && (
+              <div className="tpl-banner" role="status">
+                <span>
+                  From template: <b>{selectedTemplate.title}</b> ·{" "}
+                  <button type="button" className="linkbtn" onClick={() => tplSectionRef.current?.scrollIntoView({ behavior: "smooth", block: "start" })}>
+                    Change
+                  </button>
+                </span>
+                {selectedTemplate.scheduleHint && <span className="small muted">Suggested schedule: {selectedTemplate.scheduleHint}</span>}
+              </div>
+            )}
+
+            <div className="field-row">
+              <div>
+                <label className="label">Name</label>
+                <input className="input" value={f.name} onChange={(e) => set({ name: e.target.value })} placeholder="Kit" autoFocus={!templates.length} />
+              </div>
+              <div>
+                <label className="label">Job</label>
+                <input className="input" value={f.roleTitle} onChange={(e) => set({ roleTitle: e.target.value })} placeholder="Sales" />
+              </div>
             </div>
           </div>
           <div className="hint" style={{ marginTop: 8 }}>
@@ -958,18 +1538,40 @@ export function AddAgentScreen() {
             )}
           </div>
 
-          <div className="row" style={{ justifyContent: "space-between", marginTop: 24 }}>
+          <div className="row" style={{ justifyContent: "space-between", marginTop: 24, flexWrap: "wrap", gap: 8 }}>
             <label className="label" style={{ margin: 0 }}>
               Look
             </label>
-            <button className="btn sm soft" onClick={() => set({ style: rnd(STYLES), colour: rnd(COLOUR_NAMES) })}>
-              <Icon n="refresh" size="sm" />
-              Shuffle
-            </button>
+            <div className="row avatar-ctrl-btns" style={{ gap: 6, flexWrap: "wrap" }}>
+              <input
+                ref={addAvatarInput}
+                type="file"
+                accept="image/png,image/jpeg,image/webp"
+                style={{ display: "none" }}
+                aria-label="Choose agent picture"
+                onChange={(e) => {
+                  const file = e.target.files?.[0];
+                  e.target.value = "";
+                  if (file) void pickPendingPicture(file);
+                }}
+              />
+              <button type="button" className="btn sm soft" onClick={() => addAvatarInput.current?.click()}>
+                Upload picture
+              </button>
+              {pendingAvatar && (
+                <button type="button" className="btn sm ghost" onClick={clearPendingPicture}>
+                  Remove picture
+                </button>
+              )}
+              <button type="button" className="btn sm soft" onClick={() => set({ style: rnd(STYLES), colour: rnd(COLOUR_NAMES) })}>
+                <Icon n="refresh" size="sm" />
+                Shuffle
+              </button>
+            </div>
           </div>
-          <div style={{ display: "grid", gridTemplateColumns: "repeat(7, 1fr)", gap: 8, marginTop: 10 }}>
+          <div className="stylepicks" style={{ display: "grid", gridTemplateColumns: "repeat(7, 1fr)", gap: 8, marginTop: 10 }}>
             {STYLES.map((s) => (
-              <span key={s} className={"stylepick" + (s === f.style ? " on" : "")} title={STYLE_NAMES[s]} onClick={() => set({ style: s })}>
+              <span key={s} className={"stylepick" + (!pendingAvatar && s === f.style ? " on" : "")} title={STYLE_NAMES[s]} onClick={() => set({ style: s })}>
                 <Blob style={s} colour={f.colour} size={58} />
               </span>
             ))}
@@ -1127,11 +1729,11 @@ export function AddAgentScreen() {
         </div>
         <div style={{ background: "var(--bg)", display: "grid", placeItems: "center", padding: 24, position: "sticky", top: 0, height: "100vh" }}>
           <div style={{ width: 340, textAlign: "center" }}>
-            <Blob style={f.style} colour={f.colour} size={150} />
+            <Blob style={f.style} colour={f.colour} src={pendingAvatar?.previewUrl} size={150} />
             <div style={{ fontSize: 22, fontWeight: 700, marginTop: 8 }}>{f.name || "New agent"}</div>
             <div className="muted small">{f.roleTitle || "Agent"}</div>
             <div className="m" style={{ marginTop: 24, textAlign: "left", maxWidth: "100%", ...tintVars({ colour: f.colour }) }}>
-              <Blob style={f.style} colour={f.colour} size={40} />
+              <Blob style={f.style} colour={f.colour} src={pendingAvatar?.previewUrl} size={40} />
               <div className="stackm">
                 <div className="bub agent tail" style={{ background: tint.tint }}>
                   {GREETINGS(f.name, f.roleTitle, f.autonomy)}
@@ -1142,6 +1744,37 @@ export function AddAgentScreen() {
         </div>
       </div>
       {importing && <ImportModal onClose={() => setImporting(false)} />}
+      {pendingPick && (
+        <Modal
+          title="Replace your current entries?"
+          onClose={() => setPendingPick(null)}
+          width={440}
+          footer={
+            <>
+              <button className="btn ghost" style={{ marginLeft: "auto" }} onClick={() => setPendingPick(null)}>
+                Keep editing
+              </button>
+              <button
+                className="btn primary"
+                autoFocus
+                onClick={() => {
+                  const pick = pendingPick;
+                  setPendingPick(null);
+                  applyTemplate(pick);
+                }}
+              >
+                Replace
+              </button>
+            </>
+          }
+        >
+          <p className="muted">
+            {pendingPick === "blank"
+              ? "Switching to a blank agent will clear the name, job and instructions you typed."
+              : `Applying ${pendingPick.title} will replace the name, job and instructions you typed.`}
+          </p>
+        </Modal>
+      )}
       {addingModel && (
         <ProviderModal
           p={null}
@@ -1158,12 +1791,91 @@ export function AddAgentScreen() {
   );
 }
 
+interface ParsedAgentFile {
+  fileName: string;
+  raw: any;
+  agent: {
+    name: string;
+    handle?: string;
+    roleTitle?: string;
+    style?: string;
+    colour?: string;
+    engine?: string;
+    model?: string;
+    instructions?: string;
+  };
+  memoriesCount: number;
+  skillsCount: number;
+}
+
+interface FileImportDone {
+  agent: Agent;
+  summary: { memories: number; skills: number; skipped: number; warnings: string[] };
+}
+
 function ImportModal({ onClose }: { onClose: () => void }) {
   const { go, fail, toast, reloadAgents } = useStore();
+  const [mode, setMode] = useState<"file" | "folder">("file");
+  // File import state
+  const [parsed, setParsed] = useState<ParsedAgentFile | null>(null);
+  const [fileErr, setFileErr] = useState("");
+  const [dragging, setDragging] = useState(false);
+  const [done, setDone] = useState<FileImportDone | null>(null);
+  const fileInputRef = useRef<HTMLInputElement>(null);
+  // Folder import state (unchanged)
   const [path, setPath] = useState("");
   const [found, setFound] = useState<{ kind: string; name: string; instructions: string; memories: string[]; skills: string[] } | null>(null);
   const [handle, setHandle] = useState("");
   const [busy, setBusy] = useState(false);
+
+  const readChosenFile = async (file: File) => {
+    setFileErr("");
+    setParsed(null);
+    if (file.size > 5 * 1024 * 1024) {
+      setFileErr("That file is larger than 5 MB.");
+      return;
+    }
+    try {
+      const text = await file.text();
+      const data = JSON.parse(text);
+      if (!data || typeof data !== "object" || data.format !== "circlechat-agent") {
+        setFileErr("This does not look like a CircleChat agent file (.circlechat-agent.json).");
+        return;
+      }
+      if (data.version !== 1) {
+        setFileErr(`Unsupported file version (${String(data.version)}). This server supports version 1.`);
+        return;
+      }
+      if (!data.agent || typeof data.agent.name !== "string" || !data.agent.name.trim()) {
+        setFileErr("This file is missing the agent's name.");
+        return;
+      }
+      setParsed({
+        fileName: file.name,
+        raw: data,
+        agent: data.agent,
+        memoriesCount: Array.isArray(data.memories) ? data.memories.length : 0,
+        skillsCount: Array.isArray(data.skills) ? data.skills.length : 0,
+      });
+    } catch {
+      setFileErr("Could not read that file as JSON.");
+    }
+  };
+
+  const doFileImport = async () => {
+    if (!parsed) return;
+    setBusy(true);
+    try {
+      const r = await api.post<FileImportDone>("/api/agents/import-file", parsed.raw);
+      await reloadAgents();
+      setDone(r);
+    } catch (e) {
+      fail(e);
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const inspect = async () => {
     setBusy(true);
     try {
@@ -1190,66 +1902,215 @@ function ImportModal({ onClose }: { onClose: () => void }) {
       setBusy(false);
     }
   };
+
+  const previewStyle = parsed?.agent.style && STYLES.includes(parsed.agent.style) ? parsed.agent.style : "classic";
+  const previewColour = parsed?.agent.colour && COLOUR_NAMES.includes(parsed.agent.colour) ? parsed.agent.colour : "coral";
+
   return (
     <Modal
-      title="Import an agent"
-      sub="From an OpenClaw or Hermes folder on this server"
+      title={done ? `${done.agent.name} imported` : "Import an agent"}
+      sub={done ? "Ready in your workspace" : mode === "file" ? "From a .circlechat-agent.json file" : "From an OpenClaw or Hermes folder on this server"}
       onClose={onClose}
       footer={
-        <>
-          <button className="btn ghost" style={{ marginLeft: "auto" }} onClick={onClose}>
-            Cancel
-          </button>
-          {found ? (
-            <button className="btn primary" disabled={busy || !handle} onClick={doImport}>
-              Import {found.name}
+        done ? (
+          <>
+            <button className="btn ghost" style={{ marginLeft: "auto" }} onClick={onClose}>
+              Close
             </button>
-          ) : (
-            <button className="btn primary" disabled={busy || !path.trim()} onClick={inspect}>
-              Look inside
+            <button
+              className="btn primary"
+              autoFocus
+              onClick={() => {
+                onClose();
+                go(`/agents/${done.agent.id}`);
+              }}
+            >
+              Open {done.agent.name}
             </button>
-          )}
-        </>
+          </>
+        ) : mode === "file" ? (
+          <>
+            <button className="btn ghost" style={{ marginLeft: "auto" }} onClick={onClose}>
+              Cancel
+            </button>
+            <button className="btn primary" disabled={busy || !parsed} onClick={doFileImport}>
+              Import {parsed?.agent.name || "agent"}
+            </button>
+          </>
+        ) : (
+          <>
+            <button className="btn ghost" style={{ marginLeft: "auto" }} onClick={onClose}>
+              Cancel
+            </button>
+            {found ? (
+              <button className="btn primary" disabled={busy || !handle} onClick={doImport}>
+                Import {found.name}
+              </button>
+            ) : (
+              <button className="btn primary" disabled={busy || !path.trim()} onClick={inspect}>
+                Look inside
+              </button>
+            )}
+          </>
+        )
       }
     >
-      <div className="form">
-        <div>
-          <label className="label">Folder path</label>
-          <input
-            className="input mono"
-            value={path}
-            onChange={(e) => {
-              setPath(e.target.value);
-              setFound(null);
-            }}
-            placeholder="/home/me/.openclaw/workspace"
-            autoFocus
-            onKeyDown={(e) => e.key === "Enter" && path.trim() && inspect()}
-          />
-          <div className="hint">The folder with its SOUL.md, AGENTS.md or memories.</div>
-        </div>
-        {found && (
-          <div className="group" style={{ padding: "14px 16px" }}>
-            <div className="kv">
-              <dt>Found</dt>
-              <dd>{found.kind === "openclaw" ? "OpenClaw agent" : "Hermes agent"}</dd>
-              <dt>Name</dt>
-              <dd>{found.name}</dd>
-              <dt>Instructions</dt>
-              <dd>{found.instructions ? `${found.instructions.length.toLocaleString()} characters` : "None"}</dd>
-              <dt>Memories</dt>
-              <dd>{found.memories.length}</dd>
-              <dt>Skills</dt>
-              <dd>{found.skills.length ? found.skills.slice(0, 6).join(", ") + (found.skills.length > 6 ? ` and ${found.skills.length - 6} more` : "") : "None"}</dd>
+      {done ? (
+        <div className="form">
+          <div className="import-head">
+            <Blob style={done.agent.style} colour={done.agent.colour} size={52} />
+            <div className="grow" style={{ minWidth: 0 }}>
+              <b>{done.agent.name}</b>
+              <div className="small muted">
+                {done.agent.roleTitle || "Agent"} · @{done.agent.handle}
+              </div>
             </div>
-            {found.instructions && <pre className="json" style={{ marginTop: 10, maxHeight: 140 }}>{found.instructions.slice(0, 600)}</pre>}
-            <label className="label" style={{ marginTop: 12 }}>
-              Handle
-            </label>
-            <input className="input sm" value={handle} onChange={(e) => setHandle(e.target.value.toLowerCase().replace(/[^a-z0-9_-]/g, ""))} />
           </div>
-        )}
-      </div>
+          <div className="import-card">
+            <div className="kv">
+              <dt>Engine</dt>
+              <dd>{done.agent.engine.startsWith("mock") ? "Test engine" : done.agent.engine}</dd>
+              <dt>Memories</dt>
+              <dd>{done.summary.memories}</dd>
+              <dt>Skills</dt>
+              <dd>{done.summary.skills}</dd>
+              {done.summary.skipped > 0 && (
+                <>
+                  <dt>Skipped</dt>
+                  <dd>{done.summary.skipped} secret-looking {done.summary.skipped === 1 ? "line" : "lines"}</dd>
+                </>
+              )}
+            </div>
+          </div>
+          {done.summary.warnings.length > 0 && (
+            <div className="credit-alert" style={{ marginTop: 0 }}>
+              {done.summary.warnings.map((w, idx) => (
+                <div key={idx}>{w}</div>
+              ))}
+            </div>
+          )}
+        </div>
+      ) : (
+        <div className="form">
+          <Seg
+            full
+            value={mode}
+            options={[
+              ["file", "From a file"],
+              ["folder", "From a folder on the server"],
+            ]}
+            onChange={(m) => {
+              setMode(m);
+              setFileErr("");
+            }}
+          />
+
+          {mode === "file" ? (
+            <>
+              <input
+                ref={fileInputRef}
+                type="file"
+                accept=".json,.circlechat-agent.json,application/json"
+                style={{ display: "none" }}
+                onChange={(e) => {
+                  const file = e.target.files?.[0];
+                  if (file) void readChosenFile(file);
+                  e.target.value = "";
+                }}
+              />
+              <div
+                className={"dropzone" + (dragging ? " over" : "")}
+                onDragOver={(e) => {
+                  e.preventDefault();
+                  setDragging(true);
+                }}
+                onDragLeave={() => setDragging(false)}
+                onDrop={(e) => {
+                  e.preventDefault();
+                  setDragging(false);
+                  const file = e.dataTransfer.files?.[0];
+                  if (file) void readChosenFile(file);
+                }}
+                onClick={() => fileInputRef.current?.click()}
+                role="button"
+                tabIndex={0}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter" || e.key === " ") {
+                    e.preventDefault();
+                    fileInputRef.current?.click();
+                  }
+                }}
+              >
+                <Icon n="file" size="lg" />
+                <div>
+                  <b>{parsed ? parsed.fileName : "Drop a .circlechat-agent.json file here"}</b>
+                  <div className="small muted">{parsed ? "Click or drop another file to replace it" : "Or click to choose a file from your computer"}</div>
+                </div>
+              </div>
+              {fileErr && <div className="err-msg">{fileErr}</div>}
+              {parsed && (
+                <div className="import-card">
+                  <div className="import-head" style={{ marginBottom: 12 }}>
+                    <Blob style={previewStyle} colour={previewColour} size={46} />
+                    <div className="grow" style={{ minWidth: 0 }}>
+                      <b>{parsed.agent.name}</b>
+                      <div className="small muted">{parsed.agent.roleTitle || "Agent"}</div>
+                    </div>
+                  </div>
+                  <div className="kv">
+                    <dt>Engine</dt>
+                    <dd>{parsed.agent.engine ? (parsed.agent.engine.startsWith("mock") ? "Test engine" : parsed.agent.engine) : "Default"}</dd>
+                    <dt>Memories</dt>
+                    <dd>{parsed.memoriesCount}</dd>
+                    <dt>Skills</dt>
+                    <dd>{parsed.skillsCount}</dd>
+                  </div>
+                  {parsed.agent.instructions && <pre className="json" style={{ marginTop: 10, maxHeight: 120 }}>{parsed.agent.instructions.slice(0, 500)}</pre>}
+                </div>
+              )}
+            </>
+          ) : (
+            <>
+              <div>
+                <label className="label">Folder path</label>
+                <input
+                  className="input mono"
+                  value={path}
+                  onChange={(e) => {
+                    setPath(e.target.value);
+                    setFound(null);
+                  }}
+                  placeholder="/home/me/.openclaw/workspace"
+                  autoFocus
+                  onKeyDown={(e) => e.key === "Enter" && path.trim() && inspect()}
+                />
+                <div className="hint">The folder with its SOUL.md, AGENTS.md or memories.</div>
+              </div>
+              {found && (
+                <div className="group" style={{ padding: "14px 16px" }}>
+                  <div className="kv">
+                    <dt>Found</dt>
+                    <dd>{found.kind === "openclaw" ? "OpenClaw agent" : "Hermes agent"}</dd>
+                    <dt>Name</dt>
+                    <dd>{found.name}</dd>
+                    <dt>Instructions</dt>
+                    <dd>{found.instructions ? `${found.instructions.length.toLocaleString()} characters` : "None"}</dd>
+                    <dt>Memories</dt>
+                    <dd>{found.memories.length}</dd>
+                    <dt>Skills</dt>
+                    <dd>{found.skills.length ? found.skills.slice(0, 6).join(", ") + (found.skills.length > 6 ? ` and ${found.skills.length - 6} more` : "") : "None"}</dd>
+                  </div>
+                  {found.instructions && <pre className="json" style={{ marginTop: 10, maxHeight: 140 }}>{found.instructions.slice(0, 600)}</pre>}
+                  <label className="label" style={{ marginTop: 12 }}>
+                    Handle
+                  </label>
+                  <input className="input sm" value={handle} onChange={(e) => setHandle(e.target.value.toLowerCase().replace(/[^a-z0-9_-]/g, ""))} />
+                </div>
+              )}
+            </>
+          )}
+        </div>
+      )}
     </Modal>
   );
 }

@@ -1,0 +1,155 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// CircleChat service worker: cache-first for hashed /assets/*, network-first with
+// an offline fallback for navigations. Never touches API, websocket, hooks, MCP,
+// SSO, model proxy, invite or non-GET requests.
+const CACHE_NAME = "circlechat-v1";
+
+const BYPASS_PREFIXES = ["/api", "/ws", "/hooks", "/mcp", "/sso", "/llm", "/invite", "/head.js", "/sw.js", "/healthz"];
+
+function matchesPrefix(pathname, prefix) {
+  return pathname === prefix || pathname.startsWith(prefix + "/");
+}
+
+/** Decide how the worker handles a request: "asset", "navigate", or "bypass". */
+function classifyRequest(method, pathname, mode, sameOrigin) {
+  if (method !== "GET" || !sameOrigin) return "bypass";
+  for (let i = 0; i < BYPASS_PREFIXES.length; i++) {
+    if (matchesPrefix(pathname, BYPASS_PREFIXES[i])) return "bypass";
+  }
+  if (pathname.startsWith("/assets/")) return "asset";
+  if (mode === "navigate" || pathname === "/" || pathname === "/index.html") return "navigate";
+  return "bypass";
+}
+
+const OFFLINE_HTML = `<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#F4F5F8">
+<title>CircleChat</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body {
+    min-height: 100dvh;
+    display: grid;
+    place-items: center;
+    padding: 24px;
+    background: #F4F5F8;
+    color: #17181F;
+    font: 15px/1.5 ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
+    -webkit-font-smoothing: antialiased;
+  }
+  .card {
+    width: 100%;
+    max-width: 380px;
+    background: #FFFFFF;
+    border-radius: 22px;
+    padding: 32px 28px;
+    text-align: center;
+    box-shadow: 0 2px 4px rgba(20, 22, 40, .04), 0 18px 40px -18px rgba(20, 22, 40, .18);
+  }
+  .mark {
+    width: 44px;
+    height: 44px;
+    margin: 0 auto 18px;
+    display: block;
+  }
+  h1 {
+    font-size: 22px;
+    font-weight: 700;
+    letter-spacing: -.02em;
+    margin-bottom: 8px;
+  }
+  p {
+    color: #4A4D5C;
+    margin-bottom: 22px;
+  }
+  button {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    height: 44px;
+    padding: 0 24px;
+    border: 0;
+    border-radius: 99px;
+    background: #17181F;
+    color: #FFFFFF;
+    font: inherit;
+    font-weight: 500;
+    cursor: pointer;
+  }
+  button:focus-visible { outline: 2px solid #2F57F5; outline-offset: 2px; }
+</style>
+</head>
+<body>
+  <main class="card">
+    <svg class="mark" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" aria-hidden="true">
+      <path d="M26.34 12.24A11 11 0 1 1 19.76 5.66" fill="none" stroke="#17181F" stroke-width="3.2"/>
+      <circle cx="23.78" cy="8.22" r="3.1" fill="#17181F"/>
+    </svg>
+    <h1>You are offline.</h1>
+    <p>CircleChat will reconnect when the network is back.</p>
+    <button type="button" onclick="location.reload()">Retry</button>
+  </main>
+  <script>window.addEventListener("online", function () { location.reload(); });</script>
+</body>
+</html>`;
+
+if (typeof self !== "undefined" && typeof self.addEventListener === "function") {
+  self.addEventListener("install", () => {
+    self.skipWaiting();
+  });
+
+  self.addEventListener("activate", (event) => {
+    event.waitUntil(
+      caches
+        .keys()
+        .then((keys) => Promise.all(keys.filter((k) => k !== CACHE_NAME).map((k) => caches.delete(k))))
+        .then(() => self.clients.claim()),
+    );
+  });
+
+  self.addEventListener("fetch", (event) => {
+    const req = event.request;
+    let url;
+    try {
+      url = new URL(req.url);
+    } catch {
+      return;
+    }
+    const kind = classifyRequest(req.method, url.pathname, req.mode, url.origin === self.location.origin);
+    if (kind === "bypass") return;
+
+    if (kind === "asset") {
+      event.respondWith(
+        caches.open(CACHE_NAME).then((cache) =>
+          cache.match(req).then((hit) => {
+            if (hit) return hit;
+            return fetch(req).then((res) => {
+              if (res && res.ok && res.type === "basic") cache.put(req, res.clone());
+              return res;
+            });
+          }),
+        ),
+      );
+      return;
+    }
+
+    if (kind === "navigate") {
+      event.respondWith(
+        fetch(req).catch(
+          () =>
+            new Response(OFFLINE_HTML, {
+              status: 200,
+              headers: { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" },
+            }),
+        ),
+      );
+    }
+  });
+}
+
+if (typeof globalThis !== "undefined") {
+  globalThis.__ccSwClassify = classifyRequest;
+}

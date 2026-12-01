@@ -11,6 +11,8 @@
 //                         containers on Linux, where host.docker.internal is the bridge IP, not loopback
 //   CIRCLECHAT_TRUST_PROXY 1 = behind a TLS reverse proxy: honour X-Forwarded-Proto/Host (Secure cookies)
 //   CIRCLECHAT_SEED       path to a seed file applied once on first boot, then deleted (see hosting.ts)
+//   CIRCLECHAT_HEAD_SCRIPT  optional path to an operator script served at /head.js and loaded by every page
+//   CIRCLECHAT_MAX_UPLOAD_MB max chat file upload size in MB (default 25)
 import { existsSync, readFileSync, writeFileSync, mkdirSync, chmodSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { App, newMasterKey } from "./app.ts";
@@ -36,7 +38,8 @@ if (!masterKey) {
 
 const port = Number(process.env.CIRCLECHAT_PORT ?? 3100);
 const host = process.env.CIRCLECHAT_HOST ?? "127.0.0.1";
-const app = new App({ dataDir, masterKey, trustProxy: process.env.CIRCLECHAT_TRUST_PROXY === "1", warmOnBoot: process.env.CIRCLECHAT_WARM_ON_BOOT !== "0" });
+const maxUploadMb = process.env.CIRCLECHAT_MAX_UPLOAD_MB ? Number(process.env.CIRCLECHAT_MAX_UPLOAD_MB) : undefined;
+const app = new App({ dataDir, masterKey, trustProxy: process.env.CIRCLECHAT_TRUST_PROXY === "1", warmOnBoot: process.env.CIRCLECHAT_WARM_ON_BOOT !== "0", maxUploadMb });
 
 if (process.env.CIRCLECHAT_SEED) {
   try {

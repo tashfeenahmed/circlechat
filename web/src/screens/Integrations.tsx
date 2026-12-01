@@ -1,10 +1,26 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Integrations (shown in Settings): connected apps, MCP servers, triggers and the tool log.
-import { useCallback, useEffect, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { api, type Grant } from "../api.ts";
 import { useBus, useStore } from "../store.tsx";
 import { AgentAv, Empty, Filters, Icon, Modal, Seg, Toggle, Tri, shortWhen, hhmm, dollars, type Decision } from "../ui/ui.tsx";
 import { ChatAvatar, MemberChip, argsSummary, chatTitle } from "./Chats.tsx";
+import {
+  DAY_OPTIONS,
+  MAX_ONE_OFF_MS,
+  browserTimeZone,
+  cronToPicker,
+  describeCron,
+  epochToZonedLocal,
+  formatDateInZone,
+  formatInZone,
+  nextRun,
+  pickerToCron,
+  supportedTimeZones,
+  zonedLocalToEpoch,
+  type PickerState,
+  type ScheduleMode,
+} from "../schedule.ts";
 
 
 // ---------------------------------------------------------------- shared: grants + policy editors
@@ -942,20 +958,30 @@ interface Trigger {
   name: string;
   hasSecret: boolean;
   schedule: string;
+  tz: string;
+  runAt: number;
+  untilTs: number;
+  pausedReason: "" | "failures" | "ended" | "user";
+  failStreak: number;
+  createdByType: "user" | "agent";
+  createdById: string;
+  requestedBy: string;
+  scheduleText?: string;
+  nextRunAt?: number | null;
   filter: Record<string, any>;
   chatId: string;
   agentId: string;
   prompt: string;
   enabled: boolean;
   url: string;
-  runs: { id: string; status: string; summary: string; ts: number }[];
+  runs: { id: string; status: string; summary: string; error?: string; ts: number }[];
 }
 
 export function Triggers({ id }: { id?: string }) {
   const { fail, go, agent, chat, toast, isBuilder } = useStore();
   const [list, setList] = useState<Trigger[]>([]);
   const [runs, setRuns] = useState<Trigger["runs"]>([]);
-  const [creating, setCreating] = useState(false);
+  const [modal, setModal] = useState<null | "new" | Trigger>(null);
   const load = useCallback(
     () =>
       api
@@ -979,7 +1005,7 @@ export function Triggers({ id }: { id?: string }) {
     loadRuns();
   }, [loadRuns]);
   useBus((e) => {
-    if (e.type === "message" && e.message.kind === "trigger") {
+    if ((e.type === "message" && e.message.kind === "trigger") || e.type === "trigger" || e.type === "trigger_deleted") {
       load();
       loadRuns();
     }
@@ -1012,12 +1038,19 @@ export function Triggers({ id }: { id?: string }) {
     }
   };
   const hookUrl = (t: Trigger) => `${location.origin}/hooks/${t.id}`;
+  const scheduleLine = (t: Trigger) => {
+    const words = t.scheduleText || (t.schedule ? describeCron(t.schedule, t.tz) : "Schedule");
+    const parts = [words];
+    if (t.enabled && !t.runAt && t.nextRunAt) parts.push(`Next run: ${formatInZone(t.nextRunAt, t.tz)}`);
+    if (!t.runAt && t.untilTs > 0 && t.pausedReason !== "ended") parts.push(`Ends ${formatDateInZone(t.untilTs, t.tz)}`);
+    return parts.join(". ");
+  };
   return (
     <div className="page wide">
       <div className="row">
         <h2 className="h2">Triggers</h2>
         {isBuilder && (
-          <button className="btn primary sm" style={{ marginLeft: "auto" }} onClick={() => setCreating(true)}>
+          <button className="btn primary sm" style={{ marginLeft: "auto" }} onClick={() => setModal("new")}>
             <Icon n="plus" size="sm" />
             New trigger
           </button>
@@ -1034,32 +1067,95 @@ export function Triggers({ id }: { id?: string }) {
         )}
         {list.map((t) => {
           const c = chat(t.chatId);
+          const failedPause = !t.enabled && t.pausedReason === "failures";
           return (
             <div
               key={t.id}
-              className="group row"
+              className={"group row trg-row" + (failedPause ? " trg-failed" : "")}
               style={{ padding: "14px 16px", gap: 14, cursor: "pointer", boxShadow: sel?.id === t.id ? "inset 0 0 0 2px var(--accent)" : undefined }}
               onClick={() => go(`/settings/triggers/${t.id}`)}
             >
-              <span className="ic" style={{ width: 40, height: 40, borderRadius: 12, background: "var(--bg)", display: "grid", placeItems: "center" }}>
-                <Icon n={t.kind === "schedule" ? "calendar" : "zap"} />
+              <span className="ic" style={{ width: 40, height: 40, borderRadius: 12, background: failedPause ? "rgba(211,58,66,.12)" : "var(--bg)", color: failedPause ? "var(--blocked)" : undefined, display: "grid", placeItems: "center", flex: "none" }}>
+                <Icon n={failedPause ? "alert" : t.kind === "schedule" ? "calendar" : "zap"} />
               </span>
               <div className="grow" style={{ minWidth: 0 }}>
-                <b>{t.name}</b>
-                <div className="small muted" style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-                  {t.kind === "schedule" ? <code>{t.schedule}</code> : "Webhook"} → {c ? chatTitle(c, agent) : "a chat"} → <b>{agent(t.agentId)?.name ?? "agent"}</b> · "{t.prompt}"
+                <div className="row" style={{ gap: 8, flexWrap: "wrap" }}>
+                  <b>{t.name}</b>
+                  {failedPause && <span className="status blocked">Paused after 5 failed runs</span>}
+                  {!t.enabled && t.pausedReason === "ended" && <span className="status off">Ended</span>}
+                  <span className="small muted">
+                    {c ? chatTitle(c, agent) : "a chat"} · <b>{agent(t.agentId)?.name ?? "agent"}</b>
+                  </span>
                 </div>
+                <div className="small muted ellip trg-sub" style={{ marginTop: 2 }}>
+                  {t.kind === "schedule" ? scheduleLine(t) : `Webhook · "${t.prompt}"`}
+                </div>
+                {t.createdByType === "agent" && (
+                  <div className="small muted" style={{ marginTop: 2 }}>
+                    Made by {agent(t.createdById || t.agentId)?.name ?? "agent"} in {c ? chatTitle(c, agent) : "a chat"}
+                  </div>
+                )}
               </div>
-              <span className="small muted">{t.runs.length ? `last ${shortWhen(t.runs[0].ts)}` : "never run"}</span>
-              <span onClick={(e) => e.stopPropagation()}>
-                <Toggle on={t.enabled} onChange={(v) => toggle(t, v)} disabled={!isBuilder} label="Enabled" />
-              </span>
+              <div className="row trg-right" style={{ gap: 10 }}>
+                {(t.runs.length > 0 || t.kind === "webhook") && (
+                  <span className="small muted trg-last">{t.runs.length ? `last ${shortWhen(t.runs[0].ts)}` : "never run"}</span>
+                )}
+                {failedPause && isBuilder ? (
+                  <button
+                    className="btn sm primary"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      toggle(t, true);
+                    }}
+                  >
+                    Resume
+                  </button>
+                ) : (
+                  <span onClick={(e) => e.stopPropagation()}>
+                    <Toggle on={t.enabled} onChange={(v) => toggle(t, v)} disabled={!isBuilder} label="Enabled" />
+                  </span>
+                )}
+              </div>
             </div>
           );
         })}
       </div>
       {sel && (
         <>
+          {!sel.enabled && sel.pausedReason === "failures" && (
+            <div className="trg-banner err" style={{ marginTop: 18 }}>
+              <Icon n="alert" size="sm" />
+              <div className="grow">
+                <b>Paused after 5 failed runs</b>
+                <div className="small">
+                  {runs.find((r) => r.status === "failed" && r.error)?.error
+                    ? `Last error: ${runs.find((r) => r.status === "failed" && r.error)?.error}.`
+                    : "Fix the problem and resume when ready."}
+                </div>
+              </div>
+              {isBuilder && (
+                <button className="btn sm primary" onClick={() => toggle(sel, true)}>
+                  Resume
+                </button>
+              )}
+            </div>
+          )}
+          {!sel.enabled && sel.pausedReason === "ended" && (
+            <div className="trg-banner off" style={{ marginTop: 18 }}>
+              <Icon n="calendar" size="sm" />
+              <div className="grow">
+                <b>Ended</b>
+                <div className="small">
+                  {sel.untilTs ? `Ended on ${formatDateInZone(sel.untilTs, sel.tz)}.` : "This schedule has ended."} Edit the end date to extend it.
+                </div>
+              </div>
+              {isBuilder && (
+                <button className="btn sm" onClick={() => setModal(sel)}>
+                  Extend
+                </button>
+              )}
+            </div>
+          )}
           {sel.kind === "webhook" && (
             <>
               <div className="sect">Webhook address for "{sel.name}"</div>
@@ -1084,8 +1180,14 @@ export function Triggers({ id }: { id?: string }) {
               </div>
             </>
           )}
-          <div className="sect row">
+          <div className="sect row" style={{ gap: 8 }}>
             <span className="grow">Last runs of "{sel.name}"</span>
+            {isBuilder && (
+              <button className="btn sm" onClick={() => setModal(sel)}>
+                <Icon n="edit" size="sm" />
+                Edit
+              </button>
+            )}
             {isBuilder && (
               <button className="btn sm ghost danger" onClick={() => remove(sel)}>
                 <Icon n="trash" size="sm" />
@@ -1098,9 +1200,10 @@ export function Triggers({ id }: { id?: string }) {
             {runs.map((r) => (
               <div key={r.id} className="it" style={{ padding: "10px 14px" }}>
                 <span className={`status ${r.status === "delivered" ? "done" : r.status === "skipped" ? "sleeping" : "blocked"}`}>{cap(r.status)}</span>
-                <span className="grow" style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-                  {r.summary || "-"}
-                </span>
+                <div className="grow" style={{ minWidth: 0 }}>
+                  <div className="ellip">{r.status === "failed" && r.error ? r.error : r.summary || "-"}</div>
+                  {r.status === "failed" && r.error && r.summary && r.summary !== r.error && <div className="small muted ellip">{r.summary}</div>}
+                </div>
                 <AgentAv a={agent(sel.agentId)} size={28} dot={false} />
                 <span className="small muted num">{shortWhen(r.ts)}</span>
                 <button className="btn sm ghost" onClick={() => replay(r.id)}>
@@ -1111,11 +1214,12 @@ export function Triggers({ id }: { id?: string }) {
           </div>
         </>
       )}
-      {creating && (
-        <NewTriggerModal
-          onClose={() => setCreating(false)}
+      {modal && (
+        <TriggerModal
+          existing={modal === "new" ? null : modal}
+          onClose={() => setModal(null)}
           onDone={(tid) => {
-            setCreating(false);
+            setModal(null);
             load();
             go(`/settings/triggers/${tid}`);
           }}
@@ -1126,11 +1230,169 @@ export function Triggers({ id }: { id?: string }) {
 }
 const cap = (s: string) => s.charAt(0).toUpperCase() + s.slice(1);
 
-function NewTriggerModal({ onClose, onDone }: { onClose: () => void; onDone: (id: string) => void }) {
+function TimeZonePicker({ value, onChange }: { value: string; onChange: (tz: string) => void }) {
+  const zones = useMemo(() => supportedTimeZones(), []);
+  const [open, setOpen] = useState(false);
+  const [q, setQ] = useState("");
+  const [sel, setSel] = useState(0);
+  const wrapRef = useRef<HTMLDivElement>(null);
+
+  const options = useMemo(() => {
+    const query = q.trim().toLowerCase();
+    const list: { value: string; label: string }[] = [];
+    if (!query || "server local time".includes(query)) list.push({ value: "", label: "Server local time" });
+    for (const z of zones) {
+      if (!query || z.toLowerCase().includes(query) || z.replace(/_/g, " ").toLowerCase().includes(query)) {
+        list.push({ value: z, label: z });
+        if (list.length >= 40) break;
+      }
+    }
+    return list;
+  }, [zones, q]);
+
+  useEffect(() => setSel(0), [q, open]);
+  useEffect(() => {
+    if (!open) return;
+    const onDown = (e: MouseEvent) => {
+      if (!wrapRef.current?.contains(e.target as Node)) {
+        setOpen(false);
+        setQ("");
+      }
+    };
+    window.addEventListener("mousedown", onDown);
+    return () => window.removeEventListener("mousedown", onDown);
+  }, [open]);
+
+  const choose = (v: string) => {
+    onChange(v);
+    setOpen(false);
+    setQ("");
+  };
+
+  return (
+    <div className="tz-wrap" ref={wrapRef}>
+      <input
+        className="input sm"
+        value={open ? q : value || "Server local time"}
+        placeholder="Search time zone (e.g. Europe/Dublin)"
+        aria-label="Time zone"
+        aria-expanded={open}
+        role="combobox"
+        onFocus={() => {
+          setOpen(true);
+          setQ("");
+        }}
+        onChange={(e) => {
+          setOpen(true);
+          setQ(e.target.value);
+        }}
+        onKeyDown={(e) => {
+          if (!open && (e.key === "ArrowDown" || e.key === "Enter")) {
+            setOpen(true);
+            return;
+          }
+          if (!open) return;
+          if (e.key === "ArrowDown") {
+            e.preventDefault();
+            setSel((i) => Math.min(options.length - 1, i + 1));
+          } else if (e.key === "ArrowUp") {
+            e.preventDefault();
+            setSel((i) => Math.max(0, i - 1));
+          } else if (e.key === "Enter" && options[sel]) {
+            e.preventDefault();
+            choose(options[sel].value);
+          } else if (e.key === "Escape") {
+            e.preventDefault();
+            e.stopPropagation();
+            setOpen(false);
+            setQ("");
+          }
+        }}
+      />
+      {open && (
+        <div className="tz-drop" role="listbox">
+          {options.length === 0 && <div className="small muted" style={{ padding: "10px 12px" }}>No matching time zone.</div>}
+          {options.map((o, i) => (
+            <button
+              key={o.value || "__server"}
+              type="button"
+              role="option"
+              aria-selected={o.value === value}
+              className={"tz-opt" + (i === sel ? " hi" : "") + (o.value === value ? " on" : "")}
+              onMouseDown={(e) => {
+                e.preventDefault();
+                choose(o.value);
+              }}
+            >
+              <span>{o.label}</span>
+              {o.value === value && <Icon n="check" size="sm" />}
+            </button>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}
+
+function TriggerModal({ existing, onClose, onDone }: { existing: Trigger | null; onClose: () => void; onDone: (id: string) => void }) {
   const { chats, agent, fail } = useStore();
-  const [f, setF] = useState({ kind: "webhook" as "webhook" | "schedule", name: "", chatId: "", agentId: "", prompt: "", secret: "", filter: "", schedule: "30 8 * * 1-5" });
+  const isExistingOnce = !!existing?.runAt;
+  const initialCron = existing?.schedule || "0 8 * * 1-5";
+  const initialTz = existing ? existing.tz : browserTimeZone();
+  const [f, setF] = useState({
+    kind: (existing?.kind ?? "webhook") as "webhook" | "schedule",
+    name: existing?.name ?? "",
+    chatId: existing?.chatId ?? "",
+    agentId: existing?.agentId ?? "",
+    prompt: existing?.prompt ?? "",
+    secret: "",
+    filter: existing && Object.keys(existing.filter ?? {}).length ? JSON.stringify(existing.filter) : "",
+    tz: initialTz,
+    onceLocal: existing?.runAt ? epochToZonedLocal(existing.runAt, existing.tz) : "",
+    endsLocal: existing?.untilTs ? epochToZonedLocal(existing.untilTs, existing.tz) : "",
+  });
+  const [picker, setPicker] = useState<PickerState>(() => (isExistingOnce ? { ...cronToPicker("0 8 * * 1-5"), mode: "once" } : cronToPicker(initialCron)));
   const [busy, setBusy] = useState(false);
   const set = (p: Partial<typeof f>) => setF((x) => ({ ...x, ...p }));
+  const setP = (p: Partial<PickerState>) => setPicker((x) => ({ ...x, ...p }));
+
+  const isOnce = picker.mode === "once";
+  const cronExpr = pickerToCron(picker);
+  const onceTs = useMemo(() => {
+    if (f.kind !== "schedule" || !isOnce) return 0;
+    if (!f.onceLocal.trim()) return NaN;
+    const ts = zonedLocalToEpoch(f.onceLocal, f.tz);
+    return Number.isFinite(ts) && ts > 0 ? ts : NaN;
+  }, [f.kind, isOnce, f.onceLocal, f.tz]);
+  const untilTs = useMemo(() => {
+    if (f.kind !== "schedule" || isOnce || !f.endsLocal.trim()) return 0;
+    const ts = zonedLocalToEpoch(f.endsLocal, f.tz);
+    return Number.isFinite(ts) && ts > 0 ? ts : NaN;
+  }, [f.kind, isOnce, f.endsLocal, f.tz]);
+
+  const schedulePreview = useMemo(() => {
+    if (f.kind !== "schedule") return { ok: true, text: "", err: "" };
+    if (isOnce) {
+      if (Number.isNaN(onceTs)) return { ok: false, text: "", err: "Pick a date and time" };
+      const nowMs = Date.now();
+      if (onceTs <= nowMs) return { ok: false, text: "", err: "Date and time must be in the future" };
+      if (onceTs > nowMs + MAX_ONE_OFF_MS) return { ok: false, text: "", err: "Date and time must be within 1 year" };
+      return { ok: true, text: `Once, ${formatInZone(onceTs, f.tz)}, ${f.tz || "server time"}`, err: "" };
+    }
+    if (Number.isNaN(untilTs)) return { ok: false, text: "", err: "End date isn't valid" };
+    try {
+      const nr = nextRun(cronExpr, f.tz, new Date(), untilTs);
+      const words = describeCron(cronExpr, f.tz);
+      const parts = [words];
+      if (nr) parts.push(`Next run: ${formatInZone(nr.getTime(), f.tz)}`);
+      else parts.push(untilTs ? "No runs before the end date" : "No upcoming run");
+      if (untilTs) parts.push(`Ends ${formatDateInZone(untilTs, f.tz)}`);
+      return { ok: true, text: parts.join(". "), err: "" };
+    } catch (e) {
+      return { ok: false, text: "", err: (e as Error).message };
+    }
+  }, [f.kind, isOnce, onceTs, cronExpr, f.tz, untilTs]);
+
   const c = chats.find((x) => x.id === f.chatId);
   const chatAgents = (c?.members ?? []).filter((m) => m.type === "agent");
   let filterErr = "";
@@ -1142,10 +1404,30 @@ function NewTriggerModal({ onClose, onDone }: { onClose: () => void; onDone: (id
     } catch {
       filterErr = "The filter isn't valid JSON";
     }
-  const create = async () => {
+
+  const toggleDay = (d: number) => {
+    const has = picker.days.includes(d);
+    const next = has ? picker.days.filter((x) => x !== d) : [...picker.days, d];
+    if (next.length) setP({ days: next });
+  };
+
+  const save = async () => {
     setBusy(true);
     try {
-      const r = await api.post("/api/triggers", { ...f, filter, secret: f.kind === "webhook" ? f.secret : "", schedule: f.kind === "schedule" ? f.schedule : "" });
+      const payload: any = {
+        kind: f.kind,
+        name: f.name,
+        chatId: f.chatId,
+        agentId: f.agentId,
+        prompt: f.prompt,
+        filter,
+        schedule: f.kind === "schedule" && !isOnce ? cronExpr : "",
+        runAt: f.kind === "schedule" && isOnce ? onceTs : 0,
+        tz: f.kind === "schedule" ? f.tz : "",
+        untilTs: f.kind === "schedule" && !isOnce ? (Number.isFinite(untilTs) ? untilTs : 0) : 0,
+      };
+      if (f.kind === "webhook" && (!existing || f.secret)) payload.secret = f.secret;
+      const r = existing ? await api.patch(`/api/triggers/${existing.id}`, payload) : await api.post("/api/triggers", payload);
       onDone(r.trigger.id);
     } catch (e) {
       fail(e);
@@ -1153,30 +1435,34 @@ function NewTriggerModal({ onClose, onDone }: { onClose: () => void; onDone: (id
       setBusy(false);
     }
   };
+
+  const canSave = !busy && !!f.name.trim() && !!f.chatId && !!f.agentId && !!f.prompt.trim() && !filterErr && (f.kind !== "schedule" || schedulePreview.ok);
   return (
     <Modal
-      title="New trigger"
+      title={existing ? `Edit "${existing.name}"` : "New trigger"}
       onClose={onClose}
       footer={
         <>
           <button className="btn ghost" style={{ marginLeft: "auto" }} onClick={onClose}>
             Cancel
           </button>
-          <button className="btn primary" disabled={busy || !f.name.trim() || !f.chatId || !f.agentId || !f.prompt.trim() || !!filterErr} onClick={create}>
-            Create
+          <button className="btn primary" disabled={!canSave} onClick={save}>
+            {existing ? "Save" : "Create"}
           </button>
         </>
       }
     >
       <div className="form">
-        <Seg
-          value={f.kind}
-          options={[
-            ["webhook", "Webhook"],
-            ["schedule", "Schedule"],
-          ]}
-          onChange={(v) => set({ kind: v })}
-        />
+        {!existing && (
+          <Seg
+            value={f.kind}
+            options={[
+              ["webhook", "Webhook"],
+              ["schedule", "Schedule"],
+            ]}
+            onChange={(v) => set({ kind: v })}
+          />
+        )}
         <div>
           <label className="label">Name</label>
           <input className="input sm" value={f.name} onChange={(e) => set({ name: e.target.value })} placeholder={f.kind === "webhook" ? "New GitHub issue" : "Morning brief"} autoFocus />
@@ -1208,16 +1494,150 @@ function NewTriggerModal({ onClose, onDone }: { onClose: () => void; onDone: (id
           </div>
         </div>
         {f.kind === "schedule" ? (
-          <div>
-            <label className="label">When</label>
-            <input className="input sm mono" value={f.schedule} onChange={(e) => set({ schedule: e.target.value })} />
-            <div className="hint">Cron, 5 fields: minute hour day month weekday. "30 8 * * 1-5" is weekdays at 08:30 server time.</div>
-          </div>
+          <>
+            <div className="field-row">
+              <div>
+                <label className="label">Repeat</label>
+                <select
+                  className="input sm"
+                  aria-label="Repeat"
+                  value={picker.mode}
+                  onChange={(e) => {
+                    const mode = e.target.value as ScheduleMode;
+                    if (mode === "once" && !f.onceLocal) {
+                      set({ onceLocal: epochToZonedLocal(Date.now() + 60 * 60_000, f.tz) });
+                    }
+                    setP(mode === "custom" ? { mode, custom: cronExpr || "0 8 * * 1-5" } : { mode });
+                  }}
+                >
+                  <option value="once">Once</option>
+                  <option value="hourly">Every hour</option>
+                  <option value="daily">Every day</option>
+                  <option value="weekdays">Weekdays</option>
+                  <option value="weekly">Weekly</option>
+                  <option value="monthly">Monthly</option>
+                  <option value="custom">Custom</option>
+                </select>
+              </div>
+              {isOnce ? (
+                <div>
+                  <label className="label">Date and time</label>
+                  <input
+                    className="input sm num"
+                    type="datetime-local"
+                    aria-label="Date and time"
+                    value={f.onceLocal}
+                    onChange={(e) => set({ onceLocal: e.target.value })}
+                  />
+                </div>
+              ) : picker.mode === "hourly" ? (
+                <div>
+                  <label className="label">At minute</label>
+                  <input
+                    className="input sm num"
+                    type="number"
+                    min={0}
+                    max={59}
+                    aria-label="At minute"
+                    value={picker.minute}
+                    onChange={(e) => setP({ minute: Math.max(0, Math.min(59, Number(e.target.value) || 0)) })}
+                  />
+                </div>
+              ) : picker.mode === "custom" ? (
+                <div>
+                  <label className="label">Cron (5 fields)</label>
+                  <input className="input sm mono" aria-label="Cron" value={picker.custom} onChange={(e) => setP({ custom: e.target.value })} placeholder="0 8 * * 1-5" />
+                </div>
+              ) : (
+                <div>
+                  <label className="label">Time</label>
+                  <input className="input sm num" type="time" aria-label="Time" value={picker.time} onChange={(e) => setP({ time: e.target.value || "08:00" })} />
+                </div>
+              )}
+            </div>
+            {picker.mode === "weekly" && (
+              <div>
+                <label className="label">On days</label>
+                <div className="day-chips">
+                  {DAY_OPTIONS.map(([d, label]) => (
+                    <button
+                      key={d}
+                      type="button"
+                      className={"chip noav" + (picker.days.includes(d) ? " on" : "")}
+                      aria-pressed={picker.days.includes(d)}
+                      onClick={() => toggleDay(d)}
+                    >
+                      {label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            )}
+            {picker.mode === "monthly" && (
+              <div>
+                <label className="label">On day of month</label>
+                <input
+                  className="input sm num"
+                  style={{ maxWidth: 140 }}
+                  type="number"
+                  min={1}
+                  max={31}
+                  aria-label="Day of month"
+                  value={picker.dom}
+                  onChange={(e) => setP({ dom: Math.max(1, Math.min(31, Number(e.target.value) || 1)) })}
+                />
+              </div>
+            )}
+            {isOnce ? (
+              <div>
+                <label className="label">Time zone</label>
+                <TimeZonePicker value={f.tz} onChange={(tz) => set({ tz })} />
+              </div>
+            ) : (
+              <div className="field-row">
+                <div>
+                  <label className="label">Time zone</label>
+                  <TimeZonePicker value={f.tz} onChange={(tz) => set({ tz })} />
+                </div>
+                <div>
+                  <label className="label">Ends (optional)</label>
+                  <div className="row" style={{ gap: 6 }}>
+                    <input
+                      className="input sm num grow"
+                      type="datetime-local"
+                      aria-label="Ends"
+                      value={f.endsLocal}
+                      onChange={(e) => set({ endsLocal: e.target.value })}
+                    />
+                    {f.endsLocal && (
+                      <button type="button" className="btn sm ghost" onClick={() => set({ endsLocal: "" })}>
+                        Clear
+                      </button>
+                    )}
+                  </div>
+                </div>
+              </div>
+            )}
+            {schedulePreview.err ? (
+              <div className="err-msg">{schedulePreview.err}</div>
+            ) : (
+              <div className="sched-preview">
+                <Icon n="clock" size="sm" />
+                <span>{schedulePreview.text}</span>
+              </div>
+            )}
+          </>
         ) : (
           <>
             <div>
               <label className="label">Secret</label>
-              <input className="input sm mono" value={f.secret} onChange={(e) => set({ secret: e.target.value })} placeholder="optional, checks the signature" autoComplete="off" />
+              <input
+                className="input sm mono"
+                value={f.secret}
+                onChange={(e) => set({ secret: e.target.value })}
+                placeholder={existing?.hasSecret ? "Saved. Type to replace it." : "optional, checks the signature"}
+                autoComplete="off"
+              />
             </div>
             <div>
               <label className="label">Only when</label>

@@ -40,6 +40,16 @@ export function requestHost(url: string, header: (name: string) => string | unde
   return header("host") ?? new URL(url).host;
 }
 
+const VALID_HOST = /^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*|\[[0-9a-f:]+\])(?::\d{1,5})?$/i;
+
+/** Public origin for building links (honours proxy headers only when trusted, rejects malformed hosts). */
+export function requestOrigin(url: string, header: (name: string) => string | undefined, trustProxy: boolean): string {
+  const proto = requestIsHttps(url, header, trustProxy) ? "https" : "http";
+  const candidate = requestHost(url, header, trustProxy);
+  const host = VALID_HOST.test(candidate) ? candidate : new URL(url).host;
+  return `${proto}://${host}`;
+}
+
 // ---------------------------------------------------------------- seed file
 
 export interface SeedFile {
@@ -184,10 +194,15 @@ const EXPORT_TABLES = [
   "settings",
   "users",
   "agents",
+  "agent_instruction_versions",
   "chats",
   "chat_members",
+  "chat_pins",
   "messages",
+  "reactions",
+  "files",
   "tasks",
+  "task_comments",
   "memories",
   "approvals",
   "tool_calls",
@@ -226,10 +241,14 @@ export async function exportWorkspace(app: App): Promise<{ stream: ReadableStrea
   app.db.exec(`VACUUM INTO '${join(root, "circlechat.db").replace(/'/g, "''")}'`);
   const agentsDir = join(app.cfg.dataDir, "agents");
   if (existsSync(agentsDir)) cpSync(agentsDir, join(root, "agents"), { recursive: true, dereference: false, filter: (src) => !/\/node_modules(\/|$)/.test(src) });
+  const filesDir = join(app.cfg.dataDir, "files");
+  if (existsSync(filesDir)) cpSync(filesDir, join(root, "files"), { recursive: true, dereference: false });
+  const avatarsDir = join(app.cfg.dataDir, "avatars");
+  if (existsSync(avatarsDir)) cpSync(avatarsDir, join(root, "avatars"), { recursive: true, dereference: false });
   writeFileSync(
     join(root, "README.txt"),
-    "CircleChat workspace export.\n\nworkspace.json: all chats, messages, tasks, memories, agents, people and settings as JSON.\n" +
-      "circlechat.db: a copy of the SQLite database. Stored keys stay encrypted.\nagents/: each agent's home folder.\n",
+    "CircleChat workspace export.\n\nworkspace.json: all chats, messages, files, tasks, memories, agents, people and settings as JSON.\n" +
+      "circlechat.db: a copy of the SQLite database. Stored keys stay encrypted.\nagents/: each agent's home folder.\nfiles/: uploaded chat files (if any).\navatars/: custom agent pictures (if any).\n",
   );
   const tar = spawn("tar", ["-czf", "-", "-C", dir, "circlechat-export"], { stdio: ["ignore", "pipe", "pipe"] });
   const cleanup = () => rmSync(dir, { recursive: true, force: true });
@@ -269,6 +288,10 @@ export async function eraseWorkspace(app: App): Promise<void> {
   app.db.exec("VACUUM");
   const agentsDir = join(app.cfg.dataDir, "agents");
   if (existsSync(agentsDir)) for (const f of readdirSync(agentsDir)) rmSync(join(agentsDir, f), { recursive: true, force: true });
+  const filesDir = join(app.cfg.dataDir, "files");
+  if (existsSync(filesDir)) for (const f of readdirSync(filesDir)) rmSync(join(filesDir, f), { recursive: true, force: true });
+  const avatarsDir = join(app.cfg.dataDir, "avatars");
+  if (existsSync(avatarsDir)) for (const f of readdirSync(avatarsDir)) rmSync(join(avatarsDir, f), { recursive: true, force: true });
 }
 
 // ---------------------------------------------------------------- docker bridge listener

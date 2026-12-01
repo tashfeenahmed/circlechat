@@ -20,6 +20,8 @@ The server reads these in `server/src/index.ts`. The operator commands in `serve
 | `CIRCLECHAT_AGENT_URL` | `http://host.docker.internal:<agent port>` | The base URL agent containers use to reach the tool gateway. Containers start with `--add-host host.docker.internal:host-gateway`. |
 | `CIRCLECHAT_WARM_ON_BOOT` | on | Set to `0` to stop the server from starting the most recently used agents at boot. |
 | `CIRCLECHAT_SEED` | none | Path to a seed file applied once on first boot, while there are no users. The file is deleted afterwards. See [Deployment](deployment.md#seed-file). |
+| `CIRCLECHAT_HEAD_SCRIPT` | none | Path to a JavaScript file of your own, such as your analytics. The server serves it at `/head.js` and every page loads it. CircleChat itself sends no usage data or error reports anywhere. |
+| `CIRCLECHAT_MAX_UPLOAD_MB` | `25` | Maximum size in megabytes for a file uploaded to a chat or attached by an agent. |
 | `CIRCLECHAT_LOCAL_MODEL_URL` | none | Registers an OpenAI-compatible provider with the id `local` on first run, while no providers are saved yet. |
 | `CIRCLECHAT_LOCAL_MODELS` | none | Comma-separated model names for the `local` provider above. |
 
@@ -93,6 +95,8 @@ data/
   circlechat.db                 SQLite database in WAL mode
   circlechat.db-wal             write-ahead log (part of the database while the server runs)
   circlechat.db-shm
+  files/                        uploaded chat files (stored by file id, never original filename)
+  avatars/                      custom agent pictures (stored by agent id)
   agents/
     <agent id>/
       session.log.jsonl         the agent's activity log, shown in Watch

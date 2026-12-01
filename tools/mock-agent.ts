@@ -45,11 +45,19 @@ async function callTool(sessionId: string, name: string, args: any): Promise<str
   const transport = new StreamableHTTPClientTransport(new URL(srv.url), { requestInit: { headers } });
   await client.connect(transport);
   const tcid = randomUUID();
-  update(sessionId, { sessionUpdate: "tool_call", toolCallId: tcid, title: `${name}`, kind: "other", status: "in_progress" });
+  const q = name === "chat_search" && args?.query ? String(args.query).slice(0, 80) : "";
+  const callTitle = q ? `chat_search "${q}"` : `${name}`;
+  update(sessionId, { sessionUpdate: "tool_call", toolCallId: tcid, title: callTitle, kind: name === "chat_search" ? "search" : "other", status: "in_progress" });
   try {
     const r: any = await client.callTool({ name, arguments: args });
     const text = (r.content ?? []).map((c: any) => c.text ?? "").join("");
-    update(sessionId, { sessionUpdate: "tool_call_update", toolCallId: tcid, status: r.isError ? "failed" : "completed" });
+    let doneTitle: string | undefined;
+    if (name === "chat_search" && !r.isError) {
+      const m = /^Found (\d+) messages?/.exec(text);
+      const n = m ? Number(m[1]) : 0;
+      doneTitle = `chat_search "${q}" · ${n} ${n === 1 ? "hit" : "hits"}`;
+    }
+    update(sessionId, { sessionUpdate: "tool_call_update", toolCallId: tcid, ...(doneTitle ? { title: doneTitle } : {}), status: r.isError ? "failed" : "completed" });
     return (r.isError ? "ERROR: " : "") + text;
   } finally {
     await client.close().catch(() => {});
