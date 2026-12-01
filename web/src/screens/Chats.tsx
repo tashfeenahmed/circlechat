@@ -1,9 +1,12 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Chat list, conversation, composer with @mentions, group info drawer, new chat.
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent as RKE, type ReactNode } from "react";
-import { api, type Agent, type Approval, type Chat, type Member, type Message, type Task } from "../api.ts";
-import { useBus, useStore, isPhone } from "../store.tsx";
-import { Markdown } from "../ui/Markdown.tsx";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ClipboardEvent as RCE, type DragEvent as RDE, type KeyboardEvent as RKE, type MutableRefObject, type ReactNode } from "react";
+import { api, loadTemplates, uploadChatFile, type Agent, type AgentTemplate, type Approval, type Chat, type Member, type Message, type MessageFile, type ReactionSummary, type Schedule, type Task } from "../api.ts";
+import { clampDraft, MAX_DRAFT_LEN } from "../drafts.ts";
+import { useBus, useStore, isPhone, usePhone } from "../store.tsx";
+import { Lightbox, type LightboxImage } from "../ui/Lightbox.tsx";
+import { Markdown, extractLocalMdImages } from "../ui/Markdown.tsx";
+import { formatDateInZone, formatInZone } from "../schedule.ts";
 import {
   AgentAv,
   Cluster,
@@ -12,10 +15,13 @@ import {
   Icon,
   MemberAv,
   Modal,
+  PriorityMark,
   StatusPill,
   UserAv,
   dayLabel,
+  formatBytes,
   hhmm,
+  isImageMime,
   shortWhen,
   statusLabel,
   tintVars,
@@ -56,10 +62,65 @@ function plainMd(s: string): string {
 }
 
 export function ChatList({ active }: { active?: string }) {
-  const { chats, agent, user, me, go } = useStore();
+  const { chats, agent, user, me, go, drafts, typingDraftChatId, reloadChats, fail } = useStore();
   const [filter, setFilter] = useState<ChatFilter>("all");
   const [q, setQ] = useState("");
   const [menu, setMenu] = useState<"" | "group" | "dm">("");
+  const [rowMenu, setRowMenu] = useState<{ chatId: string; x: number; y: number } | null>(null);
+  const rowMenuRef = useRef<HTMLDivElement>(null);
+  const pressRef = useRef<number | undefined>(undefined);
+  const longPressed = useRef(false);
+
+  useEffect(() => {
+    if (!rowMenu) return;
+    const onDoc = (e: MouseEvent) => {
+      if (!(e.target as HTMLElement | null)?.closest(".row-menu, .row-more")) setRowMenu(null);
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setRowMenu(null);
+    };
+    const onScroll = () => setRowMenu(null);
+    document.addEventListener("mousedown", onDoc);
+    window.addEventListener("keydown", onKey);
+    window.addEventListener("scroll", onScroll, true);
+    requestAnimationFrame(() => (rowMenuRef.current?.querySelector("button") as HTMLButtonElement | null)?.focus());
+    return () => {
+      document.removeEventListener("mousedown", onDoc);
+      window.removeEventListener("keydown", onKey);
+      window.removeEventListener("scroll", onScroll, true);
+    };
+  }, [rowMenu]);
+
+  const openMenuAt = (chatId: string, x: number, y: number) => {
+    const clampedX = Math.max(8, Math.min(x, window.innerWidth - 196));
+    const clampedY = Math.max(8, Math.min(y, window.innerHeight - 116));
+    setRowMenu({ chatId, x: clampedX, y: clampedY });
+  };
+  const openMenuForButton = (chatId: string, btn: HTMLElement) => {
+    const r = btn.getBoundingClientRect();
+    openMenuAt(chatId, r.right - 184, r.bottom + 6);
+  };
+
+  const togglePin = async (c: Chat) => {
+    setRowMenu(null);
+    try {
+      if (c.pinned) await api.del(`/api/chats/${c.id}/pin`);
+      else await api.put(`/api/chats/${c.id}/pin`);
+      await reloadChats();
+    } catch (e) {
+      fail(e);
+    }
+  };
+  const markChatUnread = async (c: Chat) => {
+    setRowMenu(null);
+    try {
+      await api.post(`/api/chats/${c.id}/unread`);
+      await reloadChats();
+    } catch (e) {
+      fail(e);
+    }
+  };
+
   const shown = chats.filter((c) => {
     const hasAgent = c.members.some((m) => m.type === "agent");
     if (filter === "groups") return c.kind === "group";
@@ -67,16 +128,123 @@ export function ChatList({ active }: { active?: string }) {
     if (filter === "people") return !hasAgent;
     return true;
   });
+  const pinned = shown.filter((c) => c.pinned);
+  const rest = shown.filter((c) => !c.pinned);
+  const hasDraft = (cid: string) => !!drafts[cid]?.trim() && typingDraftChatId !== cid;
   const preview = (c: Chat): ReactNode => {
+    const draft = hasDraft(c.id) ? drafts[c.id]?.trim() : "";
+    if (draft) {
+      return (
+        <>
+          <span className="draft-tag">Draft:</span> {draft.replace(/\s+/g, " ")}
+        </>
+      );
+    }
     const m = c.last;
     if (!m) return c.kind === "agents" ? "Agents only" : "No messages yet";
     let who = "";
     if (m.authorType === "user") who = m.authorId === me.id ? "You" : (user(m.authorId)?.name ?? "");
     if (m.authorType === "agent" && c.kind !== "dm") who = agent(m.authorId)?.name ?? "";
-    const text =
-      m.kind === "plan" ? `Plan: ${m.body}` : m.kind === "memory" ? `Saved to memory: ${m.body}` : m.kind === "approval" ? m.body : (m.authorType === "agent" ? plainMd(m.body) : m.body).replace(/\s+/g, " ");
+    const files: MessageFile[] = Array.isArray(m.meta?.files) ? m.meta.files : [];
+    const bodyText =
+      m.kind === "plan"
+        ? `Plan: ${m.body}`
+        : m.kind === "schedule"
+          ? `Schedule: ${m.body}`
+          : m.kind === "memory"
+            ? `Saved to memory: ${m.body}`
+            : m.kind === "approval"
+              ? m.body
+              : (m.authorType === "agent" ? plainMd(m.body) : m.body).replace(/\s+/g, " ").trim();
+    const text = bodyText || (files.length ? files.map((f) => f.name).join(", ") : "");
     return who ? `${who}: ${text}` : text;
   };
+  const renderRow = (c: Chat) => {
+    const title = chatTitle(c, agent);
+    const showDraft = hasDraft(c.id);
+    const showUnread = !!c.unread && (c.id !== active || !!c.markedUnread) && (!!c.markedUnread || c.members.some((m) => m.type === "user" && m.id === me.id));
+    return (
+      <div
+        key={c.id}
+        data-chat-id={c.id}
+        className={"row-chat" + (c.id === active ? " on" : "") + (rowMenu?.chatId === c.id ? " menu-open" : "")}
+        onClick={() => {
+          if (longPressed.current) {
+            longPressed.current = false;
+            return;
+          }
+          if (c.id === active && c.markedUnread) {
+            api
+              .post(`/api/chats/${c.id}/read`)
+              .then(() => reloadChats())
+              .catch(() => {});
+          }
+          go(`/chats/${c.id}`);
+        }}
+        onContextMenu={(e) => {
+          e.preventDefault();
+          openMenuAt(c.id, e.clientX, e.clientY);
+        }}
+        onTouchStart={(e) => {
+          const touch = e.touches[0];
+          if (!touch) return;
+          const x = touch.clientX;
+          const y = touch.clientY;
+          clearTimeout(pressRef.current);
+          pressRef.current = window.setTimeout(() => {
+            longPressed.current = true;
+            openMenuAt(c.id, x, y);
+          }, 450);
+        }}
+        onTouchEnd={() => clearTimeout(pressRef.current)}
+        onTouchMove={() => clearTimeout(pressRef.current)}
+        onTouchCancel={() => clearTimeout(pressRef.current)}
+      >
+        <ChatAvatar c={c} />
+        <div className="mid">
+          <div className="t">
+            <b>{title}</b>
+            {c.pinned && <Icon n="pin" size="sm" className="pin-ic" />}
+            {showDraft ? (
+              <span className="draft-pill" aria-label="Has a draft">
+                <Icon n="edit" size="sm" />
+                Draft
+              </span>
+            ) : (
+              <time>{shortWhen(c.last?.ts ?? c.createdAt)}</time>
+            )}
+          </div>
+          <div className="b">
+            <span className="p">{preview(c)}</span>
+            {showUnread &&
+              (c.unreadDot ? (
+                <span className="unread dot" aria-label="Unread" />
+              ) : (
+                <span className={"unread" + (c.last?.kind === "approval" ? " ask" : "")}>{c.unread}</span>
+              ))}
+          </div>
+        </div>
+        <button
+          type="button"
+          className="row-more"
+          aria-label={`More actions for ${title}`}
+          title="More"
+          aria-haspopup="menu"
+          aria-expanded={rowMenu?.chatId === c.id}
+          onClick={(e) => {
+            e.stopPropagation();
+            if (rowMenu?.chatId === c.id) setRowMenu(null);
+            else openMenuForButton(c.id, e.currentTarget);
+          }}
+        >
+          <Icon n="more" size="sm" />
+        </button>
+      </div>
+    );
+  };
+  const menuChat = rowMenu ? chats.find((c) => c.id === rowMenu.chatId) : undefined;
+  const menuCanMarkUnread = !!menuChat && (!menuChat.unread || (menuChat.id === active && !menuChat.markedUnread));
+
   return (
     <div className="list">
       <div className="list-top">
@@ -119,22 +287,42 @@ export function ChatList({ active }: { active?: string }) {
             {chats.length === 0 ? "No chats yet. Start one with the + button." : "Nothing here."}
           </div>
         )}
-        {shown.map((c) => (
-          <div key={c.id} className={"row-chat" + (c.id === active ? " on" : "")} onClick={() => go(`/chats/${c.id}`)}>
-            <ChatAvatar c={c} />
-            <div className="mid">
-              <div className="t">
-                <b>{chatTitle(c, agent)}</b>
-                <time>{shortWhen(c.last?.ts ?? c.createdAt)}</time>
-              </div>
-              <div className="b">
-                <span className="p">{preview(c)}</span>
-                {!!c.unread && c.id !== active && c.members.some((m) => m.type === "user" && m.id === me.id) && <span className={"unread" + (c.last?.kind === "approval" ? " ask" : "")}>{c.unread}</span>}
-              </div>
-            </div>
-          </div>
-        ))}
+        {pinned.length > 0 && (
+          <>
+            <div className="list-sect">Pinned</div>
+            {pinned.map(renderRow)}
+            {rest.length > 0 && <div className="list-gap" />}
+          </>
+        )}
+        {rest.map(renderRow)}
       </div>
+      {rowMenu && menuChat && (
+        <div
+          ref={rowMenuRef}
+          className="row-menu"
+          role="menu"
+          style={{ left: rowMenu.x, top: rowMenu.y }}
+          onKeyDown={(e) => {
+            if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+              e.preventDefault();
+              const items = [...(rowMenuRef.current?.querySelectorAll("button") ?? [])];
+              const idx = items.indexOf(document.activeElement as HTMLButtonElement);
+              if (items.length) items[(idx + (e.key === "ArrowDown" ? 1 : -1) + items.length) % items.length]?.focus();
+            }
+          }}
+        >
+          <button type="button" role="menuitem" className="row-menu-item" onClick={() => togglePin(menuChat)}>
+            <Icon n="pin" size="sm" />
+            {menuChat.pinned ? "Unpin" : "Pin"}
+          </button>
+          {menuCanMarkUnread && (
+            <button type="button" role="menuitem" className="row-menu-item" onClick={() => markChatUnread(menuChat)}>
+              <Icon n="mail" size="sm" />
+              Mark as unread
+            </button>
+          )}
+        </div>
+      )}
       {menu === "group" && <NewChatModal onClose={() => setMenu("")} />}
       {menu === "dm" && <MessageAgentModal onClose={() => setMenu("")} />}
     </div>
@@ -172,7 +360,20 @@ const IDEAS = [
 function StartHere({ chatId, agents }: { chatId: string; agents: Agent[] }) {
   const { go, fail } = useStore();
   const [busy, setBusy] = useState(false);
+  const [templates, setTemplates] = useState<AgentTemplate[]>([]);
   const lead = agents[0];
+  useEffect(() => {
+    if (!lead?.templateId) return;
+    let active = true;
+    loadTemplates().then((list) => {
+      if (active) setTemplates(list);
+    });
+    return () => {
+      active = false;
+    };
+  }, [lead?.templateId]);
+  const tpl = lead?.templateId ? templates.find((t) => t.id === lead.templateId) : undefined;
+  const ideas = tpl?.tryAsking ?? IDEAS;
   const ask = async (idea: string) => {
     if (busy) return;
     setBusy(true);
@@ -195,7 +396,7 @@ function StartHere({ chatId, agents }: { chatId: string; agents: Agent[] }) {
         </div>
       </div>
       <div className="start-ideas">
-        {IDEAS.map((i) => (
+        {ideas.map((i) => (
           <button key={i} className="start-idea" disabled={busy} onClick={() => ask(i)}>
             {i}
             <Icon n="send" size="sm" />
@@ -215,17 +416,112 @@ function StartHere({ chatId, agents }: { chatId: string; agents: Agent[] }) {
 }
 
 // ================================================================ conversation
+interface ReplyTarget {
+  id: string;
+  authorName: string;
+  excerpt: string;
+}
+
 function Conversation({ chatId, info }: { chatId: string; info: boolean }) {
   const { agent, user, me, go, fail, reloadChats } = useStore();
+  const phone = usePhone();
   const [chat, setChat] = useState<Chat | null>(null);
   const [msgs, setMsgs] = useState<Message[]>([]);
   const [more, setMore] = useState(false);
   const [approvals, setApprovals] = useState<Record<string, Approval>>({});
   const [typing, setTyping] = useState<Set<string>>(new Set());
   const [err, setErr] = useState("");
+  const [replyTo, setReplyTo] = useState<ReplyTarget | null>(null);
+  const [flashId, setFlashId] = useState("");
+  const [openActionsId, setOpenActionsId] = useState("");
+  const [lightbox, setLightbox] = useState<{ images: LightboxImage[]; index: number } | null>(null);
+  const [dragging, setDragging] = useState(false);
+  const dragDepth = useRef(0);
+  const addFilesRef = useRef<((files: File[]) => void) | null>(null);
   const threadRef = useRef<HTMLDivElement>(null);
   const stick = useRef(true);
   const readTimer = useRef<number | undefined>(undefined);
+  const flashTimer = useRef<number | undefined>(undefined);
+  const msgsRef = useRef(msgs);
+  msgsRef.current = msgs;
+  const moreRef = useRef(more);
+  moreRef.current = more;
+
+  useEffect(() => {
+    if (!openActionsId) return;
+    const onDoc = (e: MouseEvent) => {
+      if (!(e.target as HTMLElement | null)?.closest(".msg-actions, .msg-more")) setOpenActionsId("");
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setOpenActionsId("");
+    };
+    document.addEventListener("mousedown", onDoc);
+    window.addEventListener("keydown", onKey);
+    return () => {
+      document.removeEventListener("mousedown", onDoc);
+      window.removeEventListener("keydown", onKey);
+    };
+  }, [openActionsId]);
+
+  const scrollAndFlash = useCallback((id: string) => {
+    const el = threadRef.current?.querySelector(`[data-msg-id="${CSS.escape(id)}"]`) as HTMLElement | null;
+    if (!el) return false;
+    stick.current = false;
+    el.scrollIntoView({ behavior: "smooth", block: "center" });
+    setFlashId("");
+    requestAnimationFrame(() => {
+      setFlashId(id);
+      clearTimeout(flashTimer.current);
+      flashTimer.current = window.setTimeout(() => setFlashId(""), 1400);
+    });
+    return true;
+  }, []);
+
+  const jumpToMessage = useCallback(
+    async (targetId: string) => {
+      if (scrollAndFlash(targetId)) return;
+      // Load older pages until the original message is found (cap at 10 pages)
+      let current = msgsRef.current;
+      let hasMore = moreRef.current;
+      for (let page = 0; page < 10 && hasMore && current.length > 0; page++) {
+        try {
+          const r = await api.get<{ messages: Message[] }>(`/api/chats/${chatId}/messages?limit=100&before=${current[0].ts}`);
+          if (!r.messages.length) {
+            setMore(false);
+            return;
+          }
+          current = [...r.messages, ...current];
+          hasMore = r.messages.length >= 100;
+          stick.current = false;
+          setMsgs(current);
+          setMore(hasMore);
+          if (r.messages.some((m) => m.id === targetId)) {
+            requestAnimationFrame(() => requestAnimationFrame(() => scrollAndFlash(targetId)));
+            return;
+          }
+        } catch (e) {
+          fail(e);
+          return;
+        }
+      }
+    },
+    [chatId, fail, scrollAndFlash],
+  );
+
+  const toggleReaction = useCallback(
+    async (msgId: string, emoji: string, mine: boolean) => {
+      setOpenActionsId("");
+      try {
+        const r = mine
+          ? await api.del<{ reactions: ReactionSummary[] }>(`/api/messages/${msgId}/reactions/${encodeURIComponent(emoji)}`)
+          : await api.put<{ reactions: ReactionSummary[] }>(`/api/messages/${msgId}/reactions`, { emoji });
+        setMsgs((l) => l.map((x) => (x.id === msgId ? { ...x, reactions: r.reactions } : x)));
+      } catch (e) {
+        fail(e);
+      }
+    },
+    [fail],
+  );
 
   const markRead = useCallback(() => {
     clearTimeout(readTimer.current);
@@ -266,7 +562,20 @@ function Conversation({ chatId, info }: { chatId: string; info: boolean }) {
         });
       markRead();
     }
-    if (e.type === "message_updated" && e.chatId === chatId) setMsgs((l) => l.map((x) => (x.id === e.message.id ? e.message : x)));
+    if (e.type === "message_updated" && e.chatId === chatId)
+      setMsgs((l) => l.map((x) => (x.id === e.message.id ? { ...e.message, reactions: e.message.reactions ?? x.reactions } : x)));
+    if (e.type === "reaction" && e.chatId === chatId)
+      setMsgs((l) =>
+        l.map((x) => {
+          if (x.id !== e.messageId) return x;
+          const prevMine = new Map((x.reactions ?? []).map((r) => [r.emoji, r.mine]));
+          const next: ReactionSummary[] = e.reactions.map((r) => ({
+            ...r,
+            mine: e.userId === me.id && r.emoji === e.emoji ? e.added : (prevMine.get(r.emoji) ?? false),
+          }));
+          return { ...x, reactions: next };
+        }),
+      );
     if (e.type === "typing" && e.chatId === chatId)
       setTyping((t) => {
         const n = new Set(t);
@@ -282,7 +591,7 @@ function Conversation({ chatId, info }: { chatId: string; info: boolean }) {
   useLayoutEffect(() => {
     const el = threadRef.current;
     if (el && stick.current) el.scrollTop = el.scrollHeight;
-  }, [msgs, typing]);
+  }, [msgs, typing, replyTo]);
   const onScroll = () => {
     const el = threadRef.current;
     if (el) stick.current = el.scrollHeight - el.scrollTop - el.clientHeight < 80;
@@ -319,9 +628,46 @@ function Conversation({ chatId, info }: { chatId: string; info: boolean }) {
     ...agentsHere.map((a) => a.name),
   ].join(", ");
 
+  const hasDragFiles = (e: RDE) => Array.from(e.dataTransfer?.types ?? []).includes("Files");
+  const onDragEnter = (e: RDE) => {
+    if (!hasDragFiles(e)) return;
+    e.preventDefault();
+    dragDepth.current += 1;
+    setDragging(true);
+  };
+  const onDragOver = (e: RDE) => {
+    if (!hasDragFiles(e)) return;
+    e.preventDefault();
+    e.dataTransfer.dropEffect = "copy";
+    if (!dragging) setDragging(true);
+  };
+  const onDragLeave = () => {
+    dragDepth.current = Math.max(0, dragDepth.current - 1);
+    if (dragDepth.current === 0) setDragging(false);
+  };
+  const onDrop = (e: RDE) => {
+    if (!hasDragFiles(e) && !e.dataTransfer?.files?.length) return;
+    e.preventDefault();
+    dragDepth.current = 0;
+    setDragging(false);
+    const dropped = Array.from(e.dataTransfer?.files ?? []);
+    if (dropped.length) addFilesRef.current?.(dropped);
+  };
+
   return (
     <>
-      <div className="convo">
+      <div className="convo" onDragEnter={onDragEnter} onDragOver={onDragOver} onDragLeave={onDragLeave} onDrop={onDrop}>
+        {dragging && (
+          <div className="drop-overlay" role="status" aria-live="polite">
+            <div className="drop-card">
+              <span className="drop-ic">
+                <Icon n="clip" size="lg" />
+              </span>
+              <b>Drop files to attach</b>
+              <span className="small muted">Images and files up to 25 MB</span>
+            </div>
+          </div>
+        )}
         <div className="convo-head">
           {dmAgent ? <AgentAv a={dmAgent} size={44} onClick={() => go(`/agents/${dmAgent.id}`)} /> : <Cluster members={chat.members} size={44} />}
           <div style={{ cursor: "pointer", minWidth: 0 }} onClick={() => (dmAgent ? go(`/agents/${dmAgent.id}`) : go(`/chats/${chatId}?info=1`))}>
@@ -365,7 +711,21 @@ function Conversation({ chatId, info }: { chatId: string; info: boolean }) {
               {dmAgent ? `Say hi to ${dmAgent.name}.` : agentsHere.length === 1 ? `Say hi to ${agentsHere[0].name}.` : agentsHere.length ? "Mention an agent with @ to get it started, or @all to ask everyone." : "No messages yet."}
             </div>
           )}
-          <Thread msgs={msgs} chat={chat} approvals={approvals} />
+          <Thread
+            msgs={msgs}
+            chat={chat}
+            approvals={approvals}
+            flashId={flashId}
+            openActionsId={openActionsId}
+            onToggleActions={(id) => setOpenActionsId((cur) => (cur === id ? "" : id))}
+            onReply={(target) => {
+              setReplyTo(target);
+              setOpenActionsId("");
+            }}
+            onReact={toggleReaction}
+            onJump={jumpToMessage}
+            onOpenLightbox={(images, index) => setLightbox({ images, index })}
+          />
           {chat.kind !== "agents" && agentsHere.length > 0 && typing.size === 0 && !msgs.some((m) => m.authorType === "user") && (
             <StartHere chatId={chat.id} agents={agentsHere} />
           )}
@@ -388,21 +748,42 @@ function Conversation({ chatId, info }: { chatId: string; info: boolean }) {
         <Composer
           chat={chat}
           agents={agentsHere}
+          replyTo={replyTo}
+          onCancelReply={() => setReplyTo(null)}
           onOpenInfo={() => go(`/chats/${chatId}?info=1`)}
+          addFilesRef={addFilesRef}
           placeholder={
             chat.kind === "agents"
-              ? "Step in and reply…"
+              ? phone
+                ? "Step in and reply"
+                : "Step in and reply…"
               : dmAgent
-                ? `Message ${dmAgent.name}…`
+                ? phone
+                  ? `Message ${dmAgent.name}`
+                  : `Message ${dmAgent.name}…`
                 : agentsHere.length === 1
-                  ? `Message ${agentsHere[0].name}…`
+                  ? phone
+                    ? `Message ${agentsHere[0].name}`
+                    : `Message ${agentsHere[0].name}…`
                   : agentsHere.length > 1
-                    ? "Message the group. @name asks one agent, @all asks everyone…"
-                    : `Message ${title}…`
+                    ? phone
+                      ? "Message the group"
+                      : "Message the group. @name asks one agent, @all asks everyone…"
+                    : phone
+                      ? `Message ${title}`
+                      : `Message ${title}…`
           }
         />
       </div>
       {info && <GroupInfo chat={chat} onClose={() => go(`/chats/${chatId}`)} />}
+      {lightbox && (
+        <Lightbox
+          images={lightbox.images}
+          index={lightbox.index}
+          onClose={() => setLightbox(null)}
+          onChange={(index) => setLightbox((cur) => (cur ? { ...cur, index } : null))}
+        />
+      )}
     </>
   );
 }
@@ -439,8 +820,36 @@ function NowStrip({ agents: raw }: { agents: Agent[] }) {
 
 // ---------------------------------------------------------------- thread rendering
 const CENTRED = new Set(["handoff", "memory", "system", "error", "trigger"]);
+const REACTION_EMOJIS = ["👍", "❤️", "😂", "🎉", "👀", "✅"] as const;
 
-function Thread({ msgs, chat, approvals }: { msgs: Message[]; chat: Chat; approvals: Record<string, Approval> }) {
+function rxTitle(r: ReactionSummary): string {
+  const extra = r.count - r.names.length;
+  return extra > 0 ? `${r.names.join(", ")} and ${extra} more` : r.names.join(", ");
+}
+
+function Thread({
+  msgs,
+  chat,
+  approvals,
+  flashId,
+  openActionsId,
+  onToggleActions,
+  onReply,
+  onReact,
+  onJump,
+  onOpenLightbox,
+}: {
+  msgs: Message[];
+  chat: Chat;
+  approvals: Record<string, Approval>;
+  flashId: string;
+  openActionsId: string;
+  onToggleActions: (id: string) => void;
+  onReply: (t: ReplyTarget) => void;
+  onReact: (msgId: string, emoji: string, mine: boolean) => void;
+  onJump: (id: string) => void;
+  onOpenLightbox: (images: LightboxImage[], index: number) => void;
+}) {
   const { me } = useStore();
   const out: ReactNode[] = [];
   const authorKey = (m: Message) => (m.kind === "approval" ? `ap:${approvals[m.meta.approvalId]?.agentId ?? ""}` : `${m.authorType}:${m.authorId}`);
@@ -461,35 +870,207 @@ function Thread({ msgs, chat, approvals }: { msgs: Message[]; chat: Chat; approv
     }
     const sameAsPrev = !!prev && !CENTRED.has(prev.kind) && authorKey(prev) === authorKey(m) && m.ts - prev.ts < 5 * 60_000;
     const sameAsNext = !!next && !CENTRED.has(next.kind) && authorKey(next) === authorKey(m) && next.ts - m.ts < 5 * 60_000;
-    out.push(<Bubble key={m.id} m={m} first={!sameAsPrev} last={!sameAsNext} mine={m.authorType === "user" && m.authorId === me.id} dm={chat.kind === "dm"} approvals={approvals} />);
+    out.push(
+      <Bubble
+        key={m.id}
+        m={m}
+        first={!sameAsPrev}
+        last={!sameAsNext}
+        mine={m.authorType === "user" && m.authorId === me.id}
+        dm={chat.kind === "dm"}
+        approvals={approvals}
+        flash={flashId === m.id}
+        actionsOpen={openActionsId === m.id}
+        onToggleActions={() => onToggleActions(m.id)}
+        onReply={onReply}
+        onReact={onReact}
+        onJump={onJump}
+        onOpenLightbox={onOpenLightbox}
+      />,
+    );
   }
   return <>{out}</>;
 }
 
-function Bubble({ m, first, last, mine, dm, approvals }: { m: Message; first: boolean; last: boolean; mine: boolean; dm: boolean; approvals: Record<string, Approval> }) {
+function Bubble({
+  m,
+  first,
+  last,
+  mine,
+  dm,
+  approvals,
+  flash,
+  actionsOpen,
+  onToggleActions,
+  onReply,
+  onReact,
+  onJump,
+  onOpenLightbox,
+}: {
+  m: Message;
+  first: boolean;
+  last: boolean;
+  mine: boolean;
+  dm: boolean;
+  approvals: Record<string, Approval>;
+  flash: boolean;
+  actionsOpen: boolean;
+  onToggleActions: () => void;
+  onReply: (t: ReplyTarget) => void;
+  onReact: (msgId: string, emoji: string, mine: boolean) => void;
+  onJump: (id: string) => void;
+  onOpenLightbox: (images: LightboxImage[], index: number) => void;
+}) {
   const { agent, user, go } = useStore();
+  const pressTimer = useRef<number | undefined>(undefined);
   const ap = m.kind === "approval" ? approvals[m.meta.approvalId] : undefined;
   const agentId = m.authorType === "agent" ? m.authorId : ap?.agentId;
   const a = agentId ? agent(agentId) : undefined;
   const u = m.authorType === "user" ? user(m.authorId) : undefined;
-  const name = a ? a.name : u ? u.name : "CircleChat";
+  const name = a ? a.name : u ? u.name : (m.meta?.displayName ?? "CircleChat");
   const showName = first && !mine && !(dm && a) && m.kind === "text";
   const av = a ? <AgentAv a={a} size={40} dot={false} onClick={() => go(`/agents/${a.id}`)} /> : u ? <UserAv u={u} size={40} /> : <span className="spacer" />;
+  const rt = m.meta?.replyTo as { id: string; authorName: string; excerpt: string } | undefined;
+  const reactions = m.reactions ?? [];
+  const files: MessageFile[] = Array.isArray(m.meta?.files) ? m.meta.files : [];
+  const images = files.filter((f) => isImageMime(f.mime));
+  const otherFiles = files.filter((f) => !isImageMime(f.mime));
+  const attLightboxImages: LightboxImage[] = images.map((f) => ({ src: `/api/files/${f.id}`, name: f.name, downloadUrl: `/api/files/${f.id}?download=1` }));
+  const mdImages = useMemo(() => (a && m.body ? extractLocalMdImages(m.body) : []), [a, m.body]);
+  const allLightboxImages = useMemo(() => [...mdImages, ...attLightboxImages], [mdImages, attLightboxImages]);
+  const openMdImage = useCallback(
+    (img: LightboxImage) => {
+      const idx = allLightboxImages.findIndex((x) => x.src === img.src);
+      onOpenLightbox(idx >= 0 ? allLightboxImages : [img], idx >= 0 ? idx : 0);
+    },
+    [allLightboxImages, onOpenLightbox],
+  );
+  const baseExcerpt = (a ? plainMd(m.body) : m.body).replace(/\s+/g, " ").trim();
+  const excerpt = (baseExcerpt || files.map((f) => f.name).join(", ")).slice(0, 140);
+  const startPress = () => {
+    if (m.kind !== "text") return;
+    clearTimeout(pressTimer.current);
+    pressTimer.current = window.setTimeout(() => onToggleActions(), 450);
+  };
+  const endPress = () => clearTimeout(pressTimer.current);
+
+  const hasDiagram = /```mermaid\b/i.test(m.body);
+  const renderMd = !!a || hasDiagram;
+  const hasBody = !!m.body.trim();
   let content: ReactNode;
   if (m.kind === "plan") content = <PlanCard m={m} />;
   else if (m.kind === "approval") content = <ApprovalCard m={m} ap={ap} />;
+  else if (m.kind === "schedule") content = <ScheduleCard m={m} dm={dm} />;
   else
     content = (
-      <div className={"bub" + (a ? " agent md-bub" : "") + (last ? " tail" : "")}>
-        {a ? <Markdown text={m.body} /> : withMentions(m.body)}
+      <div className="bub-wrap" onTouchStart={startPress} onTouchEnd={endPress} onTouchMove={endPress} onTouchCancel={endPress}>
+        <div className={"bub" + (a ? " agent" : "") + (renderMd ? " md-bub" : "") + (hasDiagram ? " has-diagram" : "") + (files.length && !hasBody && !rt ? " files-only" : "") + (last ? " tail" : "")}>
+          {rt && (
+            <button type="button" className="reply-quote" onClick={() => onJump(rt.id)}>
+              <span className="rq-name">{rt.authorName}</span>
+              <span className="rq-text">{rt.excerpt}</span>
+            </button>
+          )}
+          {hasBody && (renderMd ? <Markdown text={m.body} onOpenImage={openMdImage} /> : withMentions(m.body))}
+          {images.length > 0 && (
+            <div className={"att-imgs" + (images.length === 1 ? " single" : " grid") + (hasBody || rt ? " after" : "")}>
+              {images.map((f, idx) => (
+                <button
+                  key={f.id}
+                  type="button"
+                  className="att-img-btn"
+                  aria-label={`View ${f.name}`}
+                  onClick={() => onOpenLightbox(allLightboxImages, mdImages.length + idx)}
+                >
+                  <img src={`/api/files/${f.id}`} alt={f.name} loading="lazy" width={f.width} height={f.height} />
+                </button>
+              ))}
+            </div>
+          )}
+          {otherFiles.length > 0 && (
+            <div className={"att-files" + (hasBody || rt || images.length ? " after" : "")}>
+              {otherFiles.map((f) => (
+                <a key={f.id} className="file-chip" href={`/api/files/${f.id}?download=1`} download={f.name} title={`Download ${f.name}`}>
+                  <span className="file-chip-ic">
+                    <Icon n="file" size="sm" />
+                  </span>
+                  <span className="file-chip-info">
+                    <span className="file-chip-name">{f.name}</span>
+                    <span className="file-chip-size">{formatBytes(f.size)}</span>
+                  </span>
+                  <span className="file-chip-dl" aria-hidden="true">
+                    <Icon n="download" size="sm" />
+                  </span>
+                </a>
+              ))}
+            </div>
+          )}
+        </div>
+        <div className="msg-actions" role="toolbar" aria-label="Message actions">
+          {REACTION_EMOJIS.map((em) => {
+            const mineHere = reactions.some((r) => r.emoji === em && r.mine);
+            return (
+              <button
+                key={em}
+                type="button"
+                className={"msg-act" + (mineHere ? " on" : "")}
+                aria-label={`React with ${em}`}
+                aria-pressed={mineHere}
+                title={`React with ${em}`}
+                onClick={() => onReact(m.id, em, mineHere)}
+              >
+                {em}
+              </button>
+            );
+          })}
+          <span className="msg-act-sep" aria-hidden="true" />
+          <button
+            type="button"
+            className="msg-act"
+            aria-label="Reply"
+            title="Reply"
+            onClick={() => onReply({ id: m.id, authorName: name, excerpt })}
+          >
+            <Icon n="reply" size="sm" />
+          </button>
+        </div>
+        <button
+          type="button"
+          className="msg-more"
+          aria-label="Message actions"
+          aria-expanded={actionsOpen}
+          onClick={(e) => {
+            e.stopPropagation();
+            onToggleActions();
+          }}
+        >
+          <Icon n="more" size="sm" />
+        </button>
       </div>
     );
   return (
-    <div className={"m" + (mine ? " me" : "") + (first ? " gap" : "")} style={tintVars(a)}>
+    <div data-msg-id={m.id} className={"m" + (mine ? " me" : "") + (first ? " gap" : "") + (flash ? " flash" : "") + (actionsOpen ? " actions-open" : "")} style={tintVars(a)}>
       {!mine && (last ? av : <span className="spacer" />)}
       <div className="stackm">
         {showName && <span className="name">{name}</span>}
         {content}
+        {reactions.length > 0 && (
+          <div className="rx-row">
+            {reactions.map((r) => (
+              <button
+                key={r.emoji}
+                type="button"
+                className={"rx-chip" + (r.mine ? " on" : "")}
+                aria-pressed={r.mine}
+                title={rxTitle(r)}
+                onClick={() => onReact(m.id, r.emoji, r.mine)}
+              >
+                <span>{r.emoji}</span>
+                <span className="num">{r.count}</span>
+              </button>
+            ))}
+          </div>
+        )}
         {last && (
           <span className="meta">
             <time>{hhmm(m.ts)}</time>
@@ -502,7 +1083,8 @@ function Bubble({ m, first, last, mine, dm, approvals }: { m: Message; first: bo
 }
 
 function CentredNote({ m }: { m: Message }) {
-  const { agent, go } = useStore();
+  const { agent, go, me, isBuilder, fail, toast } = useStore();
+  const [busy, setBusy] = useState(false);
   if (m.kind === "handoff") {
     const from = agent(m.meta.from);
     const to = agent(m.meta.to);
@@ -540,6 +1122,35 @@ function CentredNote({ m }: { m: Message }) {
         {m.body}
       </div>
     );
+  if (m.kind === "system" && m.meta.reason === "trigger_paused" && m.meta.triggerId) {
+    const canResume = isBuilder || (!!m.meta.requestedBy && m.meta.requestedBy === me.id);
+    const resume = async () => {
+      setBusy(true);
+      try {
+        await api.patch(`/api/chats/${m.chatId}/schedules/${m.meta.triggerId}`, { enabled: true });
+        toast("Resumed");
+      } catch (e) {
+        fail(e);
+      } finally {
+        setBusy(false);
+      }
+    };
+    return (
+      <div className="paused-note" role="status">
+        <Icon n="alert" size="sm" />
+        <span className="grow">{m.body}</span>
+        {m.meta.resumed ? (
+          <span className="status done">Resumed</span>
+        ) : (
+          canResume && (
+            <button className="btn sm primary" disabled={busy} onClick={resume}>
+              Resume
+            </button>
+          )
+        )}
+      </div>
+    );
+  }
   const guard = m.authorType === "agent" ? agent(m.authorId) : undefined;
   return (
     <div className={"pill-c" + (m.meta.reason === "hop_limit" ? " warn" : " note")}>
@@ -585,8 +1196,23 @@ function PlanCard({ m }: { m: Message }) {
           {steps.map((t) => (
             <li key={t.id}>
               <TaskBox t={t} onToggle={() => toggle(t)} />
-              <span className={t.status === "done" ? "done-t" : ""}>{t.title}</span>
+              <span
+                className={(t.status === "done" ? "done-t " : "") + "task-link"}
+                onClick={() => go(`/tasks/${m.chatId}?task=${t.id}`)}
+                role="button"
+                tabIndex={0}
+                onKeyDown={(e) => (e.key === "Enter" || e.key === " ") && (e.preventDefault(), go(`/tasks/${m.chatId}?task=${t.id}`))}
+              >
+                {t.title}
+              </span>
               <span className="who">
+                <PriorityMark priority={t.priority} />
+                {(t.commentCount ?? 0) > 0 && (
+                  <span className="task-cm-count" aria-label={`${t.commentCount} comments`} title={`${t.commentCount} comments`}>
+                    <Icon n="chat" size="sm" />
+                    {t.commentCount}
+                  </span>
+                )}
                 {t.status === "needs_you" && <Icon n="lock" size="sm" className="muted" />}
                 {t.assigneeType === "agent" && <WorkingMark a={agent(t.assigneeId)} chatId={m.chatId} done={t.status === "done"} />}
                 {t.assigneeType === "agent" && <AgentAv a={agent(t.assigneeId)} size={28} dot={false} />}
@@ -602,6 +1228,106 @@ function PlanCard({ m }: { m: Message }) {
           <Icon n="right" size="sm" />
         </button>
       </div>
+    </div>
+  );
+}
+
+function scheduleStatus(s: { enabled?: boolean; pausedReason?: string; deleted?: boolean }): { cls: string; label: string } {
+  if (s.deleted) return { cls: "off", label: "Deleted" };
+  if (s.enabled) return { cls: "done", label: "Active" };
+  if (s.pausedReason === "failures") return { cls: "blocked", label: "Paused after 5 failed runs" };
+  if (s.pausedReason === "ended") return { cls: "off", label: "Ended" };
+  return { cls: "off", label: "Paused" };
+}
+
+function ScheduleCard({ m, dm }: { m: Message; dm: boolean }) {
+  const { agent, user, me, isBuilder, fail, toast } = useStore();
+  const [busy, setBusy] = useState(false);
+  const meta = m.meta ?? {};
+  const triggerId = String(meta.triggerId ?? "");
+  const ownerAgent = agent(String(meta.agentId || meta.createdById || m.authorId || ""));
+  const deleted = !!meta.deleted;
+  const enabled = !!meta.enabled && !deleted;
+  const pausedReason = String(meta.pausedReason ?? "");
+  const runAt = Number(meta.runAt ?? 0);
+  const untilTs = Number(meta.untilTs ?? 0);
+  const tz = String(meta.tz ?? "");
+  const nextRunAt = meta.nextRunAt ? Number(meta.nextRunAt) : null;
+  const requestedBy = String(meta.requestedBy ?? "");
+  const canManage = !deleted && !!triggerId && (isBuilder || (!!requestedBy && requestedBy === me.id));
+  const st = scheduleStatus({ enabled, pausedReason, deleted });
+  const canResume = !enabled && !deleted && pausedReason !== "ended";
+
+  const setEnabled = async (next: boolean) => {
+    setBusy(true);
+    try {
+      await api.patch(`/api/chats/${m.chatId}/schedules/${triggerId}`, { enabled: next });
+      toast(next ? "Resumed" : "Paused");
+    } catch (e) {
+      fail(e);
+    } finally {
+      setBusy(false);
+    }
+  };
+  const remove = async () => {
+    setBusy(true);
+    try {
+      await api.del(`/api/chats/${m.chatId}/schedules/${triggerId}`);
+      toast("Schedule deleted");
+    } catch (e) {
+      fail(e);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <div className={"card sched-card" + (deleted ? " dim" : "")}>
+      <div className="card-h sched-head">
+        <Icon n={runAt > 0 ? "clock" : "calendar"} size="sm" style={{ color: "var(--ink-2)" }} />
+        <span className="grow ellip">{meta.name || m.body || "Schedule"}</span>
+        {!dm && ownerAgent && (
+          <span className="sched-agent">
+            <AgentAv a={ownerAgent} size={20} dot={false} />
+            <span>{ownerAgent.name}</span>
+          </span>
+        )}
+        <span className={`status ${st.cls}`}>{st.label}</span>
+      </div>
+      <div className="card-b">
+        <div className="sched-meta">
+          <div>{meta.scheduleText || meta.schedule || "Schedule"}</div>
+          {enabled && !runAt && nextRunAt && <div className="small muted">Next run: {formatInZone(nextRunAt, tz)}</div>}
+          {!runAt && untilTs > 0 && pausedReason !== "ended" && <div className="small muted">Ends {formatDateInZone(untilTs, tz)}</div>}
+        </div>
+        {meta.prompt && (
+          <div className="sched-prompt">
+            <span>{meta.prompt}</span>
+          </div>
+        )}
+        {requestedBy && <div className="small muted" style={{ marginTop: 8 }}>Asked by {requestedBy === me.id ? "you" : (user(requestedBy)?.name ?? "someone")}</div>}
+      </div>
+      {canManage && (
+        <div className="card-f">
+          {enabled ? (
+            <button className="btn sm sched-pill" disabled={busy} onClick={() => setEnabled(false)}>
+              <Icon n="pause" size="sm" />
+              Pause
+            </button>
+          ) : (
+            canResume && (
+              <button className="btn sm primary" disabled={busy} onClick={() => setEnabled(true)}>
+                <Icon n="play" size="sm" />
+                Resume
+              </button>
+            )
+          )}
+          <button className="btn sm ghost danger" style={{ marginLeft: "auto" }} disabled={busy} onClick={remove}>
+            <Icon n="trash" size="sm" />
+            Delete
+          </button>
+        </div>
+      )}
     </div>
   );
 }
@@ -689,14 +1415,279 @@ function ApprovalCard({ m, ap }: { m: Message; ap?: Approval }) {
   );
 }
 
+// ---------------------------------------------------------------- shared @mention helpers
+export interface MentionQuery {
+  q: string;
+  start: number;
+}
+
+export function detectMentionQuery(value: string, caret: number): MentionQuery | null {
+  const before = value.slice(0, caret);
+  const mm = /(^|[^\w@])@([a-z0-9_-]*)$/i.exec(before);
+  return mm ? { q: mm[2], start: caret - mm[2].length - 1 } : null;
+}
+
+export function filterMentionAgents(agents: Agent[], q: string, includeAll: boolean): (Agent | "all")[] {
+  const low = q.toLowerCase();
+  const list: (Agent | "all")[] = agents.filter((a) => a.handle.startsWith(low) || a.name.toLowerCase().startsWith(low));
+  if (includeAll && agents.length > 1 && ["all", "everyone"].some((w) => w.startsWith(low))) list.unshift("all");
+  return list;
+}
+
+export function MentionPopover({
+  agents,
+  matches,
+  sel,
+  onPick,
+  onAddAgent,
+  className = "card mention-pop",
+}: {
+  agents: Agent[];
+  matches: (Agent | "all")[];
+  sel: number;
+  onPick: (a: Agent | "all") => void;
+  onAddAgent?: () => void;
+  className?: string;
+}) {
+  return (
+    <div className={className}>
+      <div className="small muted" style={{ fontWeight: 600, padding: "6px 10px" }}>
+        Agents in this chat
+      </div>
+      {matches.length === 0 && (
+        <div className="small muted" style={{ padding: "6px 10px" }}>
+          {agents.length ? "No agent by that name here." : "No agents in this chat yet."}
+        </div>
+      )}
+      {matches.map((a, i) =>
+        a === "all" ? (
+          <div
+            key="all"
+            className={"row-chat" + (i === sel ? " on" : "")}
+            onMouseDown={(e) => {
+              e.preventDefault();
+              onPick("all");
+            }}
+          >
+            <span className="all-av" aria-hidden="true">
+              {agents.slice(0, 3).map((x) => (
+                <AgentAv key={x.id} a={x} size={26} dot={false} />
+              ))}
+            </span>
+            <div className="mid">
+              <div className="t">
+                <b>Everyone</b>
+              </div>
+              <div className="p">@all · all {agents.length} agents answer</div>
+            </div>
+          </div>
+        ) : (
+          <div
+            key={a.id}
+            className={"row-chat" + (i === sel ? " on" : "")}
+            onMouseDown={(e) => {
+              e.preventDefault();
+              onPick(a);
+            }}
+          >
+            <AgentAv a={a} size={40} />
+            <div className="mid">
+              <div className="t">
+                <b>{a.name}</b>
+                <time>{a.roleTitle}</time>
+              </div>
+              <div className="p">
+                @{a.handle} · {statusLabel(a.status)}
+                {a.status.detail && vis(a.status) === "working" ? ` · ${a.status.detail}` : ""}
+              </div>
+            </div>
+          </div>
+        ),
+      )}
+      {onAddAgent && (
+        <div
+          className="row"
+          style={{ padding: "8px 10px", gap: 10, borderTop: "1px solid var(--line)", marginTop: 4, color: "var(--ink-2)", fontSize: 14, cursor: "pointer" }}
+          onMouseDown={(e) => {
+            e.preventDefault();
+            onAddAgent();
+          }}
+        >
+          <span style={{ width: 36, height: 36, borderRadius: 11, background: "var(--bg)", display: "grid", placeItems: "center" }}>
+            <Icon n="plus" />
+          </span>
+          Add an agent to this chat
+        </div>
+      )}
+    </div>
+  );
+}
+
 // ---------------------------------------------------------------- composer
-function Composer({ chat, agents, placeholder, onOpenInfo }: { chat: Chat; agents: Agent[]; placeholder: string; onOpenInfo: () => void }) {
-  const { fail } = useStore();
-  const [text, setText] = useState("");
+interface PendingAttachment {
+  localId: string;
+  name: string;
+  size: number;
+  isImage: boolean;
+  previewUrl?: string;
+  status: "uploading" | "ready" | "error";
+  progress: number;
+  uploaded?: MessageFile;
+  error?: string;
+  abort?: () => void;
+}
+
+const MAX_ATTACHMENTS = 10;
+
+function Composer({
+  chat,
+  agents,
+  replyTo,
+  onCancelReply,
+  placeholder,
+  onOpenInfo,
+  addFilesRef,
+}: {
+  chat: Chat;
+  agents: Agent[];
+  replyTo: ReplyTarget | null;
+  onCancelReply: () => void;
+  placeholder: string;
+  onOpenInfo: () => void;
+  addFilesRef: MutableRefObject<((files: File[]) => void) | null>;
+}) {
+  const { fail, toast, drafts, setTypingDraftChatId, setDraft, clearDraft } = useStore();
+  const [text, setText] = useState(() => drafts[chat.id] ?? "");
   const [sending, setSending] = useState(false);
-  const [mention, setMention] = useState<{ q: string; start: number } | null>(null);
+  const [mention, setMention] = useState<MentionQuery | null>(null);
   const [sel, setSel] = useState(0);
+  const [attachments, setAttachments] = useState<PendingAttachment[]>([]);
   const ta = useRef<HTMLTextAreaElement>(null);
+  const fileInputRef = useRef<HTMLInputElement>(null);
+  const attachmentsRef = useRef(attachments);
+  attachmentsRef.current = attachments;
+  const seqRef = useRef(0);
+
+  useEffect(() => {
+    if (replyTo) ta.current?.focus();
+  }, [replyTo]);
+
+  useEffect(() => {
+    return () => {
+      for (const a of attachmentsRef.current) {
+        a.abort?.();
+        if (a.previewUrl) URL.revokeObjectURL(a.previewUrl);
+      }
+    };
+  }, []);
+
+  const addFiles = useCallback(
+    (incoming: File[]) => {
+      const slots = MAX_ATTACHMENTS - attachmentsRef.current.length;
+      if (slots <= 0) {
+        toast(`You can attach up to ${MAX_ATTACHMENTS} files per message`, true);
+        return;
+      }
+      const list = incoming.slice(0, slots);
+      if (incoming.length > slots) toast(`Only the first ${slots} file${slots === 1 ? "" : "s"} were added (max ${MAX_ATTACHMENTS})`, true);
+      for (const file of list) {
+        const localId = `att-${++seqRef.current}`;
+        const isImg = isImageMime(file.type);
+        const previewUrl = isImg ? URL.createObjectURL(file) : undefined;
+        const job = uploadChatFile(chat.id, file, (pct) => {
+          setAttachments((cur) => cur.map((x) => (x.localId === localId ? { ...x, progress: pct } : x)));
+        });
+        const item: PendingAttachment = {
+          localId,
+          name: file.name || "file",
+          size: file.size,
+          isImage: isImg,
+          previewUrl,
+          status: "uploading",
+          progress: 0,
+          abort: job.abort,
+        };
+        setAttachments((cur) => [...cur, item]);
+        job.promise
+          .then((uploaded) => {
+            setAttachments((cur) =>
+              cur.map((x) =>
+                x.localId === localId
+                  ? {
+                      ...x,
+                      status: "ready",
+                      progress: 100,
+                      uploaded,
+                      name: uploaded.name,
+                      size: uploaded.size,
+                      isImage: isImageMime(uploaded.mime),
+                      abort: undefined,
+                    }
+                  : x,
+              ),
+            );
+          })
+          .catch((e) => {
+            setAttachments((cur) =>
+              cur.map((x) =>
+                x.localId === localId
+                  ? { ...x, status: "error", error: e instanceof Error ? e.message : "Upload failed", abort: undefined }
+                  : x,
+              ),
+            );
+          });
+      }
+    },
+    [chat.id, toast],
+  );
+
+  useEffect(() => {
+    addFilesRef.current = addFiles;
+    return () => {
+      addFilesRef.current = null;
+    };
+  }, [addFiles, addFilesRef]);
+
+  const removeAttachment = (localId: string) => {
+    const target = attachmentsRef.current.find((a) => a.localId === localId);
+    if (target) {
+      target.abort?.();
+      if (target.previewUrl) URL.revokeObjectURL(target.previewUrl);
+    }
+    setAttachments((cur) => cur.filter((a) => a.localId !== localId));
+  };
+
+  const onPaste = (e: RCE<HTMLTextAreaElement>) => {
+    const items = Array.from(e.clipboardData?.items ?? []);
+    const files: File[] = [];
+    for (const item of items) {
+      if (item.kind === "file") {
+        const f = item.getAsFile();
+        if (f) files.push(f);
+      }
+    }
+    if (!files.length && e.clipboardData?.files?.length) {
+      files.push(...Array.from(e.clipboardData.files));
+    }
+    if (!files.length) return;
+    if (!e.clipboardData?.getData("text/plain")) e.preventDefault();
+    addFiles(files);
+  };
+
+  const updateText = useCallback(
+    (raw: string) => {
+      const capped = clampDraft(raw);
+      setText(capped);
+      setDraft(chat.id, capped);
+      setTypingDraftChatId(capped.trim() ? chat.id : "");
+    },
+    [chat.id, setDraft, setTypingDraftChatId],
+  );
+
+  useEffect(() => {
+    setTypingDraftChatId("");
+    return () => setTypingDraftChatId("");
+  }, [chat.id, setTypingDraftChatId]);
 
   // Warm the chat's agents when it opens and again when typing starts (at most once a minute),
   // so an agent that went to sleep is already up by the time the message is sent.
@@ -718,22 +1709,12 @@ function Composer({ chat, agents, placeholder, onOpenInfo }: { chat: Chat; agent
     el.style.height = Math.min(el.scrollHeight, 160) + "px";
   }, [text]);
 
-  const matches = useMemo(() => {
-    if (!mention) return [];
-    const q = mention.q.toLowerCase();
-    const list: (Agent | "all")[] = agents.filter((a) => a.handle.startsWith(q) || a.name.toLowerCase().startsWith(q));
-    // @all: every agent in a group answers
-    if (chat.kind === "group" && agents.length > 1 && ["all", "everyone"].some((w) => w.startsWith(q))) list.unshift("all");
-    return list;
-  }, [mention, agents, chat.kind]);
+  const matches = useMemo(() => (mention ? filterMentionAgents(agents, mention.q, chat.kind === "group") : []), [mention, agents, chat.kind]);
 
   const detect = (value: string, caret: number) => {
-    const before = value.slice(0, caret);
-    const mm = /(^|[^\w@])@([a-z0-9_-]*)$/i.exec(before);
-    if (mm) {
-      setMention({ q: mm[2], start: caret - mm[2].length - 1 });
-      setSel(0);
-    } else setMention(null);
+    const m = detectMentionQuery(value, caret);
+    setMention(m);
+    if (m) setSel(0);
   };
   const pick = (a: Agent | "all") => {
     if (!mention) return;
@@ -741,7 +1722,7 @@ function Composer({ chat, agents, placeholder, onOpenInfo }: { chat: Chat; agent
     const caret = el.selectionStart;
     const h = a === "all" ? "all" : a.handle;
     const next = text.slice(0, mention.start) + "@" + h + " " + text.slice(caret);
-    setText(next);
+    updateText(next);
     setMention(null);
     requestAnimationFrame(() => {
       const pos = mention.start + h.length + 2;
@@ -749,14 +1730,26 @@ function Composer({ chat, agents, placeholder, onOpenInfo }: { chat: Chat; agent
       el.setSelectionRange(pos, pos);
     });
   };
+  const uploading = attachments.some((a) => a.status === "uploading");
+  const readyFileIds = attachments.filter((a) => a.status === "ready" && a.uploaded).map((a) => a.uploaded!.id);
+  const canSend = !sending && !uploading && (!!text.trim() || readyFileIds.length > 0);
+
   const send = async () => {
     const body = text.trim();
-    if (!body || sending) return;
+    if (!canSend) return;
     setSending(true);
     try {
-      await api.post(`/api/chats/${chat.id}/messages`, { body });
+      const payload: Record<string, unknown> = { body };
+      if (replyTo) payload.replyTo = replyTo.id;
+      if (readyFileIds.length) payload.files = readyFileIds;
+      await api.post(`/api/chats/${chat.id}/messages`, payload);
+      clearDraft(chat.id);
       setText("");
       setMention(null);
+      setTypingDraftChatId("");
+      for (const a of attachmentsRef.current) if (a.previewUrl) URL.revokeObjectURL(a.previewUrl);
+      setAttachments([]);
+      onCancelReply();
     } catch (e) {
       fail(e);
     } finally {
@@ -786,6 +1779,11 @@ function Composer({ chat, agents, placeholder, onOpenInfo }: { chat: Chat; agent
         return;
       }
     }
+    if (e.key === "Escape" && replyTo) {
+      e.preventDefault();
+      onCancelReply();
+      return;
+    }
     if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
       e.preventDefault();
       send();
@@ -795,109 +1793,138 @@ function Composer({ chat, agents, placeholder, onOpenInfo }: { chat: Chat; agent
   return (
     <div style={{ position: "relative" }}>
       {mention && (
-        <div className="card mention-pop">
-          <div className="small muted" style={{ fontWeight: 600, padding: "6px 10px" }}>
-            Agents in this chat
-          </div>
-          {matches.length === 0 && (
-            <div className="small muted" style={{ padding: "6px 10px" }}>
-              {agents.length ? "No agent by that name here." : "No agents in this chat yet."}
-            </div>
-          )}
-          {matches.map((a, i) =>
-            a === "all" ? (
-              <div
-                key="all"
-                className={"row-chat" + (i === sel ? " on" : "")}
-                onMouseDown={(e) => {
-                  e.preventDefault();
-                  pick("all");
-                }}
-              >
-                <span className="all-av" aria-hidden="true">
-                  {agents.slice(0, 3).map((x) => (
-                    <AgentAv key={x.id} a={x} size={26} dot={false} />
-                  ))}
+        <MentionPopover
+          agents={agents}
+          matches={matches}
+          sel={sel}
+          onPick={pick}
+          onAddAgent={
+            chat.kind === "group"
+              ? () => {
+                  setMention(null);
+                  onOpenInfo();
+                }
+              : undefined
+          }
+        />
+      )}
+      {replyTo && (
+        <div className="reply-bar" role="status">
+          <Icon n="reply" size="sm" />
+          <span className="reply-bar-text">
+            <b>Replying to {replyTo.authorName}:</b> {replyTo.excerpt}
+          </span>
+          <button type="button" className="reply-bar-x" aria-label="Cancel reply" title="Cancel reply" onClick={onCancelReply}>
+            <Icon n="x" size="sm" />
+          </button>
+        </div>
+      )}
+      {attachments.length > 0 && (
+        <div className="attach-bar" role="list" aria-label="Attachments">
+          {attachments.map((att) => (
+            <div key={att.localId} role="listitem" className={"attach-item" + (att.isImage ? " is-img" : "") + (att.status === "error" ? " is-err" : "")}>
+              {att.isImage && (att.previewUrl || att.uploaded) ? (
+                <div className="attach-thumb">
+                  <img src={att.previewUrl || `/api/files/${att.uploaded!.id}`} alt={att.name} />
+                  {att.status === "uploading" && (
+                    <div className="attach-prog-overlay" aria-label={`Uploading ${att.progress}%`}>
+                      <span style={{ width: `${Math.max(10, att.progress)}%` }} />
+                    </div>
+                  )}
+                </div>
+              ) : (
+                <span className="attach-ic">
+                  <Icon n={att.status === "error" ? "alert" : "file"} size="sm" />
                 </span>
-                <div className="mid">
-                  <div className="t">
-                    <b>Everyone</b>
-                  </div>
-                  <div className="p">@all · all {agents.length} agents answer</div>
-                </div>
+              )}
+              <div className="attach-meta">
+                <span className="attach-name" title={att.name}>
+                  {att.name}
+                </span>
+                <span className="attach-sub">
+                  {att.status === "uploading"
+                    ? `Uploading ${att.progress}%`
+                    : att.status === "error"
+                      ? att.error || "Upload failed"
+                      : formatBytes(att.size)}
+                </span>
+                {att.status === "uploading" && !att.isImage && (
+                  <span className="attach-bar-prog">
+                    <i style={{ width: `${Math.max(10, att.progress)}%` }} />
+                  </span>
+                )}
               </div>
-            ) : (
-            <div
-              key={a.id}
-              className={"row-chat" + (i === sel ? " on" : "")}
-              onMouseDown={(e) => {
-                e.preventDefault();
-                pick(a);
-              }}
-            >
-              <AgentAv a={a} size={40} />
-              <div className="mid">
-                <div className="t">
-                  <b>{a.name}</b>
-                  <time>{a.roleTitle}</time>
-                </div>
-                <div className="p">
-                  @{a.handle} · {statusLabel(a.status)}
-                  {a.status.detail && vis(a.status) === "working" ? ` · ${a.status.detail}` : ""}
-                </div>
-              </div>
+              <button
+                type="button"
+                className="attach-x"
+                aria-label={`Remove ${att.name}`}
+                title="Remove"
+                onClick={() => removeAttachment(att.localId)}
+              >
+                <Icon n="x" size="sm" />
+              </button>
             </div>
-            ),
-          )}
-          {chat.kind === "group" && (
-            <div
-              className="row"
-              style={{ padding: "8px 10px", gap: 10, borderTop: "1px solid var(--line)", marginTop: 4, color: "var(--ink-2)", fontSize: 14, cursor: "pointer" }}
-              onMouseDown={(e) => {
-                e.preventDefault();
-                setMention(null);
-                onOpenInfo();
-              }}
-            >
-              <span style={{ width: 36, height: 36, borderRadius: 11, background: "var(--bg)", display: "grid", placeItems: "center" }}>
-                <Icon n="plus" />
-              </span>
-              Add an agent to this chat
-            </div>
-          )}
+          ))}
         </div>
       )}
       <div className="composer">
         <div className="field" style={mention ? { background: "var(--surface)", boxShadow: "inset 0 0 0 1.5px var(--accent)" } : undefined}>
+          <input
+            ref={fileInputRef}
+            type="file"
+            multiple
+            style={{ display: "none" }}
+            aria-label="Choose files"
+            onChange={(e) => {
+              const picked = Array.from(e.target.files ?? []);
+              e.target.value = "";
+              if (picked.length) addFiles(picked);
+            }}
+          />
+          <button
+            type="button"
+            className="round"
+            aria-label="Attach files"
+            title="Attach files"
+            onClick={() => fileInputRef.current?.click()}
+          >
+            <Icon n="clip" />
+          </button>
           <textarea
             ref={ta}
             rows={1}
             value={text}
+            maxLength={MAX_DRAFT_LEN}
             placeholder={placeholder}
             aria-label="Message"
             onChange={(e) => {
-              setText(e.target.value);
+              updateText(e.target.value);
               warm();
               detect(e.target.value, e.target.selectionStart);
             }}
             onKeyDown={onKey}
+            onPaste={onPaste}
             onClick={(e) => detect(text, e.currentTarget.selectionStart)}
-            onBlur={() => setTimeout(() => setMention(null), 150)}
+            onBlur={() => {
+              setTypingDraftChatId("");
+              setTimeout(() => setMention(null), 150);
+            }}
           />
           <button
+            type="button"
             className="round"
             aria-label="Mention an agent"
             title="Mention an agent"
             onClick={() => {
               const next = text + (text && !/\s$/.test(text) ? " @" : "@");
-              setText(next);
+              updateText(next);
               setMention({ q: "", start: next.length - 1 });
               ta.current?.focus();
             }}
           >
             <Icon n="at" />
           </button>
-          <button className="round send" aria-label="Send" onClick={send} disabled={sending || !text.trim()}>
+          <button type="button" className="round send" aria-label="Send" onClick={send} disabled={!canSend}>
             <Icon n="send" />
           </button>
         </div>
@@ -908,11 +1935,18 @@ function Composer({ chat, agents, placeholder, onOpenInfo }: { chat: Chat; agent
 
 // ================================================================ group info drawer
 function GroupInfo({ chat, onClose }: { chat: Chat; onClose: () => void }) {
-  const { agent, user, users, agents, me, go, fail, toast } = useStore();
+  const { agent, user, users, agents, me, isBuilder, go, fail, toast } = useStore();
   const [adding, setAdding] = useState<"" | "agent" | "user">("");
   const [tasks, setTasks] = useState<Task[]>([]);
+  const [schedules, setSchedules] = useState<Schedule[]>([]);
   const [memCount, setMemCount] = useState(0);
   const [name, setName] = useState(chat.name);
+  const loadSchedules = useCallback(() => {
+    api
+      .get(`/api/chats/${chat.id}/schedules`)
+      .then((r) => setSchedules(r.schedules ?? []))
+      .catch(() => {});
+  }, [chat.id]);
   useEffect(() => {
     api
       .get(`/api/tasks?chat=${chat.id}`)
@@ -922,7 +1956,29 @@ function GroupInfo({ chat, onClose }: { chat: Chat; onClose: () => void }) {
       .get(`/api/memories?scope=chat&scopeId=${chat.id}`)
       .then((r) => setMemCount(r.memories.filter((m: any) => !m.forgottenAt).length))
       .catch(() => {});
-  }, [chat.id]);
+    loadSchedules();
+  }, [chat.id, loadSchedules]);
+  useBus((e) => {
+    if ((e.type === "trigger" || e.type === "trigger_deleted") && e.chatId === chat.id) loadSchedules();
+  });
+  const toggleSchedule = async (s: Schedule, enabled: boolean) => {
+    try {
+      await api.patch(`/api/chats/${chat.id}/schedules/${s.id}`, { enabled });
+      toast(enabled ? "Resumed" : "Paused");
+      loadSchedules();
+    } catch (e) {
+      fail(e);
+    }
+  };
+  const deleteSchedule = async (s: Schedule) => {
+    try {
+      await api.del(`/api/chats/${chat.id}/schedules/${s.id}`);
+      toast("Schedule deleted");
+      loadSchedules();
+    } catch (e) {
+      fail(e);
+    }
+  };
   const agentMembers = chat.members.filter((m) => m.type === "agent");
   const userMembers = chat.members.filter((m) => m.type === "user");
   const member = async (type: "agent" | "user", id: string, remove = false) => {
@@ -1035,6 +2091,48 @@ function GroupInfo({ chat, onClose }: { chat: Chat; onClose: () => void }) {
               Add a person
             </div>
           )}
+        </div>
+        <div className="sect">Schedules</div>
+        <div className="sched-panel-list">
+          {schedules.length === 0 && <div className="sched-panel-empty small muted">No schedules in this chat.</div>}
+          {schedules.map((s) => {
+            const st = scheduleStatus(s);
+            const canManage = isBuilder || (!!s.requestedBy && s.requestedBy === me.id);
+            const canResume = !s.enabled && s.pausedReason !== "ended";
+            return (
+              <div key={s.id} className={"sched-panel-item" + (s.pausedReason === "failures" && !s.enabled ? " err" : "")}>
+                <div className="row" style={{ gap: 8 }}>
+                  <AgentAv a={agent(s.agentId)} size={26} dot={false} />
+                  <b className="grow ellip" style={{ fontWeight: 600, fontSize: 14 }}>{s.name}</b>
+                  {!s.enabled && <span className={`status ${st.cls}`}>{st.label}</span>}
+                </div>
+                <div className="small muted" style={{ marginTop: 4 }}>
+                  {s.scheduleText}
+                </div>
+                {s.enabled && !s.runAt && s.nextRunAt && (
+                  <div className="small muted">Next run: {formatInZone(s.nextRunAt, s.tz)}</div>
+                )}
+                {canManage && (
+                  <div className="row" style={{ gap: 6, marginTop: 8 }}>
+                    {s.enabled ? (
+                      <button className="btn xs sched-pill" onClick={() => toggleSchedule(s, false)}>
+                        Pause
+                      </button>
+                    ) : (
+                      canResume && (
+                        <button className="btn xs primary" onClick={() => toggleSchedule(s, true)}>
+                          Resume
+                        </button>
+                      )
+                    )}
+                    <button className="btn xs ghost danger" style={{ marginLeft: "auto" }} onClick={() => deleteSchedule(s)}>
+                      Delete
+                    </button>
+                  </div>
+                )}
+              </div>
+            );
+          })}
         </div>
         <div className="sect">In this chat</div>
         <div className="group">

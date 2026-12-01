@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Small shared building blocks: icons, avatars, status, toggles, modals, formatting.
 import { useEffect, type CSSProperties, type ReactNode } from "react";
-import type { Agent, AgentStatus, Member, User } from "../api.ts";
+import type { Agent, AgentStatus, Member, TaskPriority, User } from "../api.ts";
 import { useStore } from "../store.tsx";
 
 // ---------------------------------------------------------------- icons (sprite lives in Sprite.tsx)
@@ -85,6 +85,37 @@ export function WorkingMark({ a, chatId, done }: { a?: Agent; chatId: string; do
   );
 }
 
+const PRIORITY_LABELS: Record<Exclude<TaskPriority, "">, string> = {
+  urgent: "Urgent",
+  high: "High",
+  medium: "Medium",
+  low: "Low",
+};
+
+/** Accessible priority mark. Urgent uses an exclamation badge; high/medium/low use 3/2/1 bars so shape distinguishes them without colour. */
+export function PriorityMark({ priority, showLabel }: { priority?: TaskPriority; showLabel?: boolean }) {
+  if (!priority) return null;
+  const label = PRIORITY_LABELS[priority];
+  return (
+    <span className={`prio prio-${priority}`} role="img" aria-label={`Priority: ${label}`} title={`Priority: ${label}`}>
+      {priority === "urgent" ? (
+        <svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true">
+          <rect x="1.5" y="1.5" width="13" height="13" rx="3.5" fill="currentColor" />
+          <path d="M8 4.4v4.2" stroke="#fff" strokeWidth="1.9" strokeLinecap="round" />
+          <circle cx="8" cy="11.3" r="1.1" fill="#fff" />
+        </svg>
+      ) : (
+        <svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true">
+          <rect x="2" y="9.5" width="3" height="4.5" rx="1" fill="currentColor" opacity="1" />
+          <rect x="6.5" y="6" width="3" height="8" rx="1" fill="currentColor" opacity={priority === "low" ? 0.25 : 1} />
+          <rect x="11" y="2.5" width="3" height="11.5" rx="1" fill="currentColor" opacity={priority === "high" ? 1 : 0.25} />
+        </svg>
+      )}
+      {showLabel && <span>{label}</span>}
+    </span>
+  );
+}
+
 export function statusLabel(s?: AgentStatus): string {
   switch (s?.state) {
     case "working":
@@ -116,7 +147,7 @@ export function StatusPill({ s, text }: { s?: AgentStatus; text?: string }) {
 }
 
 // ---------------------------------------------------------------- avatars
-export function Blob(props: { style: string; colour: string; size?: number; state?: Vis; dot?: boolean; title?: string; onClick?: () => void; className?: string }) {
+export function Blob(props: { style: string; colour: string; src?: string | null; size?: number; state?: Vis; dot?: boolean; title?: string; onClick?: () => void; className?: string }) {
   const { size = 40, state = "idle", dot = false } = props;
   return (
     <span
@@ -125,14 +156,14 @@ export function Blob(props: { style: string; colour: string; size?: number; stat
       title={props.title}
       onClick={props.onClick}
     >
-      <img src={lookSrc(props.style, props.colour)} alt={props.title ?? ""} draggable={false} />
+      <img src={props.src || lookSrc(props.style, props.colour)} alt={props.title ?? ""} draggable={false} />
       {dot && <i className="av-dot" />}
     </span>
   );
 }
 export function AgentAv({ a, size = 40, dot = true, onClick }: { a?: Agent; size?: number; dot?: boolean; onClick?: () => void }) {
   if (!a) return <PersonAv name="?" id="x" size={size} />;
-  return <Blob style={a.style} colour={a.colour} size={size} state={vis(a.status)} dot={dot} title={`${a.name}${a.roleTitle ? ", " + a.roleTitle : ""}`} onClick={onClick} />;
+  return <Blob style={a.style} colour={a.colour} src={a.avatarUrl} size={size} state={vis(a.status)} dot={dot} title={`${a.name}${a.roleTitle ? ", " + a.roleTitle : ""}`} onClick={onClick} />;
 }
 export function PersonAv({ name, id, size = 40, dot = false }: { name: string; id: string; size?: number; dot?: boolean }) {
   const t = toneFor(id);
@@ -238,7 +269,7 @@ export function Modal(props: { title: ReactNode; sub?: ReactNode; icon?: ReactNo
   }, [props.onClose]);
   return (
     <div className="overlay" onMouseDown={(e) => e.target === e.currentTarget && props.onClose()}>
-      <div className="modal" role="dialog" aria-modal="true" style={props.width ? { width: props.width } : undefined}>
+      <div className="modal" role="dialog" aria-modal="true" style={props.width ? { width: `min(${props.width}px, 100%)` } : undefined}>
         <div className="modal-h">
           {props.icon}
           <div className="grow">
@@ -300,6 +331,17 @@ export function ago(ts: number): string {
   return `${Math.round(s / 86400)} d ago`;
 }
 export const dollars = (micros: number) => `$${(micros / 1e6).toFixed(micros > 0 && micros < 10_000 ? 4 : 2)}`;
+export const INLINE_IMAGE_MIMES = new Set(["image/png", "image/jpeg", "image/gif", "image/webp"]);
+export function isImageMime(mime?: string): boolean {
+  return !!mime && INLINE_IMAGE_MIMES.has(mime);
+}
+export function formatBytes(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return "0 B";
+  if (bytes < 1024) return `${Math.round(bytes)} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(bytes < 10 * 1024 ? 1 : 0)} KB`;
+  if (bytes < 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+  return `${(bytes / (1024 * 1024 * 1024)).toFixed(1)} GB`;
+}
 export const AUTONOMY: [Agent["autonomy"], string][] = [
   ["ask", "Asks first"],
   ["act", "Does it, then tells me"],
@@ -340,6 +382,32 @@ export function EngIcon({ id, size = 44 }: { id: string; size?: number }) {
     </span>
   );
 }
+export const APP_NAMES: Record<string, string> = {
+  github: "GitHub",
+  gitlab: "GitLab",
+  vercel: "Vercel",
+  sentry: "Sentry",
+  cloudflare: "Cloudflare",
+  slack: "Slack",
+  discord: "Discord",
+  notion: "Notion",
+  linear: "Linear",
+  jira: "Jira",
+  asana: "Asana",
+  todoist: "Todoist",
+  clickup: "ClickUp",
+  airtable: "Airtable",
+  hubspot: "HubSpot",
+  intercom: "Intercom",
+  zendesk: "Zendesk",
+  calendly: "Calendly",
+  stripe: "Stripe",
+  shopify: "Shopify",
+  mailchimp: "Mailchimp",
+  resend: "Resend",
+  twilio: "Twilio",
+};
+
 /** Render @mentions in bold. */
 export function withMentions(text: string): ReactNode[] {
   const parts = text.split(/((?:^|(?<=[^\w@]))@[a-z][a-z0-9_-]{1,30})/gi);

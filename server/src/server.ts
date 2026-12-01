@@ -6,7 +6,7 @@ import { WebSocketServer, WebSocket } from "ws";
 import { join } from "node:path";
 import { existsSync, readFileSync } from "node:fs";
 import type { App } from "./app.ts";
-import { buildApi, staticHandler } from "./api.ts";
+import { buildApi, staticHandler, authenticateApiKey } from "./api.ts";
 import { REPO_ROOT } from "./agents/engines.ts";
 
 function readBody(req: IncomingMessage, limit = 2_000_000): Promise<string> {
@@ -123,10 +123,19 @@ export function createHttpServer(app: App): HttpServer {
   server.on("upgrade", (req, socket, head) => {
     if (!req.url?.startsWith("/ws")) return socket.destroy();
     const cookie = req.headers.cookie ?? "";
-    const tok = /(?:^|;\s*)cc_session=([^;]+)/.exec(cookie)?.[1] ?? new URL(req.url, "http://x").searchParams.get("token") ?? "";
-    const s = app.db.prepare("SELECT user_id, expires_at FROM sessions WHERE token = ?").get(tok) as any;
-    if (!s || s.expires_at < Date.now()) return socket.destroy();
-    wss.handleUpgrade(req, socket, head, (ws) => attach(ws, s.user_id));
+    const auth = typeof req.headers.authorization === "string" && /^Bearer\s+/i.test(req.headers.authorization) ? req.headers.authorization.replace(/^Bearer\s+/i, "").trim() : "";
+    const tok = /(?:^|;\s*)cc_session=([^;]+)/.exec(cookie)?.[1] ?? new URL(req.url, "http://x").searchParams.get("token") ?? auth;
+    if (!tok) return socket.destroy();
+    let userId = "";
+    if (tok.startsWith("cc_")) {
+      const k = authenticateApiKey(app.db, tok);
+      if (k && app.db.prepare("SELECT 1 FROM users WHERE id = ?").get(k.userId)) userId = k.userId;
+    } else {
+      const s = app.db.prepare("SELECT user_id, expires_at FROM sessions WHERE token = ?").get(tok) as any;
+      if (s && s.expires_at >= Date.now()) userId = s.user_id;
+    }
+    if (!userId) return socket.destroy();
+    wss.handleUpgrade(req, socket, head, (ws) => attach(ws, userId));
   });
 
   const attach = (ws: WebSocket, uid: string) => {

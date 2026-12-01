@@ -16,10 +16,18 @@ export interface Harness {
   close(): Promise<void>;
 }
 
-export async function startApp(opts: { idleSleepMs?: number; approvalTtlMs?: number; turnTimeoutMs?: number; baseDir?: string; trustProxy?: boolean } = {}): Promise<Harness> {
+export async function startApp(opts: { idleSleepMs?: number; approvalTtlMs?: number; turnTimeoutMs?: number; baseDir?: string; trustProxy?: boolean; maxUploadMb?: number } = {}): Promise<Harness> {
   if (opts.baseDir) mkdirSync(opts.baseDir, { recursive: true });
   const dir = mkdtempSync(join(opts.baseDir ?? tmpdir(), "cc-test-"));
-  const app = new App({ dataDir: dir, masterKey: newMasterKey(), idleSleepMs: opts.idleSleepMs ?? 0, approvalTtlMs: opts.approvalTtlMs ?? 60_000, turnTimeoutMs: opts.turnTimeoutMs ?? 30_000, trustProxy: opts.trustProxy });
+  const app = new App({
+    dataDir: dir,
+    masterKey: newMasterKey(),
+    idleSleepMs: opts.idleSleepMs ?? 0,
+    approvalTtlMs: opts.approvalTtlMs ?? 60_000,
+    turnTimeoutMs: opts.turnTimeoutMs ?? 30_000,
+    trustProxy: opts.trustProxy,
+    maxUploadMb: opts.maxUploadMb,
+  });
   const server = createHttpServer(app);
   await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
   const port = (server.address() as AddressInfo).port;

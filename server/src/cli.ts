@@ -43,6 +43,10 @@ if (cmd === "export") {
     app.db.exec(`VACUUM INTO '${join(root, "circlechat.db").replace(/'/g, "''")}'`);
     const agents = join(dataDir, "agents");
     if (existsSync(agents)) cpSync(agents, join(root, "agents"), { recursive: true });
+    const files = join(dataDir, "files");
+    if (existsSync(files)) cpSync(files, join(root, "files"), { recursive: true });
+    const avatars = join(dataDir, "avatars");
+    if (existsSync(avatars)) cpSync(avatars, join(root, "avatars"), { recursive: true });
     const tar = spawn("tar", ["-czf", "-", "-C", root, "."], { stdio: ["ignore", "pipe", "inherit"] });
     await pipeTo(tar.stdout);
   } finally {
