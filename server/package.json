@@ -8,18 +8,18 @@
     "start": "node src/index.ts"
   },
   "dependencies": {
-    "@agentclientprotocol/claude-agent-acp": "^0.107.0",
+    "@agentclientprotocol/claude-agent-acp": "^0.112.0",
     "@agentclientprotocol/sdk": "^2.7.0",
-    "@hono/node-server": "^2.1.8",
+    "@hono/node-server": "^2.1.11",
     "@modelcontextprotocol/sdk": "^1.32.2",
-    "hono": "^4.13.18",
+    "hono": "^4.13.21",
     "ws": "^8.23.0",
     "zod": "^4.6.7"
   },
   "devDependencies": {
-    "@types/node": "^26.6.6",
+    "@types/node": "^26.6.7",
     "@types/ws": "^8.18.2",
-    "puppeteer-core": "^25.17.0",
+    "puppeteer-core": "^25.18.1",
     "typescript": "^7.0.2"
   }
 }
