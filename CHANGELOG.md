@@ -83,6 +83,7 @@ Several security and runtime improvements come from ideas in [Borderux's fork](h
 - Custom OpenAI-compatible models in opencode and OpenClaw now declare image input support so vision models can read images attached in `inbox/`.
 - `chat_attach` marks its mid-turn attachment message as interim so turns do not end early, and accepts `~/...` paths inside the agent's home.
 - `schedule_create` and `schedule_update` accept natural time, cron and time zone variants, and each turn includes the requester's current local time and zone.
+- Push notifications and background workers (page watches, Telegram, mailboxes and browser timers) now abort or drain in-flight work on shutdown before the database closes.
 
 ### Upgrade notes
 

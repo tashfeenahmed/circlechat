@@ -148,7 +148,9 @@ export function watchSummary(t: Pick<Trigger, "watchUrl" | "watchConfig" | "watc
 export class Triggers {
   private timer?: NodeJS.Timeout;
   private unsub?: () => void;
+  private stopped = false;
   private inFlightWatches = new Set<string>();
+  private watchPromises = new Set<Promise<unknown>>();
   private db: DB;
   private svc: Services;
   watchDeps: WatchDeps;
@@ -157,6 +159,7 @@ export class Triggers {
     this.svc = svc;
     this.watchDeps = watchDeps;
     this.unsub = this.svc.bus.onEvent((e) => {
+      if (this.stopped) return;
       if (e.type !== "delivery") return;
       const d = e.delivery as Delivery;
       if (d.state !== "answered" && d.state !== "failed" && d.state !== "dropped") return;
@@ -747,89 +750,97 @@ export class Triggers {
 
   /** Run one check for a page-watch trigger: baseline, unchanged, changed (wakes agent with diff), or error (counts toward auto-pause). */
   async checkWatch(tid: string, opts: { isFinal?: boolean; manual?: boolean } = {}): Promise<WatchCheckResult> {
+    const checkedAt = now();
+    if (this.stopped) return { status: "unchanged", checkedAt };
     const t = this.get(tid);
     if (!t || !t.watchUrl || !t.watchConfig) throw new Error("no such page watch");
     if (this.inFlightWatches.has(tid)) {
-      return { status: "error", checkedAt: now(), error: "A check is already running" };
+      return { status: "error", checkedAt, error: "A check is already running" };
     }
     this.inFlightWatches.add(tid);
-    const checkedAt = now();
     const host = watchHost(t.watchUrl);
-    try {
-      const res = await fetchAndExtractWatch(t.watchUrl, t.watchConfig, this.watchDeps);
-      // Re-read in case trigger was deleted or changed while fetching.
-      const latest = this.get(tid);
-      if (!latest || !latest.watchUrl) return { status: "unchanged", checkedAt };
-      const prevState = latest.watchState ?? {};
-      const prevHash = prevState.lastHash ?? "";
+    const run = (async (): Promise<WatchCheckResult> => {
+      try {
+        const res = await fetchAndExtractWatch(t.watchUrl, t.watchConfig!, this.watchDeps);
+        if (this.stopped) return { status: "unchanged", checkedAt };
+        // Re-read in case trigger was deleted or changed while fetching.
+        const latest = this.get(tid);
+        if (!latest || !latest.watchUrl) return { status: "unchanged", checkedAt };
+        const prevState = latest.watchState ?? {};
+        const prevHash = prevState.lastHash ?? "";
 
-      if (!prevHash) {
+        if (!prevHash) {
+          const nextState: WatchState = {
+            lastHash: res.hash,
+            lastText: res.text.slice(0, MAX_WATCH_STORED_TEXT),
+            lastCheckedAt: checkedAt,
+            lastChangedAt: prevState.lastChangedAt ?? 0,
+            lastError: "",
+          };
+          this.db.prepare("UPDATE triggers SET watch_state = ?, fail_streak = 0 WHERE id = ?").run(JSON.stringify(nextState), tid);
+          this.record(tid, "baseline", `Baseline saved (${host})`, { url: latest.watchUrl, host, checkedAt });
+          this.refreshScheduleCards(tid);
+          this.svc.bus.emitEvent({ type: "trigger", chatId: latest.chatId, trigger: this.get(tid) });
+          return { status: "baseline", checkedAt };
+        }
+
+        if (res.hash === prevHash) {
+          const nextState: WatchState = {
+            ...prevState,
+            lastCheckedAt: checkedAt,
+            lastError: "",
+          };
+          this.db.prepare("UPDATE triggers SET watch_state = ?, fail_streak = 0 WHERE id = ?").run(JSON.stringify(nextState), tid);
+          this.record(tid, "unchanged", `No change (${host})`, { url: latest.watchUrl, host, checkedAt });
+          this.refreshScheduleCards(tid);
+          this.svc.bus.emitEvent({ type: "trigger", chatId: latest.chatId, trigger: this.get(tid) });
+          return { status: "unchanged", checkedAt };
+        }
+
+        const diff = diffWatchText(prevState.lastText ?? "", res.text);
         const nextState: WatchState = {
           lastHash: res.hash,
           lastText: res.text.slice(0, MAX_WATCH_STORED_TEXT),
           lastCheckedAt: checkedAt,
-          lastChangedAt: prevState.lastChangedAt ?? 0,
+          lastChangedAt: checkedAt,
           lastError: "",
-        };
-        this.db.prepare("UPDATE triggers SET watch_state = ?, fail_streak = 0 WHERE id = ?").run(JSON.stringify(nextState), tid);
-        this.record(tid, "baseline", `Baseline saved (${host})`, { url: latest.watchUrl, host, checkedAt });
-        this.refreshScheduleCards(tid);
-        this.svc.bus.emitEvent({ type: "trigger", chatId: latest.chatId, trigger: this.get(tid) });
-        return { status: "baseline", checkedAt };
-      }
-
-      if (res.hash === prevHash) {
-        const nextState: WatchState = {
-          ...prevState,
-          lastCheckedAt: checkedAt,
-          lastError: "",
-        };
-        this.db.prepare("UPDATE triggers SET watch_state = ?, fail_streak = 0 WHERE id = ?").run(JSON.stringify(nextState), tid);
-        this.record(tid, "unchanged", `No change (${host})`, { url: latest.watchUrl, host, checkedAt });
-        this.refreshScheduleCards(tid);
-        this.svc.bus.emitEvent({ type: "trigger", chatId: latest.chatId, trigger: this.get(tid) });
-        return { status: "unchanged", checkedAt };
-      }
-
-      const diff = diffWatchText(prevState.lastText ?? "", res.text);
-      const nextState: WatchState = {
-        lastHash: res.hash,
-        lastText: res.text.slice(0, MAX_WATCH_STORED_TEXT),
-        lastCheckedAt: checkedAt,
-        lastChangedAt: checkedAt,
-        lastError: "",
-      };
-      this.db.prepare("UPDATE triggers SET watch_state = ? WHERE id = ?").run(JSON.stringify(nextState), tid);
-      const promptText = buildWatchPrompt(latest.prompt, latest.watchUrl, diff.formatted);
-      const summary = `${host} changed (+${diff.added.length + diff.extraAdded} / -${diff.removed.length + diff.extraRemoved} lines)`;
-      this.fire(
-        this.get(tid) ?? latest,
-        { url: latest.watchUrl, host, checkedAt, changedAt: checkedAt, diff: diff.formatted },
-        false,
-        opts.isFinal,
-        promptText,
-        summary,
-      );
-      this.refreshScheduleCards(tid);
-      this.svc.bus.emitEvent({ type: "trigger", chatId: latest.chatId, trigger: this.get(tid) });
-      return { status: "changed", checkedAt, changedAt: checkedAt };
-    } catch (e) {
-      const errMsg = ((e as Error).message || "fetch failed").trim().slice(0, 200);
-      const latest = this.get(tid);
-      if (latest && latest.watchUrl) {
-        const nextState: WatchState = {
-          ...(latest.watchState ?? {}),
-          lastCheckedAt: checkedAt,
-          lastError: errMsg,
         };
         this.db.prepare("UPDATE triggers SET watch_state = ? WHERE id = ?").run(JSON.stringify(nextState), tid);
-        const rid = this.record(tid, "failed", `${host}: ${errMsg}`, { url: latest.watchUrl, host, checkedAt }, "", errMsg);
-        this.onRunOutcome(rid, tid, false, errMsg);
+        const promptText = buildWatchPrompt(latest.prompt, latest.watchUrl, diff.formatted);
+        const summary = `${host} changed (+${diff.added.length + diff.extraAdded} / -${diff.removed.length + diff.extraRemoved} lines)`;
+        this.fire(
+          this.get(tid) ?? latest,
+          { url: latest.watchUrl, host, checkedAt, changedAt: checkedAt, diff: diff.formatted },
+          false,
+          opts.isFinal,
+          promptText,
+          summary,
+        );
+        this.refreshScheduleCards(tid);
+        this.svc.bus.emitEvent({ type: "trigger", chatId: latest.chatId, trigger: this.get(tid) });
+        return { status: "changed", checkedAt, changedAt: checkedAt };
+      } catch (e) {
+        if (this.stopped) return { status: "unchanged", checkedAt };
+        const errMsg = ((e as Error).message || "fetch failed").trim().slice(0, 200);
+        const latest = this.get(tid);
+        if (latest && latest.watchUrl) {
+          const nextState: WatchState = {
+            ...(latest.watchState ?? {}),
+            lastCheckedAt: checkedAt,
+            lastError: errMsg,
+          };
+          this.db.prepare("UPDATE triggers SET watch_state = ? WHERE id = ?").run(JSON.stringify(nextState), tid);
+          const rid = this.record(tid, "failed", `${host}: ${errMsg}`, { url: latest.watchUrl, host, checkedAt }, "", errMsg);
+          this.onRunOutcome(rid, tid, false, errMsg);
+        }
+        return { status: "error", checkedAt, error: errMsg };
+      } finally {
+        this.inFlightWatches.delete(tid);
       }
-      return { status: "error", checkedAt, error: errMsg };
-    } finally {
-      this.inFlightWatches.delete(tid);
-    }
+    })();
+    this.watchPromises.add(run);
+    void run.finally(() => this.watchPromises.delete(run));
+    return run;
   }
 
   private record(tid: string, status: string, summary: string, payload: any, deliveryId = "", error = ""): string {
@@ -916,12 +927,33 @@ export class Triggers {
     return fired;
   }
   start(): void {
-    this.timer = setInterval(() => this.tick(), 20_000);
+    this.stopped = false;
+    this.timer = setInterval(() => {
+      if (!this.stopped) this.tick();
+    }, 20_000);
     this.timer.unref();
   }
   stop(): void {
+    this.stopped = true;
     clearInterval(this.timer);
+    this.timer = undefined;
     this.unsub?.();
+    this.unsub = undefined;
+  }
+  async shutdown(waitMs = 2_000): Promise<void> {
+    this.stop();
+    if (this.watchPromises.size === 0) return;
+    let timer: NodeJS.Timeout | undefined;
+    try {
+      const pending = Promise.allSettled([...this.watchPromises]).then(() => undefined);
+      const bounded = new Promise<void>((resolve) => {
+        timer = setTimeout(resolve, waitMs);
+        timer.unref();
+      });
+      await Promise.race([pending, bounded]);
+    } finally {
+      clearTimeout(timer);
+    }
   }
 }
 

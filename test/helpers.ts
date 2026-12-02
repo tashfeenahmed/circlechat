@@ -71,19 +71,9 @@ export async function startApp(
     url: `http://127.0.0.1:${port}`,
     dir,
     async close() {
-      app.triggers.stop();
-      app.push.stop();
-      for (const b of app.bridges.values()) b.stop();
-      app.telegram.stopAll();
-      app.mailboxes.stopAll();
-      await app.browser.shutdown();
-      await app.runtime.shutdown();
-      await app.gateway.closeAll();
       server.closeAllConnections?.();
       await new Promise<void>((r) => server.close(() => r()));
-      try {
-        app.db.close();
-      } catch {}
+      await app.stop();
       rmSync(dir, { recursive: true, force: true });
     },
   };

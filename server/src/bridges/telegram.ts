@@ -229,8 +229,10 @@ class TelegramBotRunner {
 
   private closed = false;
   private abort?: AbortController;
+  private outboundAbort?: AbortController;
   private sleepTimer?: NodeJS.Timeout;
   private sleepResolve?: () => void;
+  private loopPromise?: Promise<void>;
   private offBus?: () => void;
   private unlinkedReplied = new Set<string>();
   private sendQueue = new Map<string, Promise<void>>();
@@ -250,12 +252,18 @@ class TelegramBotRunner {
   start(): void {
     if (!this.closed && this.offBus) return;
     this.closed = false;
+    this.outboundAbort = new AbortController();
     this.setStatus("connecting", "");
     this.offBus = this.mgr.bus.onEvent((e) => {
-      if (e.type !== "message") return;
+      if (this.closed || e.type !== "message") return;
       this.enqueueOutbound(e.chatId, e.message as Message);
     });
-    void this.pollLoop();
+    const p = this.pollLoop()
+      .catch(() => {})
+      .finally(() => {
+        if (this.loopPromise === p) this.loopPromise = undefined;
+      });
+    this.loopPromise = p;
   }
 
   stop(): void {
@@ -264,6 +272,8 @@ class TelegramBotRunner {
     this.offBus = undefined;
     this.abort?.abort();
     this.abort = undefined;
+    this.outboundAbort?.abort();
+    this.outboundAbort = undefined;
     if (this.sleepTimer) {
       clearTimeout(this.sleepTimer);
       this.sleepTimer = undefined;
@@ -273,7 +283,12 @@ class TelegramBotRunner {
     this.status = "stopped";
   }
 
+  waitDone(): Promise<void> {
+    return Promise.allSettled([this.loopPromise ?? Promise.resolve(), ...this.sendQueue.values()]).then(() => undefined);
+  }
+
   private setStatus(status: TelegramBotStatus, error: string): void {
+    if (this.closed) return;
     const cleanErr = maskTelegramToken(error, this.token).slice(0, 300);
     if (this.status === status && this.lastError === cleanErr) return;
     this.status = status;
@@ -317,12 +332,13 @@ class TelegramBotRunner {
     return data.result;
   }
 
-  private async apiMultipart(method: string, form: FormData): Promise<any> {
+  private async apiMultipart(method: string, form: FormData, signal?: AbortSignal): Promise<any> {
     const url = `${this.apiBase}/bot${this.token}/${method}`;
     let res: Response;
     try {
-      res = await fetch(url, { method: "POST", body: form });
+      res = await fetch(url, { method: "POST", body: form, signal });
     } catch (e) {
+      if ((e as Error).name === "AbortError") throw e;
       throw new Error(maskTelegramToken((e as Error).message || "network error", this.token));
     }
     let data: any = null;
@@ -472,16 +488,22 @@ class TelegramBotRunner {
     const notes: string[] = [];
 
     const downloadFile = async (fileId: string, fallbackName: string) => {
+      if (this.closed) return;
       try {
-        const info = await this.apiCall("getFile", { file_id: fileId });
+        const info = await this.apiCall("getFile", { file_id: fileId }, this.outboundAbort?.signal);
+        if (this.closed) return;
         const filePath = String(info?.file_path ?? "").replace(/^\/+/, "");
         if (!filePath || filePath.includes("..")) return;
         const dlUrl = `${this.apiBase}/file/bot${this.token}/${filePath}`;
-        const res = await fetch(dlUrl);
-        if (!res.ok || !res.body) return;
+        const res = await fetch(dlUrl, { signal: this.outboundAbort?.signal });
+        if (this.closed || !res.ok || !res.body) return;
         const fid = id("f_");
         try {
           const saved = await saveStreamToFile(this.mgr.opts.dataDir, fid, res.body as ReadableStream<Uint8Array>, this.mgr.opts.maxUploadBytes);
+          if (this.closed) {
+            removeFileOnDisk(this.mgr.opts.dataDir, fid);
+            return;
+          }
           const inferredName = cleanFileName(fallbackName || filePath.split("/").pop() || "file");
           const sniffed = sniffFile(saved.head, inferredName);
           const rec = this.mgr.svc.insertFile({
@@ -516,6 +538,7 @@ class TelegramBotRunner {
       await downloadFile(String(msg.document.file_id), String(msg.document.file_name || "document"));
     }
 
+    if (this.closed) return;
     const body = [trimmed, ...notes].filter(Boolean).join("\n").slice(0, 20_000);
     if (!body && filesMeta.length === 0) return;
 
@@ -558,7 +581,7 @@ class TelegramBotRunner {
   }
 
   private enqueueOutbound(chatId: string, m: Message): void {
-    if (m.meta?.source === "telegram") return;
+    if (this.closed || m.meta?.source === "telegram") return;
     const links = this.mgr.findLinksByChat(this.botId, chatId);
     if (!links.length) return;
     for (const link of links) {
@@ -574,6 +597,7 @@ class TelegramBotRunner {
 
   private async sendOutbound(tgChatId: string, m: Message): Promise<void> {
     if (this.closed) return;
+    const sig = this.outboundAbort?.signal;
     const baseUrl = this.mgr.opts.publicBaseUrl().replace(/\/+$/, "");
 
     // Cards and approvals go out as a short text line with a link to CircleChat.
@@ -581,7 +605,7 @@ class TelegramBotRunner {
       const apId = m.meta?.approvalId ? String(m.meta.approvalId) : "";
       const link = apId ? `${baseUrl}/needs/${apId}` : `${baseUrl}/chats/${m.chatId}`;
       const text = `<b>Approval needed</b>: ${escapeTelegramHtml(m.body)}\n<a href="${escapeTelegramHtml(link)}">Open in CircleChat</a>`;
-      const sent = await this.apiCall("sendMessage", { chat_id: tgChatId, text, parse_mode: "HTML", disable_web_page_preview: true });
+      const sent = await this.apiCall("sendMessage", { chat_id: tgChatId, text, parse_mode: "HTML", disable_web_page_preview: true }, sig);
       this.recordOutboundMap(tgChatId, sent?.message_id, m.id);
       return;
     }
@@ -599,7 +623,7 @@ class TelegramBotRunner {
                 : "Trigger";
       const link = `${baseUrl}/chats/${m.chatId}`;
       const text = `<b>${label}</b>: ${escapeTelegramHtml(m.body || label)}\n<a href="${escapeTelegramHtml(link)}">Open in CircleChat</a>`;
-      const sent = await this.apiCall("sendMessage", { chat_id: tgChatId, text, parse_mode: "HTML", disable_web_page_preview: true });
+      const sent = await this.apiCall("sendMessage", { chat_id: tgChatId, text, parse_mode: "HTML", disable_web_page_preview: true }, sig);
       this.recordOutboundMap(tgChatId, sent?.message_id, m.id);
       return;
     }
@@ -620,18 +644,24 @@ class TelegramBotRunner {
     if (bodyText) {
       const chunks = splitTelegramHtml(prefix, bodyText, TELEGRAM_MAX_MESSAGE_LEN);
       for (let i = 0; i < chunks.length; i++) {
-        const sent = await this.apiCall("sendMessage", {
-          chat_id: tgChatId,
-          text: chunks[i],
-          parse_mode: "HTML",
-          ...(i === 0 && replyTgId ? { reply_to_message_id: replyTgId } : {}),
-        });
+        if (this.closed) return;
+        const sent = await this.apiCall(
+          "sendMessage",
+          {
+            chat_id: tgChatId,
+            text: chunks[i],
+            parse_mode: "HTML",
+            ...(i === 0 && replyTgId ? { reply_to_message_id: replyTgId } : {}),
+          },
+          sig,
+        );
         this.recordOutboundMap(tgChatId, sent?.message_id, m.id);
       }
     }
 
     const files: MessageFileMeta[] = Array.isArray(m.meta?.files) ? m.meta.files : [];
     for (let i = 0; i < files.length; i++) {
+      if (this.closed) return;
       const f = files[i];
       let diskPath = "";
       try {
@@ -649,12 +679,13 @@ class TelegramBotRunner {
         form.append("caption", `<b>${escapeTelegramHtml(senderName)}</b>`);
         form.append("parse_mode", "HTML");
       }
-      const sent = await this.apiMultipart(isPhoto ? "sendPhoto" : "sendDocument", form);
+      const sent = await this.apiMultipart(isPhoto ? "sendPhoto" : "sendDocument", form, sig);
       this.recordOutboundMap(tgChatId, sent?.message_id, m.id);
     }
   }
 
   private recordOutboundMap(tgChatId: string, tgMsgId: unknown, ccMsgId: string): void {
+    if (this.closed) return;
     const n = Number(tgMsgId);
     if (!Number.isInteger(n)) return;
     try {
@@ -686,9 +717,25 @@ export class TelegramManager {
     for (const r of rows) this.startBot(r.id);
   }
 
-  stopAll(): void {
-    for (const r of this.runners.values()) r.stop();
+  async stopAll(waitMs = 2_000): Promise<void> {
+    const pending: Promise<void>[] = [];
+    for (const r of this.runners.values()) {
+      r.stop();
+      pending.push(r.waitDone());
+    }
     this.runners.clear();
+    if (!pending.length) return;
+    let timer: NodeJS.Timeout | undefined;
+    try {
+      const done = Promise.allSettled(pending).then(() => undefined);
+      const bounded = new Promise<void>((resolve) => {
+        timer = setTimeout(resolve, waitMs);
+        timer.unref();
+      });
+      await Promise.race([done, bounded]);
+    } finally {
+      clearTimeout(timer);
+    }
   }
 
   startBot(botId: string): void {

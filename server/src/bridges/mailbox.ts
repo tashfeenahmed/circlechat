@@ -597,6 +597,7 @@ class MailboxRunner {
   private abort?: AbortController;
   private timer?: NodeJS.Timeout;
   private sleepResolve?: () => void;
+  private loopPromise?: Promise<void>;
   private mgr: MailboxManager;
 
   constructor(mailboxId: string, mgr: MailboxManager) {
@@ -606,7 +607,16 @@ class MailboxRunner {
 
   start(): void {
     this.closed = false;
-    void this.loop().catch(() => {});
+    const p = this.loop()
+      .catch(() => {})
+      .finally(() => {
+        if (this.loopPromise === p) this.loopPromise = undefined;
+      });
+    this.loopPromise = p;
+  }
+
+  waitDone(): Promise<void> {
+    return this.loopPromise ?? Promise.resolve();
   }
 
   stop(): void {
@@ -700,10 +710,26 @@ export class MailboxManager {
     for (const r of rows) this.startRunner(r.id);
   }
 
-  stopAll(): void {
+  async stopAll(waitMs = 2_000): Promise<void> {
     this.stopped = true;
-    for (const r of this.runners.values()) r.stop();
+    const pending: Promise<void>[] = [];
+    for (const r of this.runners.values()) {
+      r.stop();
+      pending.push(r.waitDone());
+    }
     this.runners.clear();
+    if (!pending.length) return;
+    let timer: NodeJS.Timeout | undefined;
+    try {
+      const done = Promise.allSettled(pending).then(() => undefined);
+      const bounded = new Promise<void>((resolve) => {
+        timer = setTimeout(resolve, waitMs);
+        timer.unref();
+      });
+      await Promise.race([done, bounded]);
+    } finally {
+      clearTimeout(timer);
+    }
   }
 
   startRunner(mailboxId: string): void {
@@ -1246,6 +1272,10 @@ export class MailboxManager {
           yield content;
         };
         const saved = await saveStreamToFile(this.opts.dataDir, fid, iter(), this.opts.maxUploadBytes);
+        if (this.stopped) {
+          removeFileOnDisk(this.opts.dataDir, fid);
+          return false;
+        }
         const sniffed = sniffFile(saved.head, name);
         const rec = this.svc.insertFile({
           id: fid,
@@ -1329,6 +1359,7 @@ export class MailboxManager {
     if (mb.markRead) {
       await client.markSeen(raw.uid).catch(() => {});
     }
+    if (this.stopped) return true;
 
     // Wake the agent with the email body clearly wrapped as untrusted data.
     if (this.svc.agent(mb.agentId) && this.svc.isMember(mb.chatId, "agent", mb.agentId)) {

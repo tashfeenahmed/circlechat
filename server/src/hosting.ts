@@ -285,8 +285,7 @@ export async function eraseWorkspace(app: App): Promise<void> {
   await app.runtime.shutdown();
   for (const b of app.bridges.values()) b.stop();
   app.bridges.clear();
-  app.telegram.stopAll();
-  app.mailboxes.stopAll();
+  await Promise.all([app.push.stop(), app.telegram.stopAll(), app.mailboxes.stopAll()]);
   await app.gateway.closeAll();
   // containers are removed when their process stops; named volumes stay unless removed
   for (const aid of agentIds) {
@@ -310,6 +309,7 @@ export async function eraseWorkspace(app: App): Promise<void> {
   if (existsSync(filesDir)) for (const f of readdirSync(filesDir)) rmSync(join(filesDir, f), { recursive: true, force: true });
   const avatarsDir = join(app.cfg.dataDir, "avatars");
   if (existsSync(avatarsDir)) for (const f of readdirSync(avatarsDir)) rmSync(join(avatarsDir, f), { recursive: true, force: true });
+  app.push.start();
 }
 
 // ---------------------------------------------------------------- docker bridge listener

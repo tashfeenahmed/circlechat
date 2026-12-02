@@ -377,7 +377,9 @@ export async function sendMail(
 
   if (testTransport) {
     try {
-      await Promise.race([Promise.resolve(testTransport(payload, target)), timeout]);
+      const work = Promise.resolve().then(() => testTransport!(payload, target));
+      void work.catch(() => {});
+      await Promise.race([work, timeout]);
       return;
     } catch (e) {
       throw new Error(shortenMailError(e, cfg.password));
@@ -399,7 +401,9 @@ export async function sendMail(
   });
 
   try {
-    await Promise.race([transport.sendMail(payload), timeout]);
+    const work = transport.sendMail(payload);
+    void work.catch(() => {});
+    await Promise.race([work, timeout]);
   } catch (e) {
     throw new Error(shortenMailError(e, cfg.password));
   } finally {
