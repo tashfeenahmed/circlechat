@@ -4,7 +4,7 @@
 // SSO, model proxy, invite or non-GET requests.
 const CACHE_NAME = "circlechat-v1";
 
-const BYPASS_PREFIXES = ["/api", "/ws", "/hooks", "/mcp", "/sso", "/llm", "/invite", "/head.js", "/sw.js", "/healthz"];
+const BYPASS_PREFIXES = ["/api", "/api/oauth", "/ws", "/hooks", "/mcp", "/sso", "/llm", "/invite", "/reset", "/p", "/head.js", "/sw.js", "/healthz"];
 
 function matchesPrefix(pathname, prefix) {
   return pathname === prefix || pathname.startsWith(prefix + "/");
@@ -147,6 +147,55 @@ if (typeof self !== "undefined" && typeof self.addEventListener === "function") 
         ),
       );
     }
+  });
+
+  self.addEventListener("push", (event) => {
+    let data = {};
+    if (event.data) {
+      try {
+        data = event.data.json();
+      } catch {
+        try {
+          data = { body: event.data.text() };
+        } catch {
+          data = {};
+        }
+      }
+    }
+    const title = typeof data.title === "string" && data.title.trim() ? data.title.trim() : "CircleChat";
+    const body = typeof data.body === "string" ? data.body : "";
+    const tag = typeof data.chatId === "string" && data.chatId ? data.chatId : "circlechat";
+    const rawUrl = typeof data.url === "string" ? data.url : "/";
+    const url = rawUrl.startsWith("/") && !rawUrl.startsWith("//") ? rawUrl : "/";
+    event.waitUntil(
+      self.registration.showNotification(title, {
+        body,
+        icon: "/icons/icon-192.png",
+        badge: "/icons/icon-192.png",
+        tag,
+        data: { url },
+      }),
+    );
+  });
+
+  self.addEventListener("notificationclick", (event) => {
+    event.notification.close();
+    const rawUrl = event.notification && event.notification.data && typeof event.notification.data.url === "string" ? event.notification.data.url : "/";
+    const targetPath = rawUrl.startsWith("/") && !rawUrl.startsWith("//") ? rawUrl : "/";
+    const targetUrl = new URL(targetPath, self.location.origin).href;
+    event.waitUntil(
+      self.clients.matchAll({ type: "window", includeUncontrolled: true }).then((list) => {
+        for (let i = 0; i < list.length; i++) {
+          const client = list[i];
+          if (client.url && client.url.startsWith(self.location.origin)) {
+            client.postMessage({ type: "cc:navigate", url: targetPath });
+            if (typeof client.focus === "function") return client.focus();
+            return;
+          }
+        }
+        if (typeof self.clients.openWindow === "function") return self.clients.openWindow(targetUrl);
+      }),
+    );
   });
 }
 

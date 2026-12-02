@@ -7,7 +7,9 @@ import { join } from "node:path";
 import { createServer, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
 import { App, newMasterKey } from "../server/src/app.ts";
+import type { MailClientFactory } from "../server/src/bridges/mailbox.ts";
 import { createHttpServer } from "../server/src/server.ts";
+import type { BrowserBackend } from "../server/src/browser/types.ts";
 
 export interface Harness {
   app: App;
@@ -16,7 +18,27 @@ export interface Harness {
   close(): Promise<void>;
 }
 
-export async function startApp(opts: { idleSleepMs?: number; approvalTtlMs?: number; turnTimeoutMs?: number; baseDir?: string; trustProxy?: boolean; maxUploadMb?: number } = {}): Promise<Harness> {
+export async function startApp(
+  opts: {
+    idleSleepMs?: number;
+    approvalTtlMs?: number;
+    turnTimeoutMs?: number;
+    baseDir?: string;
+    trustProxy?: boolean;
+    maxUploadMb?: number;
+    telegramPollTimeoutSec?: number;
+    telegramBackoffBaseMs?: number;
+    mailPollIntervalMs?: number;
+    mailClientFactory?: MailClientFactory;
+    egressMode?: "open" | "none" | "allowlist";
+    egressAllow?: string[];
+    browserBackend?: BrowserBackend;
+    browserIdleMs?: number;
+    browserSlotWaitMs?: number;
+    browserControlIdleMs?: number;
+    browserAskTimeoutMs?: number;
+  } = {},
+): Promise<Harness> {
   if (opts.baseDir) mkdirSync(opts.baseDir, { recursive: true });
   const dir = mkdtempSync(join(opts.baseDir ?? tmpdir(), "cc-test-"));
   const app = new App({
@@ -27,6 +49,17 @@ export async function startApp(opts: { idleSleepMs?: number; approvalTtlMs?: num
     turnTimeoutMs: opts.turnTimeoutMs ?? 30_000,
     trustProxy: opts.trustProxy,
     maxUploadMb: opts.maxUploadMb,
+    telegramPollTimeoutSec: opts.telegramPollTimeoutSec ?? 1,
+    telegramBackoffBaseMs: opts.telegramBackoffBaseMs ?? 50,
+    mailPollIntervalMs: opts.mailPollIntervalMs ?? 60_000,
+    mailClientFactory: opts.mailClientFactory,
+    egressMode: opts.egressMode,
+    egressAllow: opts.egressAllow,
+    browserBackend: opts.browserBackend,
+    browserIdleMs: opts.browserIdleMs,
+    browserSlotWaitMs: opts.browserSlotWaitMs,
+    browserControlIdleMs: opts.browserControlIdleMs,
+    browserAskTimeoutMs: opts.browserAskTimeoutMs,
   });
   const server = createHttpServer(app);
   await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
@@ -38,12 +71,16 @@ export async function startApp(opts: { idleSleepMs?: number; approvalTtlMs?: num
     url: `http://127.0.0.1:${port}`,
     dir,
     async close() {
+      app.triggers.stop();
+      app.push.stop();
+      for (const b of app.bridges.values()) b.stop();
+      app.telegram.stopAll();
+      app.mailboxes.stopAll();
+      await app.browser.shutdown();
       await app.runtime.shutdown();
       await app.gateway.closeAll();
-      for (const b of app.bridges.values()) b.stop();
-      app.triggers.stop();
-      await new Promise<void>((r) => server.close(() => r()));
       server.closeAllConnections?.();
+      await new Promise<void>((r) => server.close(() => r()));
       try {
         app.db.close();
       } catch {}

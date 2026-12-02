@@ -46,8 +46,13 @@ async function callTool(sessionId: string, name: string, args: any): Promise<str
   await client.connect(transport);
   const tcid = randomUUID();
   const q = name === "chat_search" && args?.query ? String(args.query).slice(0, 80) : "";
-  const callTitle = q ? `chat_search "${q}"` : `${name}`;
-  update(sessionId, { sessionUpdate: "tool_call", toolCallId: tcid, title: callTitle, kind: name === "chat_search" ? "search" : "other", status: "in_progress" });
+  const callTitle = q
+    ? `chat_search "${q}"`
+    : name === "browser_open" && args?.url
+      ? `browser_open ${String(args.url).slice(0, 80)}`
+      : `${name}`;
+  const kind = name === "chat_search" ? "search" : name.startsWith("browser_") ? "fetch" : "other";
+  update(sessionId, { sessionUpdate: "tool_call", toolCallId: tcid, title: callTitle, kind, status: "in_progress" });
   try {
     const r: any = await client.callTool({ name, arguments: args });
     const text = (r.content ?? []).map((c: any) => c.text ?? "").join("");

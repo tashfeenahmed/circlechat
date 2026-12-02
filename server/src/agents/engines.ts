@@ -201,7 +201,7 @@ export const ENGINES: EngineDef[] = [
       if (p && p.kind !== "anthropic") {
         cfg.models = {
           providers: {
-            circlechat: { baseUrl: openaiBase(p), apiKey: p.apiKey || "none", api: "openai-completions", timeoutSeconds: 600, models: [{ id: model, name: model, input: ["text"] }] },
+            circlechat: { baseUrl: openaiBase(p), apiKey: p.apiKey || "none", api: "openai-completions", timeoutSeconds: 600, models: [{ id: model, name: model, input: ["text", "image"] }] },
           },
         };
       }
@@ -261,7 +261,12 @@ export const ENGINES: EngineDef[] = [
             npm: "@ai-sdk/openai-compatible",
             name: "CircleChat models",
             options: { baseURL: openaiBase(p), apiKey: p.apiKey || "none" },
-            models: Object.fromEntries((p.models.length ? p.models : [model]).map((m) => [m, { name: m }])),
+            models: Object.fromEntries(
+              (p.models.length ? p.models : [model]).map((m) => [
+                m,
+                { name: m, attachment: true, modalities: { input: ["text", "image"], output: ["text"] } },
+              ]),
+            ),
           },
         };
         cfg.model = `circlechat/${model}`;

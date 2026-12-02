@@ -203,6 +203,9 @@ const EXPORT_TABLES = [
   "files",
   "tasks",
   "task_comments",
+  "pages",
+  "page_versions",
+  "page_comments",
   "memories",
   "approvals",
   "tool_calls",
@@ -214,7 +217,15 @@ const EXPORT_TABLES = [
   "policies",
   "usage",
   "bridges",
+  "telegram_bots",
+  "telegram_link_codes",
+  "telegram_message_map",
+  "mailboxes",
+  "mail_messages",
   "deliveries",
+  "oauth_providers",
+  "user_identities",
+  "logins",
 ];
 
 /**
@@ -231,6 +242,10 @@ export async function exportWorkspace(app: App): Promise<{ stream: ReadableStrea
   for (const t of EXPORT_TABLES) {
     let rows = app.db.prepare(`SELECT * FROM ${t}`).all() as any[];
     if (t === "users") rows = rows.map(({ pass_hash: _p, ...r }) => r);
+    if (t === "pages") rows = rows.map(({ share_token_hash: _s, ...r }) => r);
+    if (t === "oauth_providers") rows = rows.map(({ client_secret_enc: _s, ...r }) => ({ ...r, has_secret: !!_s }));
+    if (t === "mailboxes") rows = rows.map(({ password_enc: _p, ...r }) => ({ ...r, has_password: !!_p }));
+    if (t === "logins") rows = rows.map(({ password_enc: _pw, totp_secret_enc: _ts, ...r }) => ({ ...r, hasTotp: !!_ts }));
     data[t] = rows;
   }
   data.secrets = (app.db.prepare("SELECT id, name, created_at FROM secrets").all() as any[]).map((s) => ({ ...s, value: "(encrypted, not exported)" }));
@@ -266,9 +281,12 @@ export async function exportWorkspace(app: App): Promise<{ stream: ReadableStrea
  */
 export async function eraseWorkspace(app: App): Promise<void> {
   const agentIds = (app.db.prepare("SELECT id FROM agents").all() as any[]).map((r) => r.id as string);
+  await app.browser.shutdown();
   await app.runtime.shutdown();
   for (const b of app.bridges.values()) b.stop();
   app.bridges.clear();
+  app.telegram.stopAll();
+  app.mailboxes.stopAll();
   await app.gateway.closeAll();
   // containers are removed when their process stops; named volumes stay unless removed
   for (const aid of agentIds) {

@@ -236,6 +236,10 @@ Rules:
 - The file is deleted afterwards, whether it was applied or skipped, because it may hold a model key.
 - If the seed fails, the server prints `Seed file failed: ...` and exits with code 1.
 
+## Agent browsers
+
+Agent browsers build automatically from `browser/Dockerfile` and `browser/proxy.Dockerfile` the first time an agent or person starts one. Each running browser container is capped at 1 GB memory (`--memory 1g --memory-swap 1g --shm-size 512m`) and 1 CPU, and uses roughly 160 to 180 MB of memory when idle or with a simple page open. The browser image runs Chromium with its own sandbox enabled using `browser/seccomp.json` (no `--privileged`, no `--no-sandbox`). On hosted installs, agent browsers default to off until an admin turns them on in **Settings, Server**.
+
 ## Health checks
 
 `GET /healthz` returns `200 ok` on the main port and on the agent listener. It does not check Docker or the database.

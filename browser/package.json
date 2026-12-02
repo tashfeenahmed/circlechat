@@ -1,0 +1,10 @@
+{
+  "name": "@circlechat/browser-runtime",
+  "version": "2.0.0",
+  "private": true,
+  "license": "AGPL-3.0-only",
+  "type": "module",
+  "dependencies": {
+    "puppeteer-core": "25.17.0"
+  }
+}

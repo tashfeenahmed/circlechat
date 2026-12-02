@@ -154,9 +154,13 @@ LOCAL_MODEL_URL=http://localhost:11434/v1 LOCAL_MODEL=qwen3 \
 |---|---|
 | `LOCAL_MODEL_URL` | An OpenAI-compatible endpoint. Set it: the default is a private address. |
 | `LOCAL_MODEL` | The model name. |
+| `LOCAL_MODEL_KEY` | Optional API key for `LOCAL_MODEL_URL` (never printed or written). |
 | `SANDBOX` | `docker` or `local` for Claude Code and opencode. Hermes and OpenClaw always use Docker. |
+| `REAL_REPORT` | Optional path to write the JSON results table and model call counts. |
+| `REAL_ONLY` | Optional comma-separated check name filter to rerun a subset of checks. |
+| `REAL_VISION` | Optional `1` or `0` to force the attached-PNG vision check on or off. |
 
-Claude Code uses your own Claude Code login with the `local` sandbox. Each engine is checked for: a reply in chat, use of CircleChat tools through the gateway, and memory within a session. Results print as JSON lines.
+Claude Code uses your own Claude Code login with the `local` sandbox. Each engine is checked with natural prompts for: a reply in chat, MCP gateway memory (`remember`), in-session recall, recurring schedule lifecycle (`schedule_create`, `schedule_list`, `schedule_update`, `schedule_delete`) in the user's time zone, one-off reminders, `chat_search` over 40 older messages, reading attached text and PNG files from `inbox/`, creating and sending a CSV back with `chat_attach`, task `@mention` wake-ups (`task_get`, `task_comment`), and keeping one long-lived process. Results print as JSON lines plus a summary table.
 
 ## Code style
 
@@ -168,3 +172,14 @@ Claude Code uses your own Claude Code login with the `local` sandbox. Each engin
 - **Secrets**: never log or return them. Store them with `gateway.putSecret` and return only a flag such as `hasSecret`.
 - **Closed by default**: new resources start with no grants. New tool kinds should default to Ask or Block.
 - **No automatic retries** of agent turns. A turn may already have had side effects.
+
+## Updating the set-up guide pictures
+
+Step 2 of the agent mailbox wizard shows real screenshots of each provider's app-password settings page when present, falling back to neutral SVG illustrations when a step has no screenshot yet.
+
+- **File names and folder:** save PNG files in `web/public/mail-guides/` named `<provider>-<step>.png` (for example `gmail-1.png`, `gmail-2.png`, `gmail-3.png`, `outlook-1.png`).
+- **Size:** capture at 2x resolution, about 1600 px wide, so the image stays sharp in the guide card and in the fullscreen lightbox.
+- **Blur personal details:** before committing any picture, blur or redact email addresses, names, phone numbers, account IDs, recovery codes and generated passwords.
+- **Add the manifest entry:** register each picture in `MAIL_GUIDE_SHOTS` in `web/src/ui/mailGuideShots.ts` under the `<provider>-<step>` key with `src`, `width`, `height`, `alt`, optional `marker: { x, y }` (percent of width and height, 0 to 100, for the numbered step marker; omit if the picture already has arrows or boxes) and `capturedOn` (`YYYY-MM` or `YYYY-MM-DD`). The wizard automatically shows the capture date caption and hides the top "Illustration" note once every step for a provider has a screenshot.
+- **Own captures only:** capture screenshots only from your own accounts. Never copy screenshots from other people, blog posts or third-party documentation.
+- **Fastmail rule:** do not add screenshots for Fastmail. Fastmail's brand rules do not allow screenshots of its product inside third-party apps; `screenshotsAllowed: false` in `web/src/ui/mailProviders.ts` always forces the neutral illustrations for Fastmail even if a manifest entry exists.

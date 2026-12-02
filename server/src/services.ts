@@ -5,7 +5,18 @@ import type { DB } from "./db.ts";
 import { json, now, getSetting } from "./db.ts";
 import { id } from "./crypto.ts";
 import type { Bus } from "./bus.ts";
-import { MAX_FILES_PER_MESSAGE, ORPHAN_FILE_TTL_MS, parseAvatarField, removeFileOnDisk } from "./files.ts";
+import {
+  MAX_FILES_PER_MESSAGE,
+  ORPHAN_FILE_TTL_MS,
+  classifyFileKind,
+  classifyFileType,
+  parseAvatarField,
+  removeFileOnDisk,
+  type FileKind,
+  type FileSortField,
+  type FileTypeBucket,
+  type SortDir,
+} from "./files.ts";
 
 export const MAX_HOPS = 5;
 export const TASK_PRIORITIES = ["", "low", "medium", "high", "urgent"] as const;
@@ -84,7 +95,7 @@ export interface Message {
   chatId: string;
   authorType: "user" | "agent" | "system";
   authorId: string;
-  kind: "text" | "plan" | "approval" | "handoff" | "memory" | "system" | "error" | "trigger" | "schedule";
+  kind: "text" | "plan" | "approval" | "handoff" | "memory" | "system" | "error" | "trigger" | "schedule" | "page" | "email" | "email_sent" | "browser_help";
   body: string;
   meta: Record<string, any>;
   ts: number;
@@ -590,6 +601,283 @@ export class Services {
     if (!messageId) return [];
     return (this.db.prepare("SELECT * FROM files WHERE message_id = ? ORDER BY created_at, rowid").all(messageId) as any[]).map(rowToFile);
   }
+  /**
+   * List shared files across chats the user is a member of (plus visible agents chats).
+   * Admins get no extra access here; files from deleted or unattached messages are excluded.
+   */
+  listLibraryFiles(opts: {
+    userId: string;
+    chatId?: string;
+    kind?: FileKind;
+    type?: FileTypeBucket;
+    from?: "user" | "agent";
+    senderType?: "user" | "agent";
+    senderId?: string;
+    sinceTs?: number;
+    q?: string;
+    sort?: FileSortField;
+    dir?: SortDir;
+    beforeTs?: number;
+    beforeSize?: number;
+    beforeName?: string;
+    beforeId?: string;
+    limit?: number;
+  }): {
+    files: {
+      id: string;
+      name: string;
+      size: number;
+      mime: string;
+      kind: FileKind;
+      fileType: FileTypeBucket;
+      width?: number;
+      height?: number;
+      chatId: string;
+      chatName: string;
+      chatKind: "group" | "dm" | "agents";
+      messageId: string;
+      ts: number;
+      sender: {
+        type: "user" | "agent";
+        id: string;
+        name: string;
+        handle?: string;
+        style?: string;
+        colour?: string;
+        avatarUrl?: string | null;
+      };
+    }[];
+    nextCursor: string | null;
+    chats: { id: string; name: string; kind: "group" | "dm" | "agents" }[];
+    senders: {
+      type: "user" | "agent";
+      id: string;
+      name: string;
+      handle?: string;
+      style?: string;
+      colour?: string;
+      avatarUrl?: string | null;
+    }[];
+  } {
+    const limit = Math.min(60, Math.max(1, Math.floor(opts.limit ?? 40)));
+    const sort: FileSortField = opts.sort ?? "modified";
+    const dir: SortDir = opts.dir ?? (sort === "name" ? "asc" : "desc");
+    const cmp = dir === "asc" ? ">" : "<";
+    const orderDir = dir === "asc" ? "ASC" : "DESC";
+
+    const memberCheck = "(c.kind = 'agents' OR EXISTS (SELECT 1 FROM chat_members cm WHERE cm.chat_id = c.id AND cm.member_type = 'user' AND cm.member_id = ?))";
+    const where: string[] = ["f.message_id != ''", memberCheck];
+    const args: any[] = [opts.userId];
+
+    if (opts.chatId) {
+      where.push("f.chat_id = ?");
+      args.push(opts.chatId);
+    }
+    const imgCond = "f.mime IN ('image/png','image/jpeg','image/gif','image/webp')";
+    const docCond =
+      `(NOT (${imgCond}) AND (f.mime IN ('application/pdf','text/plain','text/csv','application/json')` +
+      ` OR LOWER(f.name) LIKE '%.pdf' OR LOWER(f.name) LIKE '%.txt' OR LOWER(f.name) LIKE '%.md'` +
+      ` OR LOWER(f.name) LIKE '%.markdown' OR LOWER(f.name) LIKE '%.log' OR LOWER(f.name) LIKE '%.csv'` +
+      ` OR LOWER(f.name) LIKE '%.tsv' OR LOWER(f.name) LIKE '%.json' OR LOWER(f.name) LIKE '%.xml'` +
+      ` OR LOWER(f.name) LIKE '%.yaml' OR LOWER(f.name) LIKE '%.yml' OR LOWER(f.name) LIKE '%.doc'` +
+      ` OR LOWER(f.name) LIKE '%.docx' OR LOWER(f.name) LIKE '%.xls' OR LOWER(f.name) LIKE '%.xlsx'` +
+      ` OR LOWER(f.name) LIKE '%.ppt' OR LOWER(f.name) LIKE '%.pptx' OR LOWER(f.name) LIKE '%.rtf'` +
+      ` OR LOWER(f.name) LIKE '%.odt' OR LOWER(f.name) LIKE '%.ods' OR LOWER(f.name) LIKE '%.odp'))`;
+    if (opts.kind === "image") where.push(imgCond);
+    else if (opts.kind === "document") where.push(docCond);
+    else if (opts.kind === "other") where.push(`NOT (${imgCond}) AND NOT (${docCond})`);
+
+    const pdfCond = `(NOT (${imgCond}) AND (f.mime = 'application/pdf' OR LOWER(f.name) LIKE '%.pdf'))`;
+    const sheetCond =
+      `(NOT (${imgCond}) AND NOT (${pdfCond}) AND (f.mime = 'text/csv'` +
+      ` OR LOWER(f.name) LIKE '%.csv' OR LOWER(f.name) LIKE '%.tsv' OR LOWER(f.name) LIKE '%.xls'` +
+      ` OR LOWER(f.name) LIKE '%.xlsx' OR LOWER(f.name) LIKE '%.ods' OR LOWER(f.name) LIKE '%.numbers'))`;
+    const archiveCond =
+      `(NOT (${imgCond}) AND NOT (${pdfCond}) AND NOT (${sheetCond}) AND (f.mime = 'application/zip'` +
+      ` OR LOWER(f.name) LIKE '%.zip' OR LOWER(f.name) LIKE '%.tar' OR LOWER(f.name) LIKE '%.gz'` +
+      ` OR LOWER(f.name) LIKE '%.tgz' OR LOWER(f.name) LIKE '%.7z' OR LOWER(f.name) LIKE '%.rar'` +
+      ` OR LOWER(f.name) LIKE '%.bz2' OR LOWER(f.name) LIKE '%.xz'))`;
+    const docBucketCond =
+      `(NOT (${imgCond}) AND NOT (${pdfCond}) AND NOT (${sheetCond}) AND NOT (${archiveCond}) AND (f.mime IN ('text/plain','application/json')` +
+      ` OR LOWER(f.name) LIKE '%.txt' OR LOWER(f.name) LIKE '%.md' OR LOWER(f.name) LIKE '%.markdown'` +
+      ` OR LOWER(f.name) LIKE '%.log' OR LOWER(f.name) LIKE '%.json' OR LOWER(f.name) LIKE '%.xml'` +
+      ` OR LOWER(f.name) LIKE '%.yaml' OR LOWER(f.name) LIKE '%.yml' OR LOWER(f.name) LIKE '%.doc'` +
+      ` OR LOWER(f.name) LIKE '%.docx' OR LOWER(f.name) LIKE '%.ppt' OR LOWER(f.name) LIKE '%.pptx'` +
+      ` OR LOWER(f.name) LIKE '%.rtf' OR LOWER(f.name) LIKE '%.odt' OR LOWER(f.name) LIKE '%.odp'` +
+      ` OR LOWER(f.name) LIKE '%.pages' OR LOWER(f.name) LIKE '%.key'))`;
+    if (opts.type === "image") where.push(imgCond);
+    else if (opts.type === "pdf") where.push(pdfCond);
+    else if (opts.type === "spreadsheet") where.push(sheetCond);
+    else if (opts.type === "archive") where.push(archiveCond);
+    else if (opts.type === "document") where.push(docBucketCond);
+    else if (opts.type === "other") {
+      where.push(`NOT (${imgCond}) AND NOT (${pdfCond}) AND NOT (${sheetCond}) AND NOT (${archiveCond}) AND NOT (${docBucketCond})`);
+    }
+
+    if (opts.from) {
+      where.push("f.uploader_type = ?");
+      args.push(opts.from);
+    }
+    if (opts.senderType && opts.senderId) {
+      where.push("f.uploader_type = ? AND f.uploader_id = ?");
+      args.push(opts.senderType, opts.senderId);
+    }
+    if (opts.sinceTs !== undefined) {
+      where.push("m.ts >= ?");
+      args.push(opts.sinceTs);
+    }
+    if (opts.q) {
+      for (const term of searchTerms(opts.q)) {
+        where.push("LOWER(f.name) LIKE ? ESCAPE '\\'");
+        args.push(`%${escapeLike(term)}%`);
+      }
+    }
+    if (sort === "modified" && opts.beforeTs !== undefined) {
+      if (opts.beforeId) {
+        where.push(`(m.ts ${cmp} ? OR (m.ts = ? AND f.id ${cmp} ?))`);
+        args.push(opts.beforeTs, opts.beforeTs, opts.beforeId);
+      } else {
+        where.push(`m.ts ${cmp} ?`);
+        args.push(opts.beforeTs);
+      }
+    } else if (sort === "size" && opts.beforeSize !== undefined && opts.beforeId) {
+      where.push(`(f.size ${cmp} ? OR (f.size = ? AND f.id ${cmp} ?))`);
+      args.push(opts.beforeSize, opts.beforeSize, opts.beforeId);
+    } else if (sort === "name" && opts.beforeName !== undefined && opts.beforeId) {
+      where.push(`(LOWER(f.name) ${cmp} ? OR (LOWER(f.name) = ? AND f.id ${cmp} ?))`);
+      args.push(opts.beforeName, opts.beforeName, opts.beforeId);
+    }
+
+    const orderBy =
+      sort === "name"
+        ? `LOWER(f.name) ${orderDir}, f.id ${orderDir}`
+        : sort === "size"
+          ? `f.size ${orderDir}, f.id ${orderDir}`
+          : `m.ts ${orderDir}, f.id ${orderDir}`;
+
+    const sql = `
+      SELECT
+        f.id, f.chat_id, f.message_id, f.uploader_type, f.uploader_id,
+        f.name, LOWER(f.name) AS sort_name, f.mime, f.size, f.width, f.height, f.created_at,
+        m.ts AS msg_ts,
+        c.name AS chat_name, c.kind AS chat_kind,
+        (SELECT a2.name FROM chat_members cm2 JOIN agents a2 ON a2.id = cm2.member_id WHERE cm2.chat_id = c.id AND cm2.member_type = 'agent' LIMIT 1) AS dm_agent_name,
+        u.name AS user_name,
+        a.name AS agent_name, a.handle AS agent_handle, a.style AS agent_style, a.colour AS agent_colour, a.avatar AS agent_avatar
+      FROM files f
+      JOIN messages m ON m.id = f.message_id
+      JOIN chats c ON c.id = f.chat_id
+      LEFT JOIN users u ON f.uploader_type = 'user' AND u.id = f.uploader_id
+      LEFT JOIN agents a ON f.uploader_type = 'agent' AND a.id = f.uploader_id
+      WHERE ${where.join(" AND ")}
+      ORDER BY ${orderBy}
+      LIMIT ?
+    `;
+    const rows = this.db.prepare(sql).all(...args, limit + 1) as any[];
+    const hasMore = rows.length > limit;
+    const page = hasMore ? rows.slice(0, limit) : rows;
+    const files = page.map((r) => {
+      const av = r.uploader_type === "agent" ? parseAvatarField(r.agent_avatar) : null;
+      return {
+        id: r.id as string,
+        name: r.name as string,
+        size: Number(r.size),
+        mime: r.mime as string,
+        kind: classifyFileKind(r.mime, r.name),
+        fileType: classifyFileType(r.mime, r.name),
+        ...(r.width && r.height ? { width: Number(r.width), height: Number(r.height) } : {}),
+        chatId: r.chat_id as string,
+        chatName: r.chat_kind === "dm" && r.dm_agent_name ? String(r.dm_agent_name) : String(r.chat_name),
+        chatKind: r.chat_kind as "group" | "dm" | "agents",
+        messageId: r.message_id as string,
+        ts: Number(r.msg_ts),
+        sender:
+          r.uploader_type === "agent"
+            ? {
+                type: "agent" as const,
+                id: r.uploader_id as string,
+                name: r.agent_name ? String(r.agent_name) : "Agent",
+                handle: r.agent_handle ? String(r.agent_handle) : undefined,
+                style: r.agent_style ? String(r.agent_style) : "classic",
+                colour: r.agent_colour ? String(r.agent_colour) : "coral",
+                avatarUrl: av ? `/api/agents/${r.uploader_id}/avatar?v=${av.version}` : null,
+              }
+            : {
+                type: "user" as const,
+                id: r.uploader_id as string,
+                name: r.user_name ? String(r.user_name) : "Someone",
+              },
+      };
+    });
+
+    const chatRows = this.db
+      .prepare(
+        `
+        SELECT
+          c.id, c.name, c.kind,
+          (SELECT a2.name FROM chat_members cm2 JOIN agents a2 ON a2.id = cm2.member_id WHERE cm2.chat_id = c.id AND cm2.member_type = 'agent' LIMIT 1) AS dm_agent_name,
+          MAX(m.ts) AS last_ts
+        FROM files f
+        JOIN messages m ON m.id = f.message_id
+        JOIN chats c ON c.id = f.chat_id
+        WHERE f.message_id != '' AND ${memberCheck}
+        GROUP BY c.id
+        ORDER BY last_ts DESC, c.id ASC
+      `,
+      )
+      .all(opts.userId) as any[];
+    const chats = chatRows.map((r) => ({
+      id: r.id as string,
+      name: r.kind === "dm" && r.dm_agent_name ? String(r.dm_agent_name) : String(r.name),
+      kind: r.kind as "group" | "dm" | "agents",
+    }));
+
+    const senderRows = this.db
+      .prepare(
+        `
+        SELECT DISTINCT
+          f.uploader_type, f.uploader_id,
+          u.name AS user_name,
+          a.name AS agent_name, a.handle AS agent_handle, a.style AS agent_style, a.colour AS agent_colour, a.avatar AS agent_avatar
+        FROM files f
+        JOIN messages m ON m.id = f.message_id
+        JOIN chats c ON c.id = f.chat_id
+        LEFT JOIN users u ON f.uploader_type = 'user' AND u.id = f.uploader_id
+        LEFT JOIN agents a ON f.uploader_type = 'agent' AND a.id = f.uploader_id
+        WHERE f.message_id != '' AND ${memberCheck}
+        ORDER BY f.uploader_type DESC, LOWER(COALESCE(u.name, a.name, '')) ASC, f.uploader_id ASC
+      `,
+      )
+      .all(opts.userId) as any[];
+    const senders = senderRows.map((r) => {
+      const av = r.uploader_type === "agent" ? parseAvatarField(r.agent_avatar) : null;
+      return r.uploader_type === "agent"
+        ? {
+            type: "agent" as const,
+            id: r.uploader_id as string,
+            name: r.agent_name ? String(r.agent_name) : "Agent",
+            handle: r.agent_handle ? String(r.agent_handle) : undefined,
+            style: r.agent_style ? String(r.agent_style) : "classic",
+            colour: r.agent_colour ? String(r.agent_colour) : "coral",
+            avatarUrl: av ? `/api/agents/${r.uploader_id}/avatar?v=${av.version}` : null,
+          }
+        : {
+            type: "user" as const,
+            id: r.uploader_id as string,
+            name: r.user_name ? String(r.user_name) : "Someone",
+          };
+    });
+
+    const last = files[files.length - 1];
+    const lastRow = page[page.length - 1];
+    let nextCursor: string | null = null;
+    if (hasMore && last && lastRow) {
+      if (sort === "name") nextCursor = `${last.id}:${Buffer.from(String(lastRow.sort_name ?? ""), "utf8").toString("base64url")}`;
+      else if (sort === "size") nextCursor = `${last.size}:${last.id}`;
+      else nextCursor = `${last.ts}:${last.id}`;
+    }
+    return { files, nextCursor, chats, senders };
+  }
   /** Validate that every file id belongs to this user in this chat and has not been attached yet. */
   validatePendingUserFiles(fileIds: unknown, chatId: string, userId: string): FileRecord[] {
     if (!Array.isArray(fileIds)) throw new Error("files must be a list of file ids");
@@ -1090,7 +1378,7 @@ export function plainExcerpt(text: string, max = 140): string {
 }
 
 export function looksSecret(text: string): boolean {
-  return /(gh[pousr]_[A-Za-z0-9]{20,}|sk-[A-Za-z0-9_-]{16,}|xox[abpr]-|AKIA[0-9A-Z]{16}|-----BEGIN [A-Z ]*PRIVATE KEY-----|\bpassword\s*[:=]\s*\S{4,})/i.test(
+  return /(gh[pousr]_[A-Za-z0-9]{20,}|sk-[A-Za-z0-9_-]{16,}|xox[abpr]-|AKIA[0-9A-Z]{16}|\b\d{6,12}:[A-Za-z0-9_-]{30,}\b|-----BEGIN [A-Z ]*PRIVATE KEY-----|\bpassword\s*[:=]\s*\S{4,})/i.test(
     text,
   );
 }

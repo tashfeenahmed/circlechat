@@ -1,13 +1,16 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Integrations (shown in Settings): connected apps, MCP servers, triggers and the tool log.
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { api, type Grant } from "../api.ts";
+import { api, type Grant, type TelegramBot, type TelegramLink, type WatchSummary } from "../api.ts";
 import { useBus, useStore } from "../store.tsx";
 import { AgentAv, Empty, Filters, Icon, Modal, Seg, Toggle, Tri, shortWhen, hhmm, dollars, type Decision } from "../ui/ui.tsx";
 import { ChatAvatar, MemberChip, argsSummary, chatTitle } from "./Chats.tsx";
 import {
   DAY_OPTIONS,
   MAX_ONE_OFF_MS,
+  WATCH_CHECK_LABEL,
+  WATCH_EVERY_LABEL,
+  WATCH_INTERVAL_OPTIONS,
   browserTimeZone,
   cronToPicker,
   describeCron,
@@ -20,6 +23,7 @@ import {
   zonedLocalToEpoch,
   type PickerState,
   type ScheduleMode,
+  type WatchInterval,
 } from "../schedule.ts";
 
 
@@ -100,8 +104,15 @@ export function slug(s: string): string {
       .slice(0, 30) || "app"
   );
 }
-function connTools(c: { app: string; name: string }): [string, string, Decision][] {
+function connTools(c: { app: string; name: string; config?: any }, catalog: CatalogApp[] = []): [string, string, Decision][] {
   if (c.app === "github") return GH_TOOLS;
+  if (c.app === "oauth") {
+    const p = catalog.find((a) => a.id === c.config?.preset);
+    if (p?.actions?.length) {
+      return p.actions.map((a) => [a.tool, a.label, a.category === "read" ? "allow" : a.category === "write" ? "ask" : "block"]);
+    }
+    return [];
+  }
   const s = slug(c.name);
   return [
     [`${s}_get`, "GET (read)", "allow"],
@@ -110,6 +121,12 @@ function connTools(c: { app: string; name: string }): [string, string, Decision]
     [`${s}_patch`, "PATCH", "ask"],
     [`${s}_delete`, "DELETE", "block"],
   ];
+}
+function formatScopes(scopes?: string[]): string {
+  if (!scopes?.length) return "";
+  return scopes
+    .map((s, i) => (i === 0 ? s : s.charAt(0).toLowerCase() + s.slice(1)))
+    .join(", ");
 }
 function PolicyEditor({ tools, value, onChange }: { tools: [string, string, Decision][]; value: Record<string, Decision>; onChange: (v: Record<string, Decision>) => void }) {
   return (
@@ -134,7 +151,7 @@ function PolicyEditor({ tools, value, onChange }: { tools: [string, string, Deci
 // ================================================================ apps
 interface Connection {
   id: string;
-  app: "github" | "http";
+  app: "github" | "http" | "oauth";
   name: string;
   identity: "agent" | "user";
   ownerUserId: string;
@@ -146,12 +163,12 @@ interface Connection {
   policies: Record<string, Decision>;
 }
 
-function AppLogo({ app, preset, size = 40 }: { app: string; preset?: string; size?: number }) {
+function AppLogo({ app, preset, size = 40, label = "" }: { app: string; preset?: string; size?: number; label?: string }) {
   const id = preset || (app === "github" ? "github" : "");
   if (id)
     return (
-      <span className="applogo img" style={{ width: size, height: size }}>
-        <img src={`/apps/${id}.svg`} alt="" width={Math.round(size * 0.55)} height={Math.round(size * 0.55)} />
+      <span className="applogo img" style={{ width: size, height: size }} title={label || undefined}>
+        <img src={`/apps/${id}.svg`} alt={label} width={Math.round(size * 0.55)} height={Math.round(size * 0.55)} />
       </span>
     );
   return (
@@ -166,18 +183,31 @@ interface CatalogApp {
   name: string;
   category: string;
   blurb: string;
+  auth?: "oauth" | "token";
+  provider?: "google" | "microsoft";
+  providerConfigured?: boolean;
+  actions?: { tool: string; label: string; category: "read" | "write" | "danger" }[];
+  scopeSummary?: string[];
   fields: { key: string; label: string; placeholder: string; hint?: string }[];
   secretLabel: string;
   secretPlaceholder: string;
   howTo: string;
   howToUrl: string;
 }
-const CATEGORY_ORDER = ["Code", "Chat", "Projects and docs", "Sales and support", "Payments and shops", "Email and texts"];
+const CATEGORY_ORDER = ["Google", "Microsoft", "Code", "Chat", "Projects and docs", "Sales and support", "Payments and shops", "Email and texts"];
+const CONNECT_ERROR_TEXT: Record<string, string> = {
+  no_refresh_token: "The provider did not return a refresh token. Please try connecting again and approve offline access.",
+  cancelled: "Connection was cancelled.",
+  state_invalid: "That connection attempt expired. Please try again.",
+  provider_disabled: "That OAuth provider is not configured.",
+  failed: "Could not finish connecting the app. Please try again.",
+};
 const GITHUB_TILE: CatalogApp = {
   id: "github",
   name: "GitHub",
   category: "Code",
   blurb: "Issues, pull requests and repos",
+  auth: "token",
   fields: [],
   secretLabel: "Token",
   secretPlaceholder: "github_pat_…",
@@ -186,7 +216,7 @@ const GITHUB_TILE: CatalogApp = {
 };
 
 export function Apps() {
-  const { fail, toast, user, me, isBuilder } = useStore();
+  const { fail, toast, user, me, isBuilder, isAdmin, go } = useStore();
   const gname = useGrantName();
   const [list, setList] = useState<Connection[]>([]);
   const [connect, setConnect] = useState<false | "github" | "http">(false);
@@ -195,6 +225,9 @@ export function Apps() {
   const [catalog, setCatalog] = useState<CatalogApp[]>([]);
   const [q, setQ] = useState("");
   const [pick, setPick] = useState<CatalogApp | null>(null);
+  const [needsSetup, setNeedsSetup] = useState<CatalogApp | null>(null);
+  const [startingApp, setStartingApp] = useState("");
+  const [banner, setBanner] = useState<{ ok: boolean; text: string } | null>(null);
   useEffect(() => {
     api
       .get("/api/apps/catalog")
@@ -212,23 +245,56 @@ export function Apps() {
   useEffect(() => {
     load();
   }, [load]);
+  useEffect(() => {
+    const qs = new URLSearchParams(location.search);
+    const errCode = qs.get("oauth_error");
+    const connectedId = qs.get("connected");
+    const reconnected = qs.get("reconnected") === "1";
+    if (errCode) {
+      setBanner({ ok: false, text: CONNECT_ERROR_TEXT[errCode] ?? CONNECT_ERROR_TEXT.failed });
+      history.replaceState(null, "", location.pathname);
+    } else if (connectedId) {
+      setBanner({ ok: true, text: reconnected ? "App reconnected. Tokens are refreshing normally again." : "App connected. Choose who can use it with Access." });
+      history.replaceState(null, "", location.pathname);
+    }
+  }, []);
   const test = async (c: Connection) => {
     try {
       const r = await api.post(`/api/connections/${c.id}/test`);
       setTests((t) => ({ ...t, [c.id]: r }));
+      load();
     } catch (e) {
       fail(e);
     }
   };
   const remove = async (c: Connection) => {
-    if (!confirm(`Remove ${c.name}? Agents lose access right away.`)) return;
+    const verb = c.app === "oauth" ? "Disconnect" : "Remove";
+    if (!confirm(`${verb} ${c.name}? Agents lose access right away.`)) return;
     try {
       await api.del(`/api/connections/${c.id}`);
-      toast("Removed");
+      toast(c.app === "oauth" ? "Disconnected" : "Removed");
       load();
     } catch (e) {
       fail(e);
     }
+  };
+  const startOAuth = async (appId: string, reconnectId?: string) => {
+    setStartingApp(reconnectId || appId);
+    try {
+      const r = await api.post<{ url: string }>("/api/connections/oauth/start", { app: appId, ...(reconnectId ? { reconnectId } : {}) });
+      location.href = r.url;
+    } catch (e) {
+      fail(e);
+      setStartingApp("");
+    }
+  };
+  const onConnectTile = (a: CatalogApp) => {
+    if (a.id === "github") return setConnect("github");
+    if (a.auth === "oauth") {
+      if (!a.providerConfigured) return setNeedsSetup(a);
+      return void startOAuth(a.id);
+    }
+    setPick(a);
   };
   return (
     <div className="page wide">
@@ -244,22 +310,49 @@ export function Apps() {
       <p className="muted" style={{ marginTop: 4 }}>
         Connect the tools your team uses. Tokens stay in this server's vault. Agents use them through the gateway and never see them.
       </p>
+      {banner && (
+        <div className={`oauth-banner ${banner.ok ? "ok" : "err"}`} role="status">
+          <Icon n={banner.ok ? "check" : "alert"} size="sm" />
+          <span className="grow">{banner.text}</span>
+          <button type="button" className="btn xs ghost" aria-label="Dismiss" onClick={() => setBanner(null)}>
+            <Icon n="x" size="sm" />
+          </button>
+        </div>
+      )}
       {list.length > 0 && <div className="sect">Connected</div>}
       <div className="col" style={{ gap: 10 }}>
         {list.map((c) => {
           const tr = tests[c.id];
-          const pol = connTools(c);
+          const pol = connTools(c, catalog);
           const asks = pol.filter(([t, , d]) => (c.policies[t] ?? d) === "ask").length;
           const blocks = pol.filter(([t, , d]) => (c.policies[t] ?? d) === "block").length;
+          const isOAuth = c.app === "oauth";
+          const needsReauth = c.status === "needs_reconnect";
+          const scopesText = isOAuth ? formatScopes(c.config.scopeSummary) : "";
+          const subtitle =
+            c.app === "github"
+              ? `GitHub${c.config.repos?.length ? ` · ${c.config.repos.join(", ")}` : ""}`
+              : isOAuth
+                ? c.config.accountEmail || (c.config.provider === "microsoft" ? "Microsoft account" : "Google account")
+                : c.config.preset
+                  ? new URL(c.config.baseUrl).host
+                  : c.config.baseUrl;
           return (
-            <div key={c.id} className="appcard">
+            <div key={c.id} className={"appcard" + (needsReauth ? " needs-reconnect" : "")}>
               <AppLogo app={c.app} preset={c.config.preset} />
-              <div className="grow">
-                <b>{c.name}</b>{" "}
-                <span className="small muted">
-                  {c.app === "github" ? `GitHub${c.config.repos?.length ? ` · ${c.config.repos.join(", ")}` : ""}` : c.config.preset ? new URL(c.config.baseUrl).host : c.config.baseUrl}
-                </span>
-                <div className="small muted">
+              <div className="grow" style={{ minWidth: 0 }}>
+                <div className="row" style={{ gap: 8, flexWrap: "wrap" }}>
+                  <b>{c.name}</b>
+                  <span className="small muted">{subtitle}</span>
+                  {needsReauth && (
+                    <span className="status blocked">
+                      <Icon n="alert" />
+                      Needs reconnecting
+                    </span>
+                  )}
+                </div>
+                {scopesText && <div className="oauth-scope-list">{scopesText}</div>}
+                <div className="small muted" style={{ marginTop: 2 }}>
                   as <b>{c.identity === "user" ? (c.ownerUserId === me.id ? "you" : (user(c.ownerUserId)?.name ?? "a person")) : "agents"}</b>
                   {c.identity === "user" ? " · only on their own requests" : ""} · {grantSummary(c.grants, gname)}
                 </div>
@@ -271,20 +364,37 @@ export function Apps() {
                 </div>
                 {tr && <div className={tr.ok ? "ok-msg" : "err-msg"} style={{ marginTop: 6 }}>{tr.detail}</div>}
               </div>
-              <div className="row" style={{ gap: 6 }}>
-                <button className="btn sm" onClick={() => test(c)}>
-                  Test
-                </button>
+              <div className="row" style={{ gap: 6, flexWrap: "wrap" }}>
+                {isOAuth && needsReauth ? (
+                  isBuilder && (
+                    <button
+                      className="btn sm primary"
+                      disabled={startingApp === c.id}
+                      onClick={() => startOAuth(c.config.preset, c.id)}
+                    >
+                      {startingApp === c.id ? "Opening…" : "Reconnect"}
+                    </button>
+                  )
+                ) : (
+                  <button className="btn sm" onClick={() => test(c)}>
+                    Test
+                  </button>
+                )}
                 {isBuilder && (
                   <button className="btn sm" onClick={() => setEditing(c)}>
                     Access
                   </button>
                 )}
-                {isBuilder && (
-                  <button className="btn sm icon ghost" aria-label="Remove" title="Remove" onClick={() => remove(c)}>
-                    <Icon n="trash" size="sm" />
-                  </button>
-                )}
+                {isBuilder &&
+                  (isOAuth ? (
+                    <button className="btn sm ghost danger" onClick={() => remove(c)}>
+                      Disconnect
+                    </button>
+                  ) : (
+                    <button className="btn sm icon ghost" aria-label="Remove" title="Remove" onClick={() => remove(c)}>
+                      <Icon n="trash" size="sm" />
+                    </button>
+                  ))}
               </div>
             </div>
           );
@@ -309,7 +419,7 @@ export function Apps() {
                 const has = list.some((c) => (a.id === "github" ? c.app === "github" : c.config.preset === a.id));
                 return (
                   <div key={a.id} className="app-tile">
-                    <AppLogo app={a.id === "github" ? "github" : "http"} preset={a.id === "github" ? undefined : a.id} size={36} />
+                    <AppLogo app={a.id === "github" ? "github" : a.auth === "oauth" ? "oauth" : "http"} preset={a.id === "github" ? undefined : a.id} size={36} />
                     <div className="grow" style={{ minWidth: 0 }}>
                       <b>{a.name}</b>
                       <div className="small muted ellip">{a.blurb}</div>
@@ -321,8 +431,8 @@ export function Apps() {
                       </span>
                     ) : (
                       isBuilder && (
-                        <button className="btn xs" onClick={() => (a.id === "github" ? setConnect("github") : setPick(a))}>
-                          Connect
+                        <button className="btn xs" disabled={startingApp === a.id} onClick={() => onConnectTile(a)}>
+                          {startingApp === a.id ? "Opening…" : "Connect"}
                         </button>
                       )
                     )}
@@ -333,6 +443,17 @@ export function Apps() {
           </div>
         );
       })}
+      {needsSetup && (
+        <OAuthSetupModal
+          app={needsSetup}
+          isAdmin={isAdmin}
+          onGoSettings={() => {
+            setNeedsSetup(null);
+            go("/settings/oauth");
+          }}
+          onClose={() => setNeedsSetup(null)}
+        />
+      )}
       {pick && (
         <PresetModal
           app={pick}
@@ -358,6 +479,7 @@ export function Apps() {
       {editing && (
         <AccessModal
           c={editing}
+          catalog={catalog}
           onClose={() => {
             setEditing(null);
             load();
@@ -365,6 +487,46 @@ export function Apps() {
         />
       )}
     </div>
+  );
+}
+
+function OAuthSetupModal({ app, isAdmin, onGoSettings, onClose }: { app: CatalogApp; isAdmin: boolean; onGoSettings: () => void; onClose: () => void }) {
+  const providerName = app.provider === "microsoft" ? "Microsoft" : "Google";
+  return (
+    <Modal
+      title={`Set up ${providerName} first`}
+      sub={`Before connecting ${app.name}, add your workspace's ${providerName} OAuth app.`}
+      icon={<AppLogo app="oauth" preset={app.id} />}
+      onClose={onClose}
+      width={500}
+      footer={
+        <>
+          <button className="btn ghost" style={{ marginLeft: "auto" }} onClick={onClose}>
+            Close
+          </button>
+          {isAdmin && (
+            <button className="btn primary" onClick={onGoSettings}>
+              Open Sign-in and app connections
+              <Icon n="arrow" size="sm" />
+            </button>
+          )}
+        </>
+      }
+    >
+      <div className="form">
+        <div className="oauth-info-box">
+          Every CircleChat workspace uses its own {providerName} OAuth app so tokens stay under your team's control.
+          {isAdmin
+            ? ` Add your ${providerName} client ID and client secret in Settings, Sign-in and app connections, then come back here to connect ${app.name}.`
+            : ` Ask a workspace admin to add your team's ${providerName} client ID and client secret in Settings, Sign-in and app connections.`}
+        </div>
+        {app.scopeSummary && app.scopeSummary.length > 0 && (
+          <div className="small muted">
+            Permissions {app.name} will ask for: {formatScopes(app.scopeSummary)}.
+          </div>
+        )}
+      </div>
+    </Modal>
   );
 }
 
@@ -588,16 +750,16 @@ function ConnectModal({ initial = "github", onClose, onCreated }: { initial?: "g
   );
 }
 
-function AccessModal({ c, onClose }: { c: Connection; onClose: () => void }) {
+function AccessModal({ c, catalog, onClose }: { c: Connection; catalog: CatalogApp[]; onClose: () => void }) {
   const { fail, toast } = useStore();
   const [grants, setGrants] = useState<Grant[]>(c.grants);
   const [pol, setPol] = useState<Record<string, Decision>>(c.policies);
   const [busy, setBusy] = useState(false);
+  const tools = connTools(c, catalog);
   const save = async () => {
     setBusy(true);
     try {
       await api.put(`/api/connections/${c.id}/grants`, { grants });
-      const tools = connTools(c);
       await api.put(`/api/connections/${c.id}/policies`, { policies: Object.fromEntries(tools.map(([t, , d]) => [t, pol[t] ?? d])) });
       toast("Access saved");
       onClose();
@@ -611,7 +773,7 @@ function AccessModal({ c, onClose }: { c: Connection; onClose: () => void }) {
     <Modal
       title={`${c.name}: access`}
       sub="Step 2 of 2 · New connections are off everywhere until you choose"
-      icon={<AppLogo app={c.app} />}
+      icon={<AppLogo app={c.app} preset={c.config?.preset} />}
       onClose={onClose}
       width={640}
       footer={
@@ -631,7 +793,7 @@ function AccessModal({ c, onClose }: { c: Connection; onClose: () => void }) {
       <label className="label" style={{ marginTop: 20 }}>
         What agents may do
       </label>
-      <PolicyEditor tools={connTools(c)} value={pol} onChange={setPol} />
+      <PolicyEditor tools={tools} value={pol} onChange={setPol} />
     </Modal>
   );
 }
@@ -966,6 +1128,7 @@ interface Trigger {
   createdByType: "user" | "agent";
   createdById: string;
   requestedBy: string;
+  watch?: WatchSummary | null;
   scheduleText?: string;
   nextRunAt?: number | null;
   filter: Record<string, any>;
@@ -977,11 +1140,29 @@ interface Trigger {
   runs: { id: string; status: string; summary: string; error?: string; ts: number }[];
 }
 
+function relativeTime(ts: number): string {
+  if (!ts) return "";
+  const s = Math.max(0, Math.round((Date.now() - ts) / 1000));
+  if (s < 60) return "just now";
+  if (s < 3600) {
+    const m = Math.round(s / 60);
+    return `${m} ${m === 1 ? "minute" : "minutes"} ago`;
+  }
+  if (s < 86400) {
+    const h = Math.round(s / 3600);
+    return `${h} ${h === 1 ? "hour" : "hours"} ago`;
+  }
+  const d = Math.round(s / 86400);
+  return `${d} ${d === 1 ? "day" : "days"} ago`;
+}
+
 export function Triggers({ id }: { id?: string }) {
   const { fail, go, agent, chat, toast, isBuilder } = useStore();
   const [list, setList] = useState<Trigger[]>([]);
   const [runs, setRuns] = useState<Trigger["runs"]>([]);
   const [modal, setModal] = useState<null | "new" | Trigger>(null);
+  const [checkingId, setCheckingId] = useState("");
+  const [checkMsg, setCheckMsg] = useState<Record<string, { ok: boolean; text: string }>>({});
   const load = useCallback(
     () =>
       api
@@ -1018,6 +1199,26 @@ export function Triggers({ id }: { id?: string }) {
       fail(e);
     }
   };
+  const checkNow = async (t: Trigger) => {
+    if (checkingId) return;
+    setCheckingId(t.id);
+    setCheckMsg((m) => ({ ...m, [t.id]: { ok: true, text: "Checking..." } }));
+    try {
+      const r = await api.post<{ result: { status: string; error?: string }; trigger?: Trigger }>(`/api/triggers/${t.id}/check`);
+      const st = r.result?.status;
+      if (st === "changed") setCheckMsg((m) => ({ ...m, [t.id]: { ok: true, text: "Changed" } }));
+      else if (st === "baseline") setCheckMsg((m) => ({ ...m, [t.id]: { ok: true, text: "No change (baseline saved)" } }));
+      else if (st === "unchanged") setCheckMsg((m) => ({ ...m, [t.id]: { ok: true, text: "No change" } }));
+      else setCheckMsg((m) => ({ ...m, [t.id]: { ok: false, text: r.result?.error || "Check failed" } }));
+      load();
+      loadRuns();
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : String(e);
+      setCheckMsg((m) => ({ ...m, [t.id]: { ok: false, text: msg } }));
+    } finally {
+      setCheckingId("");
+    }
+  };
   const replay = async (rid: string) => {
     try {
       await api.post(`/api/trigger-runs/${rid}/replay`);
@@ -1039,11 +1240,27 @@ export function Triggers({ id }: { id?: string }) {
   };
   const hookUrl = (t: Trigger) => `${location.origin}/hooks/${t.id}`;
   const scheduleLine = (t: Trigger) => {
+    if (t.watch) {
+      const parts = [t.watch.host, WATCH_EVERY_LABEL[t.watch.every] ?? "Every hour"];
+      parts.push(t.watch.lastChangedAt ? `Changed ${relativeTime(t.watch.lastChangedAt)}` : "Not changed yet");
+      return parts.join(" · ");
+    }
     const words = t.scheduleText || (t.schedule ? describeCron(t.schedule, t.tz) : "Schedule");
     const parts = [words];
     if (t.enabled && !t.runAt && t.nextRunAt) parts.push(`Next run: ${formatInZone(t.nextRunAt, t.tz)}`);
     if (!t.runAt && t.untilTs > 0 && t.pausedReason !== "ended") parts.push(`Ends ${formatDateInZone(t.untilTs, t.tz)}`);
     return parts.join(". ");
+  };
+  const runStatusLabel = (status: string) => {
+    if (status === "unchanged") return "No change";
+    if (status === "baseline") return "Baseline";
+    return cap(status);
+  };
+  const runStatusCls = (status: string) => {
+    if (status === "delivered") return "done";
+    if (status === "skipped") return "sleeping";
+    if (status === "unchanged" || status === "baseline") return "off";
+    return "blocked";
   };
   return (
     <div className="page wide">
@@ -1057,7 +1274,7 @@ export function Triggers({ id }: { id?: string }) {
         )}
       </div>
       <p className="muted" style={{ marginTop: 4 }}>
-        Things outside CircleChat can wake an agent: webhooks and schedules.
+        Things outside CircleChat can wake an agent: webhooks, schedules and page watches.
       </p>
       <div className="col" style={{ gap: 10, marginTop: 20 }}>
         {list.length === 0 && (
@@ -1068,6 +1285,7 @@ export function Triggers({ id }: { id?: string }) {
         {list.map((t) => {
           const c = chat(t.chatId);
           const failedPause = !t.enabled && t.pausedReason === "failures";
+          const isWatch = !!t.watch;
           return (
             <div
               key={t.id}
@@ -1076,13 +1294,27 @@ export function Triggers({ id }: { id?: string }) {
               onClick={() => go(`/settings/triggers/${t.id}`)}
             >
               <span className="ic" style={{ width: 40, height: 40, borderRadius: 12, background: failedPause ? "rgba(211,58,66,.12)" : "var(--bg)", color: failedPause ? "var(--blocked)" : undefined, display: "grid", placeItems: "center", flex: "none" }}>
-                <Icon n={failedPause ? "alert" : t.kind === "schedule" ? "calendar" : "zap"} />
+                <Icon n={isWatch ? "globe" : failedPause ? "alert" : t.kind === "schedule" ? "calendar" : "zap"} />
               </span>
               <div className="grow" style={{ minWidth: 0 }}>
                 <div className="row" style={{ gap: 8, flexWrap: "wrap" }}>
                   <b>{t.name}</b>
-                  {failedPause && <span className="status blocked">Paused after 5 failed runs</span>}
-                  {!t.enabled && t.pausedReason === "ended" && <span className="status off">Ended</span>}
+                  {isWatch ? (
+                    t.enabled ? (
+                      <span className="status done">On</span>
+                    ) : t.pausedReason === "ended" ? (
+                      <span className="status off">Ended</span>
+                    ) : t.pausedReason === "failures" ? (
+                      <span className="status blocked">Paused</span>
+                    ) : (
+                      <span className="status off">Paused</span>
+                    )
+                  ) : (
+                    <>
+                      {failedPause && <span className="status blocked">Paused after 5 failed runs</span>}
+                      {!t.enabled && t.pausedReason === "ended" && <span className="status off">Ended</span>}
+                    </>
+                  )}
                   <span className="small muted">
                     {c ? chatTitle(c, agent) : "a chat"} · <b>{agent(t.agentId)?.name ?? "agent"}</b>
                   </span>
@@ -1090,6 +1322,11 @@ export function Triggers({ id }: { id?: string }) {
                 <div className="small muted ellip trg-sub" style={{ marginTop: 2 }}>
                   {t.kind === "schedule" ? scheduleLine(t) : `Webhook · "${t.prompt}"`}
                 </div>
+                {isWatch && t.watch?.lastError && (
+                  <div className="err-msg ellip" style={{ marginTop: 2 }}>
+                    {t.watch.lastError}
+                  </div>
+                )}
                 {t.createdByType === "agent" && (
                   <div className="small muted" style={{ marginTop: 2 }}>
                     Made by {agent(t.createdById || t.agentId)?.name ?? "agent"} in {c ? chatTitle(c, agent) : "a chat"}
@@ -1097,7 +1334,7 @@ export function Triggers({ id }: { id?: string }) {
                 )}
               </div>
               <div className="row trg-right" style={{ gap: 10 }}>
-                {(t.runs.length > 0 || t.kind === "webhook") && (
+                {!isWatch && (t.runs.length > 0 || t.kind === "webhook") && (
                   <span className="small muted trg-last">{t.runs.length ? `last ${shortWhen(t.runs[0].ts)}` : "never run"}</span>
                 )}
                 {failedPause && isBuilder ? (
@@ -1128,8 +1365,8 @@ export function Triggers({ id }: { id?: string }) {
               <div className="grow">
                 <b>Paused after 5 failed runs</b>
                 <div className="small">
-                  {runs.find((r) => r.status === "failed" && r.error)?.error
-                    ? `Last error: ${runs.find((r) => r.status === "failed" && r.error)?.error}.`
+                  {sel.watch?.lastError || runs.find((r) => r.status === "failed" && r.error)?.error
+                    ? `Last error: ${sel.watch?.lastError || runs.find((r) => r.status === "failed" && r.error)?.error}.`
                     : "Fix the problem and resume when ready."}
                 </div>
               </div>
@@ -1155,6 +1392,39 @@ export function Triggers({ id }: { id?: string }) {
                 </button>
               )}
             </div>
+          )}
+          {sel.watch && (
+            <>
+              <div className="sect">Watched page</div>
+              <div className="watch-detail-card">
+                <div className="row" style={{ gap: 10, flexWrap: "wrap" }}>
+                  <code style={{ flex: 1, overflowWrap: "anywhere", minWidth: 0 }}>{sel.watch.url}</code>
+                  {isBuilder && (
+                    <button className="btn sm" disabled={checkingId === sel.id} onClick={() => void checkNow(sel)}>
+                      <Icon n="refresh" size="sm" />
+                      {checkingId === sel.id ? "Checking..." : "Check now"}
+                    </button>
+                  )}
+                </div>
+                <div className="small muted" style={{ marginTop: 8 }}>
+                  {WATCH_CHECK_LABEL[sel.watch.every] ?? "Checks every hour"} · Last checked:{" "}
+                  {sel.watch.lastCheckedAt ? relativeTime(sel.watch.lastCheckedAt) : "not yet"} · Last changed:{" "}
+                  {sel.watch.lastChangedAt ? relativeTime(sel.watch.lastChangedAt) : "not yet"}
+                  {sel.watch.ignoreNumbers ? " · Ignoring numbers" : ""}
+                </div>
+                {(sel.watch.after || sel.watch.before) && (
+                  <div className="small muted" style={{ marginTop: 4 }}>
+                    Watching part{sel.watch.after ? ` after "${sel.watch.after}"` : ""}
+                    {sel.watch.before ? ` before "${sel.watch.before}"` : ""}
+                  </div>
+                )}
+                {checkMsg[sel.id] && (
+                  <div className={"watch-check-res " + (checkMsg[sel.id].ok ? "ok-msg" : "err-msg")} role="status">
+                    {checkMsg[sel.id].text}
+                  </div>
+                )}
+              </div>
+            </>
           )}
           {sel.kind === "webhook" && (
             <>
@@ -1199,16 +1469,18 @@ export function Triggers({ id }: { id?: string }) {
             {runs.length === 0 && <div className="it small muted">No runs yet.</div>}
             {runs.map((r) => (
               <div key={r.id} className="it" style={{ padding: "10px 14px" }}>
-                <span className={`status ${r.status === "delivered" ? "done" : r.status === "skipped" ? "sleeping" : "blocked"}`}>{cap(r.status)}</span>
+                <span className={`status ${runStatusCls(r.status)}`}>{runStatusLabel(r.status)}</span>
                 <div className="grow" style={{ minWidth: 0 }}>
                   <div className="ellip">{r.status === "failed" && r.error ? r.error : r.summary || "-"}</div>
                   {r.status === "failed" && r.error && r.summary && r.summary !== r.error && <div className="small muted ellip">{r.summary}</div>}
                 </div>
                 <AgentAv a={agent(sel.agentId)} size={28} dot={false} />
                 <span className="small muted num">{shortWhen(r.ts)}</span>
-                <button className="btn sm ghost" onClick={() => replay(r.id)}>
-                  Replay
-                </button>
+                {!sel.watch && (
+                  <button className="btn sm ghost" onClick={() => replay(r.id)}>
+                    Replay
+                  </button>
+                )}
               </div>
             ))}
           </div>
@@ -1336,11 +1608,12 @@ function TimeZonePicker({ value, onChange }: { value: string; onChange: (tz: str
 
 function TriggerModal({ existing, onClose, onDone }: { existing: Trigger | null; onClose: () => void; onDone: (id: string) => void }) {
   const { chats, agent, fail } = useStore();
-  const isExistingOnce = !!existing?.runAt;
+  const isExistingWatch = !!existing?.watch;
+  const isExistingOnce = !!existing?.runAt && !isExistingWatch;
   const initialCron = existing?.schedule || "0 8 * * 1-5";
   const initialTz = existing ? existing.tz : browserTimeZone();
   const [f, setF] = useState({
-    kind: (existing?.kind ?? "webhook") as "webhook" | "schedule",
+    kind: (isExistingWatch ? "watch" : existing?.kind ?? "webhook") as "webhook" | "schedule" | "watch",
     name: existing?.name ?? "",
     chatId: existing?.chatId ?? "",
     agentId: existing?.agentId ?? "",
@@ -1350,6 +1623,11 @@ function TriggerModal({ existing, onClose, onDone }: { existing: Trigger | null;
     tz: initialTz,
     onceLocal: existing?.runAt ? epochToZonedLocal(existing.runAt, existing.tz) : "",
     endsLocal: existing?.untilTs ? epochToZonedLocal(existing.untilTs, existing.tz) : "",
+    watchUrl: existing?.watch?.url ?? "",
+    watchEvery: (existing?.watch?.every ?? "1h") as WatchInterval,
+    watchAfter: existing?.watch?.after ?? "",
+    watchBefore: existing?.watch?.before ?? "",
+    watchIgnoreNumbers: !!existing?.watch?.ignoreNumbers,
   });
   const [picker, setPicker] = useState<PickerState>(() => (isExistingOnce ? { ...cronToPicker("0 8 * * 1-5"), mode: "once" } : cronToPicker(initialCron)));
   const [busy, setBusy] = useState(false);
@@ -1393,11 +1671,25 @@ function TriggerModal({ existing, onClose, onDone }: { existing: Trigger | null;
     }
   }, [f.kind, isOnce, onceTs, cronExpr, f.tz, untilTs]);
 
+  const watchUrlErr = useMemo(() => {
+    if (f.kind !== "watch") return "";
+    const raw = f.watchUrl.trim();
+    if (!raw) return "";
+    try {
+      const u = new URL(raw);
+      if (u.protocol !== "http:" && u.protocol !== "https:") return "Use an http or https web address";
+      if (u.username || u.password) return "Web addresses cannot include a username or password";
+      return "";
+    } catch {
+      return "Enter a full web address starting with https://";
+    }
+  }, [f.kind, f.watchUrl]);
+
   const c = chats.find((x) => x.id === f.chatId);
   const chatAgents = (c?.members ?? []).filter((m) => m.type === "agent");
   let filterErr = "";
   let filter: any = {};
-  if (f.filter.trim())
+  if (f.kind === "webhook" && f.filter.trim())
     try {
       filter = JSON.parse(f.filter);
       if (typeof filter !== "object" || Array.isArray(filter)) filterErr = "The filter must be a JSON object";
@@ -1415,18 +1707,29 @@ function TriggerModal({ existing, onClose, onDone }: { existing: Trigger | null;
     setBusy(true);
     try {
       const payload: any = {
-        kind: f.kind,
+        kind: f.kind === "watch" ? "schedule" : f.kind,
         name: f.name,
         chatId: f.chatId,
         agentId: f.agentId,
         prompt: f.prompt,
-        filter,
-        schedule: f.kind === "schedule" && !isOnce ? cronExpr : "",
-        runAt: f.kind === "schedule" && isOnce ? onceTs : 0,
-        tz: f.kind === "schedule" ? f.tz : "",
-        untilTs: f.kind === "schedule" && !isOnce ? (Number.isFinite(untilTs) ? untilTs : 0) : 0,
+        filter: f.kind === "webhook" ? filter : {},
       };
-      if (f.kind === "webhook" && (!existing || f.secret)) payload.secret = f.secret;
+      if (f.kind === "watch") {
+        payload.watch = {
+          url: f.watchUrl.trim(),
+          every: f.watchEvery,
+          after: f.watchAfter.trim(),
+          before: f.watchBefore.trim(),
+          ignoreNumbers: f.watchIgnoreNumbers,
+        };
+      } else if (f.kind === "schedule") {
+        payload.schedule = !isOnce ? cronExpr : "";
+        payload.runAt = isOnce ? onceTs : 0;
+        payload.tz = f.tz;
+        payload.untilTs = !isOnce ? (Number.isFinite(untilTs) ? untilTs : 0) : 0;
+      } else if (!existing || f.secret) {
+        payload.secret = f.secret;
+      }
       const r = existing ? await api.patch(`/api/triggers/${existing.id}`, payload) : await api.post("/api/triggers", payload);
       onDone(r.trigger.id);
     } catch (e) {
@@ -1436,7 +1739,15 @@ function TriggerModal({ existing, onClose, onDone }: { existing: Trigger | null;
     }
   };
 
-  const canSave = !busy && !!f.name.trim() && !!f.chatId && !!f.agentId && !!f.prompt.trim() && !filterErr && (f.kind !== "schedule" || schedulePreview.ok);
+  const canSave =
+    !busy &&
+    !!f.name.trim() &&
+    !!f.chatId &&
+    !!f.agentId &&
+    !!f.prompt.trim() &&
+    !filterErr &&
+    (f.kind !== "schedule" || schedulePreview.ok) &&
+    (f.kind !== "watch" || (!!f.watchUrl.trim() && !watchUrlErr));
   return (
     <Modal
       title={existing ? `Edit "${existing.name}"` : "New trigger"}
@@ -1459,14 +1770,52 @@ function TriggerModal({ existing, onClose, onDone }: { existing: Trigger | null;
             options={[
               ["webhook", "Webhook"],
               ["schedule", "Schedule"],
+              ["watch", "When a page changes"],
             ]}
             onChange={(v) => set({ kind: v })}
           />
         )}
-        <div>
-          <label className="label">Name</label>
-          <input className="input sm" value={f.name} onChange={(e) => set({ name: e.target.value })} placeholder={f.kind === "webhook" ? "New GitHub issue" : "Morning brief"} autoFocus />
-        </div>
+        {f.kind === "watch" ? (
+          <div className="field-row">
+            <div>
+              <label className="label">Name</label>
+              <input
+                className="input sm"
+                value={f.name}
+                onChange={(e) => set({ name: e.target.value })}
+                placeholder="Pricing page"
+                autoFocus
+              />
+            </div>
+            <div>
+              <label className="label" htmlFor="watch-every">How often</label>
+              <select
+                id="watch-every"
+                className="input sm"
+                aria-label="How often"
+                value={f.watchEvery}
+                onChange={(e) => set({ watchEvery: e.target.value as WatchInterval })}
+              >
+                {WATCH_INTERVAL_OPTIONS.map(([val, label]) => (
+                  <option key={val} value={val}>
+                    {label}
+                  </option>
+                ))}
+              </select>
+            </div>
+          </div>
+        ) : (
+          <div>
+            <label className="label">Name</label>
+            <input
+              className="input sm"
+              value={f.name}
+              onChange={(e) => set({ name: e.target.value })}
+              placeholder={f.kind === "webhook" ? "New GitHub issue" : "Morning brief"}
+              autoFocus
+            />
+          </div>
+        )}
         <div className="field-row">
           <div>
             <label className="label">Chat</label>
@@ -1493,7 +1842,60 @@ function TriggerModal({ existing, onClose, onDone }: { existing: Trigger | null;
             </select>
           </div>
         </div>
-        {f.kind === "schedule" ? (
+        {f.kind === "watch" ? (
+          <>
+            <div>
+              <label className="label" htmlFor="watch-url">Web address</label>
+              <input
+                id="watch-url"
+                className="input sm mono"
+                type="url"
+                aria-label="Web address"
+                value={f.watchUrl}
+                onChange={(e) => set({ watchUrl: e.target.value })}
+                placeholder="https://example.com/pricing"
+              />
+              {watchUrlErr && <div className="err-msg" style={{ marginTop: 4 }}>{watchUrlErr}</div>}
+            </div>
+            <div className="field-row">
+              <div>
+                <label className="label" htmlFor="watch-after">Only watch the part after (optional)</label>
+                <input
+                  id="watch-after"
+                  className="input sm"
+                  aria-label="Only watch the part after"
+                  value={f.watchAfter}
+                  onChange={(e) => set({ watchAfter: e.target.value })}
+                  placeholder="Pricing"
+                  maxLength={200}
+                />
+              </div>
+              <div>
+                <label className="label" htmlFor="watch-before">and before (optional)</label>
+                <input
+                  id="watch-before"
+                  className="input sm"
+                  aria-label="and before"
+                  value={f.watchBefore}
+                  onChange={(e) => set({ watchBefore: e.target.value })}
+                  placeholder="FAQ"
+                  maxLength={200}
+                />
+              </div>
+            </div>
+            <div>
+              <label className="check-row">
+                <input
+                  type="checkbox"
+                  checked={f.watchIgnoreNumbers}
+                  onChange={(e) => set({ watchIgnoreNumbers: e.target.checked })}
+                />
+                Ignore numbers
+              </label>
+              <div className="hint" style={{ marginTop: 2 }}>Skip changes that are only digits, such as counters or times.</div>
+            </div>
+          </>
+        ) : f.kind === "schedule" ? (
           <>
             <div className="field-row">
               <div>
@@ -1648,7 +2050,19 @@ function TriggerModal({ existing, onClose, onDone }: { existing: Trigger | null;
         )}
         <div>
           <label className="label">What to tell the agent</label>
-          <textarea className="input" style={{ minHeight: 70 }} value={f.prompt} onChange={(e) => set({ prompt: e.target.value })} placeholder={f.kind === "webhook" ? "Look into {{issue.title}} ({{issue.html_url}}) and propose a fix" : "Send the morning brief"} />
+          <textarea
+            className="input"
+            style={{ minHeight: 70 }}
+            value={f.prompt}
+            onChange={(e) => set({ prompt: e.target.value })}
+            placeholder={
+              f.kind === "webhook"
+                ? "Look into {{issue.title}} ({{issue.html_url}}) and propose a fix"
+                : f.kind === "watch"
+                  ? "Tell me what changed in one short message"
+                  : "Send the morning brief"
+            }
+          />
           {f.kind === "webhook" && <div className="hint">Use {"{{path.to.field}}"} to pull values from the webhook body.</div>}
         </div>
       </div>
@@ -1792,5 +2206,548 @@ export function ToolLog() {
         </Modal>
       )}
     </div>
+  );
+}
+
+// ================================================================ chat apps (Telegram + Slack)
+interface SlackBridgeItem {
+  id: string;
+  kind: string;
+  chatId: string;
+  channel: string;
+  enabled: number;
+  status: string;
+  error: string;
+}
+
+function telegramStatusMeta(status: TelegramBot["status"]): { cls: string; label: string } {
+  if (status === "connected") return { cls: "done", label: "Connected" };
+  if (status === "rejected") return { cls: "blocked", label: "Token rejected" };
+  if (status === "unreachable") return { cls: "waiting", label: "Not reachable" };
+  if (status === "connecting") return { cls: "working", label: "Connecting" };
+  return { cls: "off", label: "Stopped" };
+}
+
+function TelegramBadge() {
+  return (
+    <span className="applogo" style={{ background: "#229ED9" }} aria-hidden="true">
+      <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="#fff" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+        <path d="M21 5 2 12.5l7 2.2L19 7l-7.2 9.4V21l3.6-3.2L19 20z" />
+      </svg>
+    </span>
+  );
+}
+
+export function ChatApps() {
+  const { chats, agent, chat, isAdmin, isBuilder, fail, toast, go } = useStore();
+  const [bots, setBots] = useState<TelegramBot[]>([]);
+  const [slackList, setSlackList] = useState<SlackBridgeItem[]>([]);
+  const [addingTg, setAddingTg] = useState(false);
+  const [linkingBot, setLinkingBot] = useState<TelegramBot | null>(null);
+  const [addingSlack, setAddingSlack] = useState(false);
+  const [slackForm, setSlackForm] = useState({ chatId: "", channel: "", botToken: "", appToken: "" });
+  const [busySlack, setBusySlack] = useState(false);
+
+  const loadTelegram = useCallback(() => {
+    api
+      .get<{ bots: TelegramBot[] }>("/api/telegram/bots")
+      .then((r) => setBots(r.bots))
+      .catch(fail);
+  }, [fail]);
+
+  const loadSlack = useCallback(() => {
+    if (!isAdmin) return Promise.resolve();
+    return api
+      .get<{ bridges: SlackBridgeItem[] }>("/api/bridges")
+      .then((r) => setSlackList(r.bridges))
+      .catch(fail);
+  }, [fail, isAdmin]);
+
+  useEffect(() => {
+    loadTelegram();
+    loadSlack();
+  }, [loadTelegram, loadSlack]);
+
+  const tgConnecting = bots.some((b) => b.status === "connecting");
+  useEffect(() => {
+    if (!tgConnecting) return;
+    const t = window.setInterval(loadTelegram, 1500);
+    return () => clearInterval(t);
+  }, [tgConnecting, loadTelegram]);
+
+  useBus((e) => {
+    if (e.type === "telegram_link") loadTelegram();
+  });
+
+  const unlinkTg = async (link: TelegramLink) => {
+    if (!confirm(`Unlink "${link.telegramTitle}"? Messages will stop flowing both ways.`)) return;
+    try {
+      await api.del(`/api/telegram/links/${link.id}`);
+      toast("Unlinked");
+      loadTelegram();
+    } catch (e) {
+      fail(e);
+    }
+  };
+
+  const removeBot = async (b: TelegramBot) => {
+    if (!confirm(`Remove ${b.name}${b.username ? ` (@${b.username})` : ""}? All linked chats will stop syncing.`)) return;
+    try {
+      await api.del(`/api/telegram/bots/${b.id}`);
+      toast("Bot removed");
+      loadTelegram();
+    } catch (e) {
+      fail(e);
+    }
+  };
+
+  const addSlack = async () => {
+    setBusySlack(true);
+    try {
+      const r = await api.post("/api/bridges", slackForm);
+      if (r.started) toast("Bridge is running");
+      else toast(`Saved, but it didn't start: ${r.error}`, true);
+      setAddingSlack(false);
+      setSlackForm({ chatId: "", channel: "", botToken: "", appToken: "" });
+      loadSlack();
+    } catch (e) {
+      fail(e);
+    } finally {
+      setBusySlack(false);
+    }
+  };
+
+  const removeSlack = async (b: SlackBridgeItem) => {
+    if (!confirm(`Remove Slack bridge for ${b.channel}?`)) return;
+    try {
+      await api.del(`/api/bridges/${b.id}`);
+      toast("Bridge removed");
+      loadSlack();
+    } catch (e) {
+      fail(e);
+    }
+  };
+
+  return (
+    <div className="page wide">
+      <h2 className="h2">Chat apps</h2>
+      <p className="muted" style={{ marginTop: 4 }}>
+        Talk to your agents and chats from Telegram or Slack. Tokens stay encrypted in the vault.
+      </p>
+
+      <div className="row" style={{ marginTop: 22 }}>
+        <div className="sect" style={{ margin: 0 }}>
+          Telegram
+        </div>
+        {isBuilder && (
+          <button className="btn primary sm" style={{ marginLeft: "auto" }} disabled={bots.length >= 3} onClick={() => setAddingTg(true)}>
+            <Icon n="plus" size="sm" />
+            Add bot
+          </button>
+        )}
+      </div>
+
+      <div className="col" style={{ gap: 12, marginTop: 10 }}>
+        {bots.length === 0 && (
+          <div className="chatapp-card">
+            <Empty icon="chat">No Telegram bots yet. Add a BotFather token to link chats.</Empty>
+          </div>
+        )}
+        {bots.map((b) => {
+          const st = telegramStatusMeta(b.status);
+          return (
+            <div key={b.id} className="chatapp-card">
+              <div className="chatapp-head">
+                <TelegramBadge />
+                <div className="grow" style={{ minWidth: 0 }}>
+                  <div className="row" style={{ gap: 8, flexWrap: "wrap" }}>
+                    <b style={{ fontWeight: 600 }}>{b.name}</b>
+                    {b.username && <span className="small muted">@{b.username}</span>}
+                    <span className={`status ${st.cls}`}>{st.label}</span>
+                  </div>
+                  {b.error && <div className="err-msg" style={{ marginTop: 4 }}>{b.error}</div>}
+                </div>
+                {isBuilder && (
+                  <div className="row chatapp-actions" style={{ gap: 6 }}>
+                    <button className="btn sm" disabled={b.linkCount >= 20} onClick={() => setLinkingBot(b)}>
+                      <Icon n="link" size="sm" />
+                      Link a chat
+                    </button>
+                    <button className="btn sm ghost danger" onClick={() => removeBot(b)}>
+                      Remove bot
+                    </button>
+                  </div>
+                )}
+              </div>
+
+              <div className="chatapp-links">
+                {b.links.length === 0 ? (
+                  <div className="chatapp-link-empty small muted">No linked chats yet. Click Link a chat to get a one-time code.</div>
+                ) : (
+                  b.links.map((l) => {
+                    const c = chat(l.chatId);
+                    return (
+                      <div key={l.id} className="chatapp-link-row">
+                        <div className="grow" style={{ minWidth: 0 }}>
+                          <div className="row" style={{ gap: 8, flexWrap: "wrap" }}>
+                            <span className="linkish" onClick={() => go(`/chats/${l.chatId}`)}>
+                              {c ? chatTitle(c, agent) : "Chat"}
+                            </span>
+                            <Icon n="handoff" size="sm" className="muted" />
+                            <b style={{ fontWeight: 500 }}>{l.telegramTitle}</b>
+                            <span className="tag-agent">{l.telegramType === "private" ? "Direct" : "Group"}</span>
+                          </div>
+                        </div>
+                        {isBuilder && (
+                          <button className="btn sm ghost" onClick={() => unlinkTg(l)}>
+                            Unlink
+                          </button>
+                        )}
+                      </div>
+                    );
+                  })
+                )}
+              </div>
+            </div>
+          );
+        })}
+      </div>
+
+      <div className="row" style={{ marginTop: 28 }}>
+        <div className="sect" style={{ margin: 0 }}>
+          Slack
+        </div>
+        {isAdmin && (
+          <button className="btn sm" style={{ marginLeft: "auto" }} onClick={() => setAddingSlack(true)}>
+            <Icon n="plus" size="sm" />
+            Add a bridge
+          </button>
+        )}
+      </div>
+      <div className="chatapp-card" style={{ marginTop: 10 }}>
+        {!isAdmin ? (
+          <div className="small muted">Only admins can view or manage Slack bridges.</div>
+        ) : slackList.length === 0 ? (
+          <Empty icon="link">No Slack bridges yet. Mirror a chat and a Slack channel over Socket Mode.</Empty>
+        ) : (
+          <div className="col" style={{ gap: 8 }}>
+            {slackList.map((b) => {
+              const c = chat(b.chatId);
+              return (
+                <div key={b.id} className="chatapp-link-row">
+                  <AppLogo app="http" preset="slack" size={40} label="Slack" />
+                  <div className="grow" style={{ minWidth: 0 }}>
+                    <div className="row" style={{ gap: 8, flexWrap: "wrap" }}>
+                      <span>{c ? chatTitle(c, agent) : "A chat"}</span>
+                      <Icon n="handoff" size="sm" className="muted" />
+                      <code>{b.channel}</code>
+                    </div>
+                    {b.error && <div className="err-msg">{b.error}</div>}
+                  </div>
+                  <span className={`status ${b.status === "running" || b.status === "connected" ? "done" : b.status === "error" ? "blocked" : "sleeping"}`}>
+                    {b.status === "connected" ? "Connected" : b.status}
+                  </span>
+                  <button className="btn sm ghost danger" aria-label="Remove Slack bridge" onClick={() => removeSlack(b)}>
+                    Remove
+                  </button>
+                </div>
+              );
+            })}
+          </div>
+        )}
+      </div>
+
+      {addingTg && (
+        <AddTelegramBotModal
+          onClose={() => setAddingTg(false)}
+          onAdded={() => {
+            setAddingTg(false);
+            loadTelegram();
+          }}
+        />
+      )}
+
+      {linkingBot && (
+        <TelegramLinkModal
+          bot={linkingBot}
+          onClose={() => {
+            setLinkingBot(null);
+            loadTelegram();
+          }}
+        />
+      )}
+
+      {addingSlack && (
+        <Modal
+          title="Add a Slack bridge"
+          onClose={() => setAddingSlack(false)}
+          icon={<AppLogo app="http" preset="slack" label="Slack" />}
+          footer={
+            <>
+              <button className="btn ghost" style={{ marginLeft: "auto" }} onClick={() => setAddingSlack(false)}>
+                Cancel
+              </button>
+              <button className="btn primary" disabled={busySlack || !slackForm.chatId || !slackForm.channel || !slackForm.botToken || !slackForm.appToken} onClick={addSlack}>
+                Connect
+              </button>
+            </>
+          }
+        >
+          <div className="form">
+            <div>
+              <label className="label">Chat</label>
+              <select className="input sm" value={slackForm.chatId} onChange={(e) => setSlackForm({ ...slackForm, chatId: e.target.value })}>
+                <option value="">Pick a chat</option>
+                {chats
+                  .filter((c) => c.kind !== "agents")
+                  .map((c) => (
+                    <option key={c.id} value={c.id}>
+                      {chatTitle(c, agent)}
+                    </option>
+                  ))}
+              </select>
+            </div>
+            <div>
+              <label className="label">Slack channel ID</label>
+              <input className="input sm mono" value={slackForm.channel} onChange={(e) => setSlackForm({ ...slackForm, channel: e.target.value })} placeholder="C0123456789" />
+            </div>
+            <div>
+              <label className="label">Bot token</label>
+              <input className="input sm mono" type="password" value={slackForm.botToken} onChange={(e) => setSlackForm({ ...slackForm, botToken: e.target.value })} placeholder="xoxb-..." autoComplete="off" />
+            </div>
+            <div>
+              <label className="label">App token</label>
+              <input className="input sm mono" type="password" value={slackForm.appToken} onChange={(e) => setSlackForm({ ...slackForm, appToken: e.target.value })} placeholder="xapp-..." autoComplete="off" />
+              <div className="hint">Both tokens go into the vault.</div>
+            </div>
+          </div>
+        </Modal>
+      )}
+    </div>
+  );
+}
+
+function AddTelegramBotModal({ onClose, onAdded }: { onClose: () => void; onAdded: () => void }) {
+  const { toast } = useStore();
+  const [token, setToken] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [err, setErr] = useState("");
+
+  const submit = async () => {
+    if (!token.trim() || busy) return;
+    setBusy(true);
+    setErr("");
+    try {
+      const r = await api.post<{ bot: TelegramBot }>("/api/telegram/bots", { token: token.trim() });
+      toast(`Connected ${r.bot.name}`);
+      onAdded();
+    } catch (e) {
+      setErr((e as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <Modal
+      title="Add a Telegram bot"
+      sub="Connect a bot from BotFather"
+      icon={<TelegramBadge />}
+      onClose={onClose}
+      width={540}
+      footer={
+        <>
+          <span className="small muted grow row" style={{ gap: 8 }}>
+            <Icon n="lock" size="sm" />
+            The token stays in the vault.
+          </span>
+          <button className="btn ghost" onClick={onClose}>
+            Cancel
+          </button>
+          <button className="btn primary" disabled={busy || !token.trim()} onClick={submit}>
+            {busy ? "Checking..." : "Connect bot"}
+          </button>
+        </>
+      }
+    >
+      <div className="form">
+        <div className="howto">
+          <b>How to get a bot token</b>
+          <ol className="howto-steps">
+            <li>Open @BotFather in Telegram and send /newbot.</li>
+            <li>Choose a display name and a username ending in bot.</li>
+            <li>Copy the HTTP API token BotFather replies with and paste it below.</li>
+          </ol>
+        </div>
+        <div>
+          <label className="label" htmlFor="tg-token">
+            Bot token
+          </label>
+          <input
+            id="tg-token"
+            className="input sm mono"
+            type="password"
+            value={token}
+            onChange={(e) => setToken(e.target.value)}
+            placeholder="123456789:AAH..."
+            autoComplete="off"
+            autoFocus
+            onKeyDown={(e) => e.key === "Enter" && token.trim() && !busy && submit()}
+          />
+          <div className="hint">Uses long polling. No public URL or webhook needed.</div>
+        </div>
+        {err && <div className="err-msg">{err}</div>}
+      </div>
+    </Modal>
+  );
+}
+
+function TelegramLinkModal({ bot, onClose }: { bot: TelegramBot; onClose: () => void }) {
+  const { chats, agent, fail, toast } = useStore();
+  const selectableChats = useMemo(() => chats.filter((c) => c.kind !== "agents"), [chats]);
+  const [chatId, setChatId] = useState(selectableChats[0]?.id ?? "");
+  const [codeInfo, setCodeInfo] = useState<{ code: string; command: string; expiresAt: number; botUsername: string } | null>(null);
+  const [linkedInfo, setLinkedInfo] = useState<TelegramLink | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [copied, setCopied] = useState(false);
+
+  const createCode = async (targetChatId = chatId) => {
+    if (!targetChatId || busy) return;
+    setBusy(true);
+    setLinkedInfo(null);
+    setCopied(false);
+    try {
+      const r = await api.post<{ code: string; command: string; expiresAt: number; botUsername: string }>(`/api/telegram/bots/${bot.id}/link-code`, { chatId: targetChatId });
+      setCodeInfo(r);
+    } catch (e) {
+      fail(e);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  // Live confirmation via WebSocket and fallback polling while waiting for /link.
+  useBus((e) => {
+    if (e.type === "telegram_link" && codeInfo && e.code === codeInfo.code && e.link) {
+      setLinkedInfo(e.link);
+      toast(`Linked to ${e.link.telegramTitle}`);
+    }
+  });
+
+  useEffect(() => {
+    if (!codeInfo || linkedInfo) return;
+    const t = window.setInterval(() => {
+      api
+        .get<{ used: boolean; bridgeId: string }>(`/api/telegram/link-codes/${encodeURIComponent(codeInfo.code)}`)
+        .then((r) => {
+          if (r.used) {
+            setLinkedInfo({
+              id: r.bridgeId,
+              botId: bot.id,
+              chatId,
+              telegramChatId: "",
+              telegramTitle: "Telegram chat",
+              telegramType: "group",
+              enabled: true,
+              createdAt: Date.now(),
+            });
+          }
+        })
+        .catch(() => {});
+    }, 2000);
+    return () => clearInterval(t);
+  }, [codeInfo, linkedInfo, bot.id, chatId]);
+
+  const copyCommand = async () => {
+    if (!codeInfo) return;
+    try {
+      await navigator.clipboard.writeText(codeInfo.command);
+      setCopied(true);
+      toast("Copied");
+      setTimeout(() => setCopied(false), 2000);
+    } catch {
+      toast("Select the line and copy it", true);
+    }
+  };
+
+  return (
+    <Modal
+      title="Link a chat"
+      sub={bot.username ? `Connect a Telegram chat using @${bot.username}` : `Connect a Telegram chat using ${bot.name}`}
+      icon={<TelegramBadge />}
+      onClose={onClose}
+      width={520}
+      footer={
+        <>
+          <button className="btn ghost" style={{ marginLeft: "auto" }} onClick={onClose}>
+            {linkedInfo ? "Done" : "Close"}
+          </button>
+          {!codeInfo && (
+            <button className="btn primary" disabled={busy || !chatId} onClick={() => createCode()}>
+              {busy ? "Creating..." : "Create link code"}
+            </button>
+          )}
+        </>
+      }
+    >
+      <div className="form">
+        <div>
+          <label className="label" htmlFor="tg-link-chat">
+            CircleChat chat
+          </label>
+          <select
+            id="tg-link-chat"
+            className="input sm"
+            value={chatId}
+            disabled={!!codeInfo && !linkedInfo}
+            onChange={(e) => {
+              setChatId(e.target.value);
+              setCodeInfo(null);
+              setLinkedInfo(null);
+            }}
+          >
+            <option value="">Pick a chat</option>
+            {selectableChats.map((c) => (
+              <option key={c.id} value={c.id}>
+                {chatTitle(c, agent)}
+              </option>
+            ))}
+          </select>
+        </div>
+
+        {codeInfo && (
+          <div className="tg-code-box">
+            <div className="row" style={{ justifyContent: "space-between", gap: 8 }}>
+              <span className="small muted">One-time code</span>
+              {linkedInfo ? (
+                <span className="status done">
+                  <Icon n="check" size="sm" />
+                  Linked
+                </span>
+              ) : (
+                <span className="status working">Waiting for Telegram</span>
+              )}
+            </div>
+            <div className="tg-code-val mono">{codeInfo.code}</div>
+            <div className="small muted">
+              Send this message in a private chat with {bot.username ? `@${bot.username}` : bot.name}, or in a group you added the bot to:
+            </div>
+            <div className="copy-row">
+              <input className="input sm mono" readOnly value={codeInfo.command} aria-label="Telegram link command" onFocus={(e) => e.currentTarget.select()} />
+              <button type="button" className="btn primary sm" onClick={copyCommand}>
+                {copied ? "Copied" : "Copy"}
+              </button>
+            </div>
+            {linkedInfo ? (
+              <div className="ok-msg">
+                Linked to <b>{linkedInfo.telegramTitle}</b>. Messages now flow both ways.
+              </div>
+            ) : (
+              <div className="small muted">This code expires in 15 minutes and can only be used once.</div>
+            )}
+          </div>
+        )}
+      </div>
+    </Modal>
   );
 }

@@ -28,6 +28,79 @@ export const MAX_AVATAR_BYTES = 2 * 1024 * 1024;
 export const INLINE_IMAGE_MIMES = new Set(["image/png", "image/jpeg", "image/gif", "image/webp"]);
 export const AVATAR_MIMES = new Set(["image/png", "image/jpeg", "image/webp"]);
 
+export type FileKind = "image" | "document" | "other";
+export type FileTypeBucket = "image" | "document" | "spreadsheet" | "pdf" | "archive" | "other";
+export const FILE_TYPE_BUCKETS = ["image", "document", "spreadsheet", "pdf", "archive", "other"] as const;
+export type FileSortField = "modified" | "name" | "size";
+export type SortDir = "asc" | "desc";
+
+export const DOCUMENT_MIMES = new Set(["application/pdf", "text/plain", "text/csv", "application/json"]);
+export const DOCUMENT_EXTS = new Set([
+  ".pdf",
+  ".txt",
+  ".md",
+  ".markdown",
+  ".log",
+  ".csv",
+  ".tsv",
+  ".json",
+  ".xml",
+  ".yaml",
+  ".yml",
+  ".doc",
+  ".docx",
+  ".xls",
+  ".xlsx",
+  ".ppt",
+  ".pptx",
+  ".rtf",
+  ".odt",
+  ".ods",
+  ".odp",
+]);
+
+export const SPREADSHEET_EXTS = new Set([".csv", ".tsv", ".xls", ".xlsx", ".ods", ".numbers"]);
+export const ARCHIVE_EXTS = new Set([".zip", ".tar", ".gz", ".tgz", ".7z", ".rar", ".bz2", ".xz"]);
+export const DOC_ONLY_EXTS = new Set([
+  ".txt",
+  ".md",
+  ".markdown",
+  ".log",
+  ".json",
+  ".xml",
+  ".yaml",
+  ".yml",
+  ".doc",
+  ".docx",
+  ".ppt",
+  ".pptx",
+  ".rtf",
+  ".odt",
+  ".odp",
+  ".pages",
+  ".key",
+]);
+
+/** Classify a stored file into image, document or other for the Files library. */
+export function classifyFileKind(mime: string, name = ""): FileKind {
+  if (INLINE_IMAGE_MIMES.has(mime)) return "image";
+  if (DOCUMENT_MIMES.has(mime)) return "document";
+  const ext = extname(cleanFileName(name)).toLowerCase();
+  if (DOCUMENT_EXTS.has(ext)) return "document";
+  return "other";
+}
+
+/** Classify a stored file into Drive-style type buckets: image, pdf, spreadsheet, archive, document or other. */
+export function classifyFileType(mime: string, name = ""): FileTypeBucket {
+  if (INLINE_IMAGE_MIMES.has(mime)) return "image";
+  const ext = extname(cleanFileName(name)).toLowerCase();
+  if (mime === "application/pdf" || ext === ".pdf") return "pdf";
+  if (mime === "text/csv" || SPREADSHEET_EXTS.has(ext)) return "spreadsheet";
+  if (mime === "application/zip" || ARCHIVE_EXTS.has(ext)) return "archive";
+  if (mime === "text/plain" || mime === "application/json" || DOC_ONLY_EXTS.has(ext)) return "document";
+  return "other";
+}
+
 const SAFE_ID = /^f_[A-Za-z0-9_-]+$/;
 const HEAD_BYTES = 64 * 1024;
 
@@ -387,13 +460,15 @@ export function saveFromAgentHome(
 
   const realHome = realpathSync(agentHome);
   let rel = input.replace(/\\/g, "/");
-  if (sandbox === "docker" && (rel === "/home/agent" || rel.startsWith("/home/agent/"))) {
+  if (rel === "~" || rel.startsWith("~/")) {
+    rel = rel.slice(2);
+  } else if (sandbox === "docker" && (rel === "/home/agent" || rel.startsWith("/home/agent/"))) {
     rel = rel.slice("/home/agent/".length);
   } else if (rel.startsWith(realHome + "/") || rel.startsWith(agentHome.replace(/\\/g, "/") + "/")) {
     const prefix = rel.startsWith(realHome + "/") ? realHome + "/" : agentHome.replace(/\\/g, "/") + "/";
     rel = rel.slice(prefix.length);
   } else if (rel.startsWith("/") || /^[A-Za-z]:/.test(rel)) {
-    throw new Error("path must be inside your home folder");
+    throw new Error("path must be inside your home folder (e.g. 'work/file.csv' or 'file.csv')");
   }
 
   const segments = rel.split("/").filter((s) => s !== "" && s !== ".");
@@ -412,7 +487,7 @@ export function saveFromAgentHome(
       break;
     }
   }
-  if (!targetPath) throw new Error("file not found in your home folder");
+  if (!targetPath) throw new Error("file not found in your home folder (pass a path like 'work/file.csv' or 'file.csv')");
 
   const resolvedTarget = realpathSync(targetPath);
   if (!resolvedTarget.startsWith(realHome + sep)) throw new Error("path must stay inside your home folder");
@@ -492,4 +567,73 @@ function walkNoSymlinks(base: string, segments: string[]): string | null {
     }
   }
   return existsSync(cur) ? cur : null;
+}
+
+/**
+ * Safely read a regular file from an agent's own home folder into a Buffer
+ * (for email attachments). Rejects `..`, paths outside home, symlinks, and oversized files.
+ */
+export function readFromAgentHome(
+  agentHome: string,
+  sandbox: "docker" | "local",
+  rawPath: string,
+  maxBytes: number,
+): { name: string; mime: string; data: Buffer } {
+  const input = String(rawPath ?? "").trim();
+  if (!input || input.includes("\0")) throw new Error("path is required");
+
+  const realHome = realpathSync(agentHome);
+  let rel = input.replace(/\\/g, "/");
+  if (sandbox === "docker" && (rel === "/home/agent" || rel.startsWith("/home/agent/"))) {
+    rel = rel.slice("/home/agent/".length);
+  } else if (rel.startsWith(realHome + "/") || rel.startsWith(agentHome.replace(/\\/g, "/") + "/")) {
+    const prefix = rel.startsWith(realHome + "/") ? realHome + "/" : agentHome.replace(/\\/g, "/") + "/";
+    rel = rel.slice(prefix.length);
+  } else if (rel.startsWith("/") || /^[A-Za-z]:/.test(rel)) {
+    throw new Error("path must be inside your home folder");
+  }
+
+  const segments = rel.split("/").filter((s) => s !== "" && s !== ".");
+  if (!segments.length) throw new Error("path must point to a file inside your home folder");
+  if (segments.some((s) => s === "..")) throw new Error("path must not contain '..'");
+
+  const candidates = [segments];
+  if (segments[0] !== "work" && segments[0] !== "inbox") candidates.push(["work", ...segments]);
+
+  let targetPath = "";
+  for (const segs of candidates) {
+    const p = walkNoSymlinks(realHome, segs);
+    if (p) {
+      targetPath = p;
+      break;
+    }
+  }
+  if (!targetPath) throw new Error("file not found in your home folder");
+  const resolvedTarget = realpathSync(targetPath);
+  if (!resolvedTarget.startsWith(realHome + sep)) throw new Error("path must stay inside your home folder");
+
+  const srcFd = openSync(targetPath, FS.O_RDONLY | FS.O_NOFOLLOW);
+  try {
+    const st = fstatSync(srcFd);
+    if (!st.isFile()) throw new Error("only regular files can be attached");
+    if (st.size > maxBytes) throw new FileTooLargeError(maxBytes);
+    const chunks: Buffer[] = [];
+    let total = 0;
+    const buf = Buffer.allocUnsafe(64 * 1024);
+    for (;;) {
+      const n = readSync(srcFd, buf, 0, buf.length, null);
+      if (n <= 0) break;
+      total += n;
+      if (total > maxBytes) throw new FileTooLargeError(maxBytes);
+      chunks.push(Buffer.from(buf.subarray(0, n)));
+    }
+    const data = Buffer.concat(chunks);
+    const name = cleanFileName(basename(targetPath));
+    const sniffed = sniffFile(data.subarray(0, HEAD_BYTES), name);
+    return { name, mime: sniffed.mime, data };
+  } finally {
+    try {
+      closeSync(srcFd);
+    } catch {}
+  }
 }

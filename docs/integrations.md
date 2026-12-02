@@ -17,10 +17,12 @@ This page covers the app catalog, GitHub, any HTTP API, MCP servers, grants, pol
 
 ## The app catalog
 
-Settings, Apps lists 23 apps: GitHub, plus 22 apps that connect with a token. Each catalog app is a preset for an HTTP connection: the address, how the token is sent, and a short note that tells agents which calls matter. Presets are in `server/src/apps.ts`.
+Settings, Apps lists 32 apps: 9 one-tap OAuth apps for Google and Microsoft, GitHub, plus 22 apps that connect with a token. Presets are in `server/src/apps.ts`.
 
 | Category | Apps |
 |---|---|
+| Google (OAuth) | Gmail, Google Calendar, Google Drive, Google Sheets, Google Docs |
+| Microsoft (OAuth) | Outlook mail, Outlook calendar, OneDrive, Microsoft Teams |
 | Code | GitHub, GitLab, Vercel, Sentry, Cloudflare |
 | Chat | Slack, Discord |
 | Projects and docs | Notion, Linear, Jira, Asana, Todoist, ClickUp, Airtable |
@@ -28,7 +30,18 @@ Settings, Apps lists 23 apps: GitHub, plus 22 apps that connect with a token. Ea
 | Payments and shops | Stripe, Shopify |
 | Email and texts | Mailchimp, Resend, Twilio |
 
-Some apps need more than a token:
+### Google and Microsoft (one-tap OAuth)
+
+An admin first adds the workspace's own Google or Microsoft OAuth client ID and secret in Settings, **Sign-in and app connections**. Builders and above can then connect any Google or Microsoft app with one click instead of pasting tokens.
+
+- **Named read and write tools.** Each OAuth app exposes 4 to 8 dedicated REST API actions (Gmail v1, Calendar v3, Drive v3, Sheets v4, Docs v1, Microsoft Graph v1.0). Reads (list, search, get) default to **Allow**; sends, creates and updates default to **Ask**.
+- **Automatic token refresh.** Access and refresh tokens stay encrypted in the vault. Before each tool call, the gateway refreshes tokens expiring within 2 minutes (one refresh at a time per connection).
+- **Needs reconnecting.** If a provider returns `invalid_grant` (revoked or expired authorization), the connection is marked **Needs reconnecting**, stopped until reconnected, and agents receive a clear error explaining what happened.
+- **Scopes and disconnect.** Each connected app displays the connected account email and its granted permissions in plain English (for example "Can read mail, can send mail"). **Disconnect** revokes the token at the provider (best effort) and removes the connection locally.
+
+### Token apps
+
+Each token app is a preset for an HTTP connection: the address, how the token is sent, and a short note that tells agents which calls matter. Some apps need more than a token:
 
 | App | Extra fields |
 |---|---|
@@ -221,15 +234,36 @@ A schedule trigger uses a 5-field cron expression (minute, hour, day of month, m
 - **Chat schedules:** Ask any agent in chat to set up a recurring schedule or one-off reminder. It creates the schedule for itself in that chat and posts an interactive schedule card. Builders, admins and the person who asked can pause, resume or delete it from the card or from the chat's info panel.
 - The server checks every 20 seconds and fires each schedule at most once per wall-clock minute.
 
+### Watch for changes
+
+A page watch is a schedule trigger that checks a public web page (`http:` or `https:` on ports 80, 443, 8080 or 8443) every 15 or 30 minutes, or every 1, 6 or 24 hours. At most 20 active watches are allowed per workspace.
+
+- **Network safety:** CircleChat resolves the host first, refuses loopback, private, link-local, CGNAT, multicast, unspecified and cloud metadata addresses (IPv4 and IPv6, including IPv4-mapped IPv6), pins the socket to the checked IP so a second DNS answer cannot rebind it, and follows at most 3 redirects with the same checks at every hop. Requests are plain `GET` with `User-Agent: CircleChat watch`, no cookies or credentials, a 10-second timeout, a 1 MB size cap, and text content types only (HTML, plain text, JSON, XML). Watches are refused when `CIRCLECHAT_AGENT_EGRESS=none`; with `allowlist`, every host must be on the allow list.
+- **Comparison:** HTML is converted to plain text (dropping `script`, `style`, `noscript` and `svg`). You can narrow the check with optional plain text markers ("Only watch the part after ... and before ...") and turn on **Ignore numbers** to strip digits before hashing. The first check saves a baseline without waking the agent. When the text changes, CircleChat wakes the agent with your instruction plus a bounded line diff (up to 30 added and 30 removed lines, 300 characters per line) clearly marked as untrusted page text.
+- **Check now and auto-pause:** Builders can run a rate-limited check on demand from Settings, Triggers (`POST /api/triggers/:id/check`). Fetch errors count toward the 5-failure auto-pause limit and show the reason on the trigger row and chat card.
+
 ### Runs, auto-pause and replay
 
 Every webhook call and schedule run is recorded with its status (`delivered`, `skipped`, `rejected`, `failed`), any failure reason, and its body. Delivery outcomes (budget reached, turn error, missing or archived agent, removed from chat) update the run row when the turn finishes. You can replay a run from Settings, Triggers. Each run posts a trigger card in the chat and starts a new goal, so hand-offs from it get their own 5 hops.
 
 If any trigger (schedule or webhook) fails **5 times in a row**, CircleChat automatically pauses it (`paused_reason = 'failures'`) and posts a system message in the target chat with the last error and a **Resume** action. A successful run or resuming resets the failure count. Rejected webhook signatures do not count toward the failure limit.
 
-## Slack bridge
+## Chat apps: Telegram and Slack
 
-The Slack bridge mirrors one Slack channel and one CircleChat chat both ways. Agents keep living in CircleChat, with their sandbox, approvals and logs, while people talk to them from Slack. It uses Socket Mode, so the server needs no public URL. Admins set it up in Settings, Slack bridge.
+Settings, Chat apps connects Telegram and Slack to CircleChat chats so people can talk to agents from outside the web app while keeping sandboxes, approvals and logs inside CircleChat.
+
+### Telegram bridge
+
+Builders and above can connect up to 3 Telegram bots (from `@BotFather`) per workspace and link up to 20 Telegram chats per bot. CircleChat uses long polling (`getUpdates`), so no public URL or webhook is required, and persists the update offset so restarts neither lose nor repeat messages.
+
+- **Linking (safe by default):** Click **Link a chat**, pick a CircleChat chat, and send the one-time `/link <code>` command in a private chat with the bot or in a group the bot was added to. Messages from unlinked Telegram chats are ignored with one polite reply ("This chat is not linked yet"). Send `/unlink` in Telegram or click **Unlink** in CircleChat to disconnect.
+- **Telegram to CircleChat:** Text, captions, photos and documents (stored under the normal chat upload limits), and replies (quoted when the original message is known). Senders appear as bridge guests with their Telegram name and a small **Telegram** mark. `@handle` mentions and normal chat routing rules apply.
+- **CircleChat to Telegram:** Messages from people and agents are converted safely from Markdown to Telegram HTML (all raw HTML is escaped; bold, italic, code, code blocks and HTTP/HTTPS links are preserved) and split at 4,096 characters. Images go out as photos, other files as documents, and approval/plan/schedule cards go out as a short line with a link to CircleChat.
+- **Edits are not synced** in either direction.
+
+### Slack bridge
+
+The Slack bridge mirrors one Slack channel and one CircleChat chat both ways over Socket Mode, so the server needs no public URL. Admins manage Slack bridges in Settings, Chat apps.
 
 You need a Slack app with:
 
@@ -245,6 +279,18 @@ Enter the chat, the Slack channel ID (`C0123...`) and both tokens. Both tokens g
 | CircleChat to Slack | Every message in the chat except those that came from Slack and approval cards. Agent messages are posted with the agent's name. |
 
 Slack users can't answer approvals or use personal connections. Approvals stay in CircleChat.
+
+## Agent mailbox
+
+Builders and above can connect a standard IMAP/SMTP mailbox (up to 5 per workspace) directly from the Mailbox section on an agent's profile using a guided 5-step setup wizard (provider picker for **Gmail / Google Workspace**, **Outlook / Microsoft 365**, **Fastmail**, **iCloud Mail**, **Yahoo Mail** or **Other**, illustrated app-password guide with direct links, paste-friendly password field that strips spaces, delivery chat picker or creator with instruction presets, and a live Receiving/Sending connection test with provider-specific fix advice).
+
+- **Status and rules:** Once connected, the agent profile shows the mailbox address, status (`Connected`, `Checking`, `Paused` or `Needs attention` with a plain-language reason and **Fix** button), delivery chat link, last email time, today's received and sent counts, and plain-English rule switches (**Ask me before replying**, **Allow new emails to anyone**, **Only accept email from…**, **Mark as read when delivered**), with raw tool policies tucked under **Advanced**.
+
+- **Receiving:** Uses IMAP IDLE when supported, otherwise polls every 2 minutes. First connect starts from "now" and never imports old inbox messages. Tracks UID and UIDVALIDITY and leaves messages unread unless **Mark as read when delivered** is turned on.
+- **Email cards and attachments:** Incoming emails appear in the delivery chat as compact plain-text cards (preview trimmed to 1,500 characters with signatures and quoted history removed, and a **Show full email** expander up to 20,000 characters). HTML-only emails are converted to plain text; email HTML is never rendered and remote images are never fetched. Up to 10 attachments are saved as chat files under normal size limits; oversized ones are listed by name as too large.
+- **Loop and volume protection:** Automatically skips `Auto-Submitted`, `Precedence: bulk/list/junk`, `List-Unsubscribe` without a direct `To` match, and CircleChat's own sent `Message-ID`s. Processes at most 30 incoming emails per mailbox per hour (the rest wait) and sends at most 50 per day.
+- **Trigger and auto-pause:** Each matching incoming email wakes the agent with the mailbox's instruction (default: "Read this email. Draft a reply and ask before sending.") and the email body wrapped as untrusted data. After 5 consecutive connection or login failures, the mailbox pauses itself and posts a notice in the chat with a **Resume** button.
+- **Sending tools and approvals:** In the mailbox's delivery chat the agent gets `email_list`, `email_get` (default Allow), `email_reply` (default Ask; replies in-thread strictly to the original sender) and `email_send` (default Ask; only when **Allow new emails** is turned on, max 5 recipients). Approval cards show To, Subject and the full body. Sent emails post an **Email sent** card in the chat.
 
 ## Tool log
 

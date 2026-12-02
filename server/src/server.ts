@@ -6,8 +6,9 @@ import { WebSocketServer, WebSocket } from "ws";
 import { join } from "node:path";
 import { existsSync, readFileSync } from "node:fs";
 import type { App } from "./app.ts";
-import { buildApi, staticHandler, authenticateApiKey } from "./api.ts";
+import { buildApi, staticHandler, authenticateApiKey, canViewAgentBrowser, type Role } from "./api.ts";
 import { REPO_ROOT } from "./agents/engines.ts";
+import type { BrowserInputEvent, BrowserScreencastMode } from "./browser/types.ts";
 
 function readBody(req: IncomingMessage, limit = 2_000_000): Promise<string> {
   return new Promise((resolve, reject) => {
@@ -79,6 +80,10 @@ export function withHeadScript(html: Buffer): Buffer {
   return Buffer.from(html.toString("utf8").replace("</head>", '<script defer src="/head.js"></script>\n</head>'));
 }
 
+export function withNoIndex(html: Buffer): Buffer {
+  return Buffer.from(html.toString("utf8").replace("</head>", '<meta name="robots" content="noindex">\n</head>'));
+}
+
 export function createHttpServer(app: App): HttpServer {
   const api = buildApi(app);
   const apiListener = getRequestListener(api.fetch);
@@ -109,6 +114,23 @@ export function createHttpServer(app: App): HttpServer {
       }
       const f = serveStatic(url);
       if (!f) return void res.writeHead(404, { "content-type": "text/plain" }).end("Web app not built. Run: npm run build");
+      const pathname = url.split("?")[0];
+      const isPublicPage = pathname === "/p" || pathname.startsWith("/p/");
+      if (isPublicPage && f.type.startsWith("text/html")) {
+        res
+          .writeHead(200, {
+            "content-type": f.type,
+            "cache-control": "no-store",
+            "x-robots-tag": "noindex, nofollow",
+            "x-content-type-options": "nosniff",
+            "x-frame-options": "DENY",
+            "referrer-policy": "no-referrer",
+            "content-security-policy":
+              "default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com; script-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'none'",
+          })
+          .end(withNoIndex(f.body));
+        return;
+      }
       res
         .writeHead(200, { "content-type": f.type, "cache-control": url.includes("/assets/") ? "public, max-age=31536000, immutable" : "no-cache" })
         .end(headScript && f.type.startsWith("text/html") ? withHeadScript(f.body) : f.body);
@@ -118,43 +140,260 @@ export function createHttpServer(app: App): HttpServer {
     }
   });
 
-  // websocket: push events to signed-in browsers, filtered to what each user may see
+  // websocket: push events to signed-in browsers, filtered to what each user may see,
+  // plus /ws/browser/:agentId for live binary JPEG screencast frames and human control.
   const wss = new WebSocketServer({ noServer: true });
-  server.on("upgrade", (req, socket, head) => {
-    if (!req.url?.startsWith("/ws")) return socket.destroy();
+  const browserViewersByUser = new Map<string, number>(); // `${agentId}:${userId}` -> open WS count
+  const BROWSER_WS_ROUTE = /^\/ws\/browser\/([A-Za-z0-9_-]+)(?:\?.*)?$/;
+
+  const authUpgradeUser = (req: IncomingMessage): { id: string; name: string; role: Role } | null => {
     const cookie = req.headers.cookie ?? "";
     const auth = typeof req.headers.authorization === "string" && /^Bearer\s+/i.test(req.headers.authorization) ? req.headers.authorization.replace(/^Bearer\s+/i, "").trim() : "";
-    const tok = /(?:^|;\s*)cc_session=([^;]+)/.exec(cookie)?.[1] ?? new URL(req.url, "http://x").searchParams.get("token") ?? auth;
-    if (!tok) return socket.destroy();
+    const tok = /(?:^|;\s*)cc_session=([^;]+)/.exec(cookie)?.[1] ?? new URL(req.url ?? "/", "http://x").searchParams.get("token") ?? auth;
+    if (!tok) return null;
     let userId = "";
     if (tok.startsWith("cc_")) {
       const k = authenticateApiKey(app.db, tok);
-      if (k && app.db.prepare("SELECT 1 FROM users WHERE id = ?").get(k.userId)) userId = k.userId;
+      if (k) userId = k.userId;
     } else {
       const s = app.db.prepare("SELECT user_id, expires_at FROM sessions WHERE token = ?").get(tok) as any;
       if (s && s.expires_at >= Date.now()) userId = s.user_id;
     }
-    if (!userId) return socket.destroy();
-    wss.handleUpgrade(req, socket, head, (ws) => attach(ws, userId));
+    if (!userId) return null;
+    const u = app.db.prepare("SELECT id, name, role FROM users WHERE id = ?").get(userId) as { id: string; name: string; role: Role } | undefined;
+    return u ?? null;
+  };
+
+  server.on("upgrade", (req, socket, head) => {
+    const url = req.url ?? "";
+    const brMatch = BROWSER_WS_ROUTE.exec(url);
+    const isMainWs = url === "/ws" || url.startsWith("/ws?");
+    if (!isMainWs && !brMatch) return socket.destroy();
+
+    const user = authUpgradeUser(req);
+    if (!user) {
+      socket.write("HTTP/1.1 401 Unauthorized\r\n\r\n");
+      return socket.destroy();
+    }
+    if (brMatch) {
+      const agent = app.svc.agent(brMatch[1]);
+      if (!agent) {
+        socket.write("HTTP/1.1 404 Not Found\r\n\r\n");
+        return socket.destroy();
+      }
+      if (!canViewAgentBrowser(app, user, agent.id)) {
+        socket.write("HTTP/1.1 403 Forbidden\r\n\r\n");
+        return socket.destroy();
+      }
+      const wsMode: BrowserScreencastMode = new URL(url, "http://x").searchParams.get("mode") === "thumb" ? "thumb" : "panel";
+      wss.handleUpgrade(req, socket, head, (ws) => attachBrowser(ws, user, agent.id, wsMode));
+      return;
+    }
+    wss.handleUpgrade(req, socket, head, (ws) => attach(ws, user));
   });
 
-  const attach = (ws: WebSocket, uid: string) => {
+  let nextConnId = 1;
+  const attach = (ws: WebSocket, user: { id: string; name: string; role: Role }) => {
+    const connId = `ws_${nextConnId++}`;
+    const uid = user.id;
     const visible = (chatId: string) => {
       const c = app.svc.chat(chatId);
-      return !!c && (c.kind === "agents" || app.svc.isMember(chatId, "user", uid));
+      return !!c && (c.kind === "agents" || app.svc.isMember(chatId, "user", user.id));
+    };
+    const isAdminUser = () => {
+      const r = app.db.prepare("SELECT role FROM users WHERE id = ?").get(uid) as { role: string } | undefined;
+      return r?.role === "owner" || r?.role === "admin";
     };
     const off = app.bus.onEvent((e) => {
       if (ws.readyState !== WebSocket.OPEN) return;
+      if (e.type === "page" || e.type === "page_comment") {
+        if (e.scope !== "workspace" && !isAdminUser() && (!e.chatId || !visible(e.chatId))) return;
+        ws.send(JSON.stringify(e));
+        return;
+      }
+      if (e.type === "browser_status" || e.type === "browser_action") {
+        if (user.role === "member") {
+          if (e.chatId) {
+            if (!visible(e.chatId)) return;
+          } else if (!canViewAgentBrowser(app, user, e.agentId)) {
+            return;
+          }
+        }
+        ws.send(JSON.stringify(e));
+        return;
+      }
       if ("chatId" in e && e.chatId && !visible(e.chatId)) return;
       if (e.type === "chat" && !visible((e.chat as any).id)) return;
       ws.send(JSON.stringify(e));
     });
+    ws.on("message", (raw) => {
+      try {
+        const msg = JSON.parse(String(raw));
+        if (msg && msg.type === "presence" && typeof msg.visible === "boolean") {
+          app.push.setSocketVisible(connId, uid, msg.visible);
+        }
+      } catch {}
+    });
     const ping = setInterval(() => ws.readyState === WebSocket.OPEN && ws.ping(), 25_000);
     ws.on("close", () => {
+      app.push.removeSocket(connId);
       off();
       clearInterval(ping);
     });
     ws.send(JSON.stringify({ type: "hello" }));
   };
+
+  const MAX_WS_BUFFER = 256 * 1024;
+  const attachBrowser = (ws: WebSocket, user: { id: string; name: string; role: Role }, agentId: string, initialMode: BrowserScreencastMode = "panel") => {
+    const key = `${agentId}:${user.id}`;
+    browserViewersByUser.set(key, (browserViewersByUser.get(key) ?? 0) + 1);
+
+    let mode: BrowserScreencastMode = initialMode;
+    let viewerSub: { unsubscribe: () => void; setMode: (next: BrowserScreencastMode) => void } | null = null;
+    let subscribing = false;
+    const ensureSub = () => {
+      if (viewerSub || subscribing) return;
+      const st = app.browser.statusOf(agentId);
+      if (st.state === "stopped" || st.state === "starting") return;
+      subscribing = true;
+      try {
+        viewerSub = app.browser.subscribeViewer(
+          agentId,
+          (jpeg) => {
+            if (ws.readyState !== WebSocket.OPEN) return;
+            // Drop frames for slow viewers rather than queueing memory
+            if (ws.bufferedAmount > MAX_WS_BUFFER) return;
+            ws.send(jpeg, { binary: true });
+          },
+          mode,
+        );
+      } finally {
+        subscribing = false;
+      }
+    };
+
+    ensureSub();
+    const offBus = app.bus.onEvent((e) => {
+      if (ws.readyState !== WebSocket.OPEN) return;
+      if (e.type === "browser_action" && e.agentId === agentId) {
+        if (user.role === "member" && !canViewAgentBrowser(app, user, agentId)) return;
+        ws.send(JSON.stringify({ type: "action", action: e.action }));
+        return;
+      }
+      if (e.type !== "browser_status" || e.agentId !== agentId) return;
+      if (user.role === "member" && e.status.state !== "stopped" && !canViewAgentBrowser(app, user, agentId)) return;
+      if (e.status.state === "stopped") {
+        viewerSub?.unsubscribe();
+        viewerSub = null;
+      } else if (e.status.state !== "starting") {
+        ensureSub();
+      }
+      ws.send(JSON.stringify({ type: "status", status: e.status }));
+    });
+
+    ws.on("message", async (raw, isBinary) => {
+      if (isBinary) return;
+      let msg: any;
+      try {
+        msg = JSON.parse(raw.toString("utf8"));
+      } catch {
+        return;
+      }
+      try {
+        if (msg.type === "mode") {
+          mode = msg.mode === "thumb" ? "thumb" : "panel";
+          viewerSub?.setMode(mode);
+        } else if (msg.type === "take_control") {
+          const st = app.browser.takeControl(agentId, user.id, user.name);
+          ws.send(JSON.stringify({ type: "status", status: st }));
+        } else if (msg.type === "release_control") {
+          const st = app.browser.releaseControl(agentId, user.id);
+          ws.send(JSON.stringify({ type: "status", status: st }));
+        } else if (msg.type === "input" && msg.event && typeof msg.event === "object") {
+          const ev = sanitizeInputEvent(msg.event);
+          if (ev) await app.browser.sendPersonInput(agentId, user.id, ev);
+        }
+      } catch (e) {
+        if (ws.readyState === WebSocket.OPEN) {
+          ws.send(JSON.stringify({ type: "error", error: (e as Error).message }));
+        }
+      }
+    });
+
+    const ping = setInterval(() => ws.readyState === WebSocket.OPEN && ws.ping(), 25_000);
+    ws.on("close", () => {
+      viewerSub?.unsubscribe();
+      viewerSub = null;
+      offBus();
+      clearInterval(ping);
+      const nextCount = (browserViewersByUser.get(key) ?? 1) - 1;
+      if (nextCount <= 0) {
+        browserViewersByUser.delete(key);
+        // Release control lock automatically when the controlling viewer disconnects
+        const st = app.browser.statusOf(agentId);
+        if (st.controlBy?.userId === user.id) {
+          try {
+            app.browser.releaseControl(agentId, user.id);
+          } catch {}
+        }
+      } else {
+        browserViewersByUser.set(key, nextCount);
+      }
+    });
+
+    ws.send(JSON.stringify({ type: "status", status: app.browser.statusOf(agentId) }));
+    ws.send(JSON.stringify({ type: "actions", actions: app.browser.recentActionsOf(agentId) }));
+  };
   return server;
+}
+
+function sanitizeInputEvent(raw: any): BrowserInputEvent | null {
+  const kind = String(raw.kind ?? "");
+  if (kind === "mouse") {
+    const type = String(raw.type ?? "");
+    if (!["mouseMoved", "mousePressed", "mouseReleased", "mouseWheel"].includes(type)) return null;
+    const button = ["left", "middle", "right", "none"].includes(raw.button) ? raw.button : "none";
+    return {
+      kind: "mouse",
+      type: type as any,
+      x: Math.max(0, Math.min(2560, Number(raw.x) || 0)),
+      y: Math.max(0, Math.min(1600, Number(raw.y) || 0)),
+      button,
+      clickCount: Math.max(0, Math.min(3, Number(raw.clickCount) || 0)),
+      deltaX: Math.max(-2000, Math.min(2000, Number(raw.deltaX) || 0)),
+      deltaY: Math.max(-2000, Math.min(2000, Number(raw.deltaY) || 0)),
+      modifiers: Number(raw.modifiers) || 0,
+    };
+  }
+  if (kind === "touch") {
+    const type = String(raw.type ?? "");
+    if (!["touchStart", "touchMove", "touchEnd"].includes(type)) return null;
+    const pts = Array.isArray(raw.touchPoints)
+      ? raw.touchPoints.slice(0, 5).map((p: any) => ({
+          x: Math.max(0, Math.min(2560, Number(p?.x) || 0)),
+          y: Math.max(0, Math.min(1600, Number(p?.y) || 0)),
+          id: Number(p?.id) || 0,
+        }))
+      : [];
+    return { kind: "touch", type: type as any, touchPoints: pts };
+  }
+  if (kind === "key") {
+    const type = String(raw.type ?? "");
+    if (!["keyDown", "keyUp", "char"].includes(type)) return null;
+    return {
+      kind: "key",
+      type: type as any,
+      key: typeof raw.key === "string" ? raw.key.slice(0, 32) : undefined,
+      code: typeof raw.code === "string" ? raw.code.slice(0, 32) : undefined,
+      text: typeof raw.text === "string" ? raw.text.slice(0, 16) : undefined,
+      keyCode: Number(raw.keyCode) || 0,
+      modifiers: Number(raw.modifiers) || 0,
+    };
+  }
+  if (kind === "paste") {
+    const text = typeof raw.text === "string" ? raw.text.slice(0, 20_000) : "";
+    return text ? { kind: "paste", text } : null;
+  }
+  if (kind === "back" || kind === "reload") return { kind };
+  return null;
 }

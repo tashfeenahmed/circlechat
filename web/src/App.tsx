@@ -6,7 +6,7 @@ import { clearUserDrafts } from "./drafts.ts";
 import { StoreProvider, useStore, usePath, usePhone } from "./store.tsx";
 import { Icon, UserAv } from "./ui/ui.tsx";
 import { Sprite } from "./ui/Sprite.tsx";
-import { AuthScreen, InviteScreen } from "./screens/Auth.tsx";
+import { AuthScreen, InviteScreen, ResetScreen } from "./screens/Auth.tsx";
 import { ChatsScreen } from "./screens/Chats.tsx";
 import { NeedsScreen } from "./screens/Needs.tsx";
 import { TasksScreen } from "./screens/Tasks.tsx";
@@ -15,12 +15,17 @@ import { PeopleScreen } from "./screens/People.tsx";
 import { ProfileScreen, WatchScreen, AddAgentScreen } from "./screens/Agent.tsx";
 import { SettingsScreen } from "./screens/Settings.tsx";
 import { SearchScreen } from "./screens/Search.tsx";
+import { FilesScreen } from "./screens/Files.tsx";
+import { PagesScreen } from "./screens/Pages.tsx";
+import { PublicPageScreen } from "./screens/PublicPage.tsx";
+import { BrowserPip } from "./screens/Browser.tsx";
 
 interface Boot {
   setupNeeded: boolean;
   workspace: string;
   user: User | null;
   version: string;
+  emailReset?: boolean;
   hosted?: { signInUrl: string } | null;
 }
 
@@ -28,13 +33,16 @@ export function App() {
   const [boot, setBoot] = useState<Boot | null>(null);
   const [err, setErr] = useState("");
   const [path, go] = usePath();
+  const publicMatch = /^\/p\/([^/?#]+)/.exec(path);
   const load = useCallback(() => {
     api
       .get<Boot>("/api/state")
       .then(setBoot)
       .catch((e) => setErr(e.message));
   }, []);
-  useEffect(load, [load]);
+  useEffect(() => {
+    if (!publicMatch) load();
+  }, [publicMatch, load]);
   useEffect(() => {
     const out = () =>
       setBoot((b) => {
@@ -44,6 +52,15 @@ export function App() {
     window.addEventListener("cc:signedout", out);
     return () => window.removeEventListener("cc:signedout", out);
   }, []);
+
+  if (publicMatch) {
+    return (
+      <>
+        <Sprite />
+        <PublicPageScreen token={decodeURIComponent(publicMatch[1])} />
+      </>
+    );
+  }
 
   if (err)
     return (
@@ -57,6 +74,7 @@ export function App() {
     );
   if (!boot) return <Sprite />;
   const inviteMatch = /^\/invite\/([^/?#]+)/.exec(path);
+  const resetMatch = /^\/reset\/([^/?#]+)/.exec(path);
   if (!boot.user)
     return (
       <>
@@ -70,8 +88,17 @@ export function App() {
             }}
             onSignIn={() => go("/", true)}
           />
+        ) : resetMatch ? (
+          <ResetScreen
+            token={decodeURIComponent(resetMatch[1])}
+            onDone={() => {
+              go("/chats", true);
+              load();
+            }}
+            onSignIn={() => go("/", true)}
+          />
         ) : (
-          <AuthScreen setup={boot.setupNeeded} workspace={boot.workspace} hosted={boot.hosted ?? null} onDone={load} />
+          <AuthScreen setup={boot.setupNeeded} workspace={boot.workspace} hosted={boot.hosted ?? null} emailReset={!!boot.emailReset} onDone={load} />
         )}
       </>
     );
@@ -99,8 +126,32 @@ function Routes() {
   let back: string | null = null;
   switch (a) {
     case "chats":
-      body = <ChatsScreen chatId={b} info={params.get("info") === "1"} />;
-      if (b) back = params.get("info") === "1" ? `/chats/${b}` : "/chats";
+      body = (
+        <ChatsScreen
+          chatId={b}
+          info={params.get("info") === "1"}
+          msgId={params.get("msg") ?? undefined}
+          browserAgentId={params.get("browser") ?? undefined}
+        />
+      );
+      if (b) back = params.get("info") === "1" || params.get("browser") ? `/chats/${b}` : "/chats";
+      break;
+    case "files":
+      rail = "files";
+      body = (
+        <FilesScreen
+          chatId={params.get("chat") ?? ""}
+          kind={params.get("kind") ?? ""}
+          type={params.get("type") ?? ""}
+          from={params.get("from") ?? ""}
+          sender={params.get("sender") ?? ""}
+          modified={params.get("modified") ?? ""}
+          sort={params.get("sort") ?? ""}
+          dir={params.get("dir") ?? ""}
+          view={params.get("view") ?? ""}
+          q={params.get("q") ?? ""}
+        />
+      );
       break;
     case "needs":
       rail = "needs";
@@ -111,6 +162,18 @@ function Routes() {
       rail = "tasks";
       body = <TasksScreen chatId={b} taskId={params.get("task") ?? undefined} />;
       if (params.get("task")) back = b ? `/tasks/${b}` : "/tasks";
+      break;
+    case "pages":
+      rail = "pages";
+      body = (
+        <PagesScreen
+          pageId={b}
+          mode={params.get("edit") === "1" ? "edit" : params.get("history") === "1" ? "history" : "view"}
+          commentsOpen={params.get("comments") === "1"}
+          shareOpen={params.get("share") === "1"}
+        />
+      );
+      if (b) back = params.get("edit") === "1" || params.get("history") === "1" ? `/pages/${b}` : "/pages";
       break;
     case "memory":
       rail = "memory";
@@ -130,6 +193,7 @@ function Routes() {
       rail = "people";
       if (b === "new") body = <AddAgentScreen />;
       else if (c === "watch") body = <WatchScreen id={b} />;
+      else if (c === "browser") body = <ProfileScreen id={b} tab="browser" />;
       else body = <ProfileScreen id={b} />;
       back = c === "watch" ? `/agents/${b}` : "/people";
       break;
@@ -152,17 +216,23 @@ function Shell({ rail, back, children }: { rail: string; back: string | null; ch
   const phone = usePhone();
   const lowCredits = useLowCredits();
   const [noteHidden, setNoteHidden] = useState(false);
+  const [moreOpen, setMoreOpen] = useState(false);
   const unread = chats.filter((c) => c.unread && (c.markedUnread || c.members.some((m) => m.type === "user" && m.id === me.id))).length;
   useEffect(() => {
     const k = (e: KeyboardEvent) => {
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
         e.preventDefault();
         go("/search");
+      } else if (e.key === "Escape" && moreOpen) {
+        setMoreOpen(false);
       }
     };
     window.addEventListener("keydown", k);
     return () => window.removeEventListener("keydown", k);
-  }, [go]);
+  }, [go, moreOpen]);
+  useEffect(() => {
+    if (!phone && moreOpen) setMoreOpen(false);
+  }, [phone, moreOpen]);
   const item = (k: string, icon: string, label: string, to: string, badge = 0) => (
     <a
       className={rail === k ? "on" : ""}
@@ -171,6 +241,7 @@ function Shell({ rail, back, children }: { rail: string; back: string | null; ch
       href={to}
       onClick={(e) => {
         e.preventDefault();
+        setMoreOpen(false);
         go(to);
       }}
     >
@@ -178,6 +249,7 @@ function Shell({ rail, back, children }: { rail: string; back: string | null; ch
       {badge > 0 && <span className="badge">{badge > 99 ? "99+" : badge}</span>}
     </a>
   );
+  const moreActive = rail === "pages" || rail === "files" || rail === "memory" || rail === "people";
   return (
     <div className={"app-root" + (back ? " has-detail" : "")}>
       <RailFrame>
@@ -185,16 +257,61 @@ function Shell({ rail, back, children }: { rail: string; back: string | null; ch
         {item("chats", "chat", "Chats", "/chats", unread)}
         {item("needs", "inbox", "Needs you", "/needs", pending.length)}
         {item("tasks", "board", "Tasks", "/tasks")}
-        {item("memory", "memory", "Memory", "/memory")}
-        {item("people", "users", "People and agents", "/people")}
+        {!phone && item("pages", "doc", "Pages", "/pages")}
+        {!phone && item("files", "folder", "Files", "/files")}
+        {!phone && item("memory", "memory", "Memory", "/memory")}
+        {!phone && item("people", "users", "People and agents", "/people")}
         <div className="bottom">
           {item("settings", "gear", "Settings", lowCredits ? "/settings/credits" : phone ? "/settings" : "/settings/server", lowCredits ? 1 : 0)}
+          {phone && (
+            <button
+              type="button"
+              className={"rail-more-btn" + (moreActive || moreOpen ? " on" : "")}
+              aria-label="More"
+              title="More"
+              aria-haspopup="menu"
+              aria-expanded={moreOpen}
+              onClick={() => setMoreOpen((v) => !v)}
+            >
+              <Icon n="more" size="lg" />
+            </button>
+          )}
           <span className="me" title={`${me.name} (you)`} onClick={() => go("/settings/server")}>
             <UserAv u={me} size={40} dot />
           </span>
         </div>
       </RailFrame>
       {children}
+      {phone && moreOpen && (
+        <div className="phone-more-backdrop" onMouseDown={() => setMoreOpen(false)}>
+          <div className="phone-more-sheet" role="menu" aria-label="More navigation" onMouseDown={(e) => e.stopPropagation()}>
+            {(
+              [
+                ["pages", "doc", "Pages", "/pages"],
+                ["files", "folder", "Files", "/files"],
+                ["memory", "memory", "Memory", "/memory"],
+                ["people", "users", "People and agents", "/people"],
+              ] as const
+            ).map(([k, icon, label, to]) => (
+              <button
+                key={k}
+                type="button"
+                role="menuitem"
+                className={"phone-more-item" + (rail === k ? " on" : "")}
+                onClick={() => {
+                  setMoreOpen(false);
+                  go(to);
+                }}
+              >
+                <span className="phone-more-ic">
+                  <Icon n={icon} />
+                </span>
+                <span>{label}</span>
+              </button>
+            ))}
+          </div>
+        </div>
+      )}
       {back && (
         <div className="phone-bar">
           <button className="btn ghost sm" onClick={() => go(back)}>
@@ -210,6 +327,7 @@ function Shell({ rail, back, children }: { rail: string; back: string | null; ch
           <button aria-label="Hide" onClick={() => setNoteHidden(true)}><Icon n="x" size="sm" /></button>
         </div>
       )}
+      <BrowserPip />
     </div>
   );
 }

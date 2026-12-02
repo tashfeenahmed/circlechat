@@ -254,6 +254,32 @@ export const DAY_OPTIONS: [number, string][] = [
   [0, "Sun"],
 ];
 
+export type WatchInterval = "15m" | "30m" | "1h" | "6h" | "24h";
+
+export const WATCH_INTERVAL_OPTIONS: [WatchInterval, string][] = [
+  ["15m", "Every 15 minutes"],
+  ["30m", "Every 30 minutes"],
+  ["1h", "Every hour"],
+  ["6h", "Every 6 hours"],
+  ["24h", "Every 24 hours"],
+];
+
+export const WATCH_EVERY_LABEL: Record<WatchInterval, string> = {
+  "15m": "Every 15 minutes",
+  "30m": "Every 30 minutes",
+  "1h": "Every hour",
+  "6h": "Every 6 hours",
+  "24h": "Every 24 hours",
+};
+
+export const WATCH_CHECK_LABEL: Record<WatchInterval, string> = {
+  "15m": "Checks every 15 minutes",
+  "30m": "Checks every 30 minutes",
+  "1h": "Checks every hour",
+  "6h": "Checks every 6 hours",
+  "24h": "Checks every 24 hours",
+};
+
 export function cronToPicker(expr: string): PickerState {
   const fallback: PickerState = { mode: "custom", minute: 0, time: "08:00", days: [1], dom: 1, custom: expr };
   const f = expr.trim().split(/\s+/);

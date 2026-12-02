@@ -160,6 +160,7 @@ CREATE TABLE IF NOT EXISTS triggers (
   last_run_minute TEXT NOT NULL DEFAULT '', until_ts INTEGER NOT NULL DEFAULT 0, paused_reason TEXT NOT NULL DEFAULT '',
   fail_streak INTEGER NOT NULL DEFAULT 0, run_at INTEGER NOT NULL DEFAULT 0,
   created_by_type TEXT NOT NULL DEFAULT 'user', created_by_id TEXT NOT NULL DEFAULT '', requested_by TEXT NOT NULL DEFAULT '',
+  watch_url TEXT NOT NULL DEFAULT '', watch_config TEXT NOT NULL DEFAULT '{}', watch_state TEXT NOT NULL DEFAULT '{}',
   created_at INTEGER NOT NULL
 );
 CREATE TABLE IF NOT EXISTS trigger_runs (
@@ -178,11 +179,99 @@ CREATE TABLE IF NOT EXISTS bridges (
   id TEXT PRIMARY KEY, kind TEXT NOT NULL, chat_id TEXT NOT NULL, external_id TEXT NOT NULL,
   secret_id TEXT NOT NULL DEFAULT '', config TEXT NOT NULL DEFAULT '{}', enabled INTEGER NOT NULL DEFAULT 1, created_at INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS telegram_bots (
+  id TEXT PRIMARY KEY,
+  bot_id TEXT NOT NULL DEFAULT '',
+  username TEXT NOT NULL DEFAULT '',
+  name TEXT NOT NULL DEFAULT '',
+  secret_id TEXT NOT NULL,
+  api_base TEXT NOT NULL DEFAULT '',
+  update_offset INTEGER NOT NULL DEFAULT 0,
+  state TEXT NOT NULL DEFAULT 'stopped',
+  last_error TEXT NOT NULL DEFAULT '',
+  enabled INTEGER NOT NULL DEFAULT 1,
+  created_by TEXT NOT NULL DEFAULT '',
+  created_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS telegram_link_codes (
+  code TEXT PRIMARY KEY,
+  bot_id TEXT NOT NULL REFERENCES telegram_bots(id) ON DELETE CASCADE,
+  chat_id TEXT NOT NULL REFERENCES chats(id) ON DELETE CASCADE,
+  created_by TEXT NOT NULL DEFAULT '',
+  created_at INTEGER NOT NULL,
+  expires_at INTEGER NOT NULL,
+  used_at INTEGER,
+  linked_bridge_id TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS telegram_link_codes_bot ON telegram_link_codes(bot_id);
+CREATE TABLE IF NOT EXISTS telegram_message_map (
+  bot_id TEXT NOT NULL REFERENCES telegram_bots(id) ON DELETE CASCADE,
+  telegram_chat_id TEXT NOT NULL,
+  telegram_msg_id INTEGER NOT NULL,
+  circlechat_msg_id TEXT NOT NULL,
+  ts INTEGER NOT NULL,
+  PRIMARY KEY (bot_id, telegram_chat_id, telegram_msg_id)
+);
+CREATE INDEX IF NOT EXISTS telegram_message_map_cc ON telegram_message_map(bot_id, telegram_chat_id, circlechat_msg_id);
+CREATE TABLE IF NOT EXISTS mailboxes (
+  id TEXT PRIMARY KEY,
+  agent_id TEXT UNIQUE NOT NULL REFERENCES agents(id) ON DELETE CASCADE,
+  chat_id TEXT NOT NULL REFERENCES chats(id) ON DELETE CASCADE,
+  address TEXT NOT NULL,
+  imap_host TEXT NOT NULL,
+  imap_port INTEGER NOT NULL DEFAULT 993,
+  imap_secure INTEGER NOT NULL DEFAULT 1,
+  smtp_host TEXT NOT NULL,
+  smtp_port INTEGER NOT NULL DEFAULT 465,
+  smtp_secure INTEGER NOT NULL DEFAULT 1,
+  username TEXT NOT NULL,
+  password_enc TEXT NOT NULL,
+  folder TEXT NOT NULL DEFAULT 'INBOX',
+  mode TEXT NOT NULL DEFAULT 'all' CHECK (mode IN ('all','unread_only')),
+  allow_from TEXT NOT NULL DEFAULT '',
+  mark_read INTEGER NOT NULL DEFAULT 0,
+  allow_new_email INTEGER NOT NULL DEFAULT 0,
+  allow_private_net INTEGER NOT NULL DEFAULT 0,
+  allow_insecure INTEGER NOT NULL DEFAULT 0,
+  instruction TEXT NOT NULL DEFAULT 'Read this email. Draft a reply and ask before sending.',
+  filter_from TEXT NOT NULL DEFAULT '',
+  filter_subject TEXT NOT NULL DEFAULT '',
+  last_uid INTEGER NOT NULL DEFAULT 0,
+  uid_validity INTEGER NOT NULL DEFAULT 0,
+  state TEXT NOT NULL DEFAULT 'stopped',
+  last_error TEXT NOT NULL DEFAULT '',
+  fail_streak INTEGER NOT NULL DEFAULT 0,
+  last_checked_at INTEGER NOT NULL DEFAULT 0,
+  last_email_at INTEGER NOT NULL DEFAULT 0,
+  created_by TEXT NOT NULL DEFAULT '',
+  created_at INTEGER NOT NULL,
+  paused_at INTEGER
+);
+CREATE TABLE IF NOT EXISTS mail_messages (
+  id TEXT PRIMARY KEY,
+  mailbox_id TEXT NOT NULL REFERENCES mailboxes(id) ON DELETE CASCADE,
+  direction TEXT NOT NULL CHECK (direction IN ('in','out')),
+  message_id_header TEXT NOT NULL DEFAULT '',
+  in_reply_to TEXT NOT NULL DEFAULT '',
+  references_header TEXT NOT NULL DEFAULT '',
+  thread_key TEXT NOT NULL DEFAULT '',
+  from_addr TEXT NOT NULL DEFAULT '',
+  from_name TEXT NOT NULL DEFAULT '',
+  to_addrs TEXT NOT NULL DEFAULT '',
+  subject TEXT NOT NULL DEFAULT '',
+  body_text TEXT NOT NULL DEFAULT '',
+  chat_message_id TEXT NOT NULL DEFAULT '',
+  uid INTEGER NOT NULL DEFAULT 0,
+  ts INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS mail_messages_mailbox_ts ON mail_messages(mailbox_id, ts);
+CREATE INDEX IF NOT EXISTS mail_messages_msgid ON mail_messages(mailbox_id, message_id_header);
+CREATE INDEX IF NOT EXISTS mail_messages_thread ON mail_messages(mailbox_id, thread_key);
 CREATE TABLE IF NOT EXISTS invites (
   id TEXT PRIMARY KEY, token_hash TEXT UNIQUE NOT NULL, role TEXT NOT NULL,
   name TEXT NOT NULL DEFAULT '', email TEXT NOT NULL DEFAULT '', chats TEXT NOT NULL DEFAULT '[]',
   created_by TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL,
-  used_at INTEGER, used_by TEXT, revoked_at INTEGER
+  used_at INTEGER, used_by TEXT, revoked_at INTEGER, emailed_at INTEGER
 );
 CREATE TABLE IF NOT EXISTS api_keys (
   id TEXT PRIMARY KEY, user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
@@ -190,6 +279,139 @@ CREATE TABLE IF NOT EXISTS api_keys (
   created_at INTEGER NOT NULL, last_used_at INTEGER, revoked_at INTEGER
 );
 CREATE INDEX IF NOT EXISTS api_keys_user ON api_keys(user_id);
+
+CREATE TABLE IF NOT EXISTS mail_settings (
+  id INTEGER PRIMARY KEY CHECK (id = 1),
+  host TEXT NOT NULL DEFAULT '',
+  port INTEGER NOT NULL DEFAULT 587,
+  secure INTEGER NOT NULL DEFAULT 0,
+  username TEXT NOT NULL DEFAULT '',
+  password_enc TEXT NOT NULL DEFAULT '',
+  from_name TEXT NOT NULL DEFAULT '',
+  from_email TEXT NOT NULL DEFAULT '',
+  updated_by TEXT NOT NULL DEFAULT '',
+  updated_at INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS oauth_providers (
+  id TEXT PRIMARY KEY CHECK (id IN ('google','microsoft')),
+  client_id TEXT NOT NULL DEFAULT '',
+  client_secret_enc TEXT NOT NULL DEFAULT '',
+  tenant TEXT NOT NULL DEFAULT 'common',
+  enabled_login INTEGER NOT NULL DEFAULT 0,
+  allowed_domains TEXT NOT NULL DEFAULT '[]',
+  auto_join INTEGER NOT NULL DEFAULT 0,
+  created_by TEXT NOT NULL DEFAULT '',
+  updated_at INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS oauth_states (
+  state TEXT PRIMARY KEY,
+  provider TEXT NOT NULL CHECK (provider IN ('google','microsoft')),
+  purpose TEXT NOT NULL CHECK (purpose IN ('login','invite','connect')),
+  verifier TEXT NOT NULL,
+  nonce TEXT NOT NULL DEFAULT '',
+  browser_hash TEXT NOT NULL,
+  meta TEXT NOT NULL DEFAULT '{}',
+  expires_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS oauth_states_expires ON oauth_states(expires_at);
+CREATE TABLE IF NOT EXISTS user_identities (
+  user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  provider TEXT NOT NULL CHECK (provider IN ('google','microsoft')),
+  subject TEXT NOT NULL,
+  email TEXT NOT NULL DEFAULT '',
+  created_at INTEGER NOT NULL,
+  PRIMARY KEY (provider, subject)
+);
+CREATE INDEX IF NOT EXISTS user_identities_user ON user_identities(user_id);
+
+CREATE TABLE IF NOT EXISTS password_resets (
+  id TEXT PRIMARY KEY,
+  user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  token_hash TEXT UNIQUE NOT NULL,
+  created_by TEXT NOT NULL DEFAULT '',
+  created_at INTEGER NOT NULL,
+  expires_at INTEGER NOT NULL,
+  used_at INTEGER
+);
+CREATE INDEX IF NOT EXISTS password_resets_user ON password_resets(user_id);
+
+CREATE TABLE IF NOT EXISTS push_subscriptions (
+  id TEXT PRIMARY KEY,
+  user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  endpoint TEXT UNIQUE NOT NULL,
+  p256dh TEXT NOT NULL,
+  auth TEXT NOT NULL,
+  user_agent TEXT NOT NULL DEFAULT '',
+  fail_count INTEGER NOT NULL DEFAULT 0,
+  created_at INTEGER NOT NULL,
+  last_ok_at INTEGER
+);
+CREATE INDEX IF NOT EXISTS push_subscriptions_user ON push_subscriptions(user_id);
+
+CREATE TABLE IF NOT EXISTS pages (
+  id TEXT PRIMARY KEY,
+  title TEXT NOT NULL,
+  icon TEXT NOT NULL DEFAULT '',
+  body TEXT NOT NULL DEFAULT '',
+  chat_id TEXT REFERENCES chats(id) ON DELETE SET NULL,
+  scope TEXT NOT NULL DEFAULT 'chat' CHECK (scope IN ('chat','workspace')),
+  version INTEGER NOT NULL DEFAULT 1,
+  created_by_type TEXT NOT NULL CHECK (created_by_type IN ('user','agent')),
+  created_by_id TEXT NOT NULL,
+  updated_by_type TEXT NOT NULL CHECK (updated_by_type IN ('user','agent')),
+  updated_by_id TEXT NOT NULL,
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL,
+  archived_at INTEGER,
+  share_token_hash TEXT UNIQUE,
+  share_created_at INTEGER,
+  share_created_by TEXT
+);
+CREATE INDEX IF NOT EXISTS pages_chat ON pages(chat_id);
+CREATE INDEX IF NOT EXISTS pages_updated ON pages(updated_at);
+CREATE TABLE IF NOT EXISTS page_versions (
+  id TEXT PRIMARY KEY,
+  page_id TEXT NOT NULL REFERENCES pages(id) ON DELETE CASCADE,
+  n INTEGER NOT NULL,
+  title TEXT NOT NULL,
+  body TEXT NOT NULL,
+  author_type TEXT NOT NULL CHECK (author_type IN ('user','agent')),
+  author_id TEXT NOT NULL,
+  note TEXT NOT NULL DEFAULT '',
+  ts INTEGER NOT NULL,
+  UNIQUE (page_id, n)
+);
+CREATE INDEX IF NOT EXISTS page_versions_page_n ON page_versions(page_id, n);
+CREATE TABLE IF NOT EXISTS page_comments (
+  id TEXT PRIMARY KEY,
+  page_id TEXT NOT NULL REFERENCES pages(id) ON DELETE CASCADE,
+  author_type TEXT NOT NULL CHECK (author_type IN ('user','agent')),
+  author_id TEXT NOT NULL,
+  body TEXT NOT NULL,
+  ts INTEGER NOT NULL,
+  resolved_at INTEGER
+);
+CREATE INDEX IF NOT EXISTS page_comments_page_ts ON page_comments(page_id, ts);
+
+CREATE TABLE IF NOT EXISTS logins (
+  id TEXT PRIMARY KEY,
+  name TEXT NOT NULL,
+  host TEXT NOT NULL,
+  username TEXT NOT NULL,
+  password_enc TEXT NOT NULL,
+  totp_secret_enc TEXT NOT NULL DEFAULT '',
+  totp_digits INTEGER NOT NULL DEFAULT 6,
+  totp_period INTEGER NOT NULL DEFAULT 30,
+  totp_algo TEXT NOT NULL DEFAULT 'SHA1',
+  notes TEXT NOT NULL DEFAULT '',
+  agents TEXT NOT NULL DEFAULT '[]',
+  created_by TEXT NOT NULL DEFAULT '',
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL,
+  last_used_at INTEGER,
+  last_used_by TEXT NOT NULL DEFAULT ''
+);
 `;
 
 // Columns added to existing tables after 2.0. CREATE TABLE IF NOT EXISTS does not change a table that
@@ -213,6 +435,10 @@ const ADDED_COLUMNS: [table: string, column: string, definition: string][] = [
   ["chat_reads", "marked_unread", "INTEGER NOT NULL DEFAULT 0"],
   ["deliveries", "source_message_id", "TEXT NOT NULL DEFAULT ''"],
   ["agents", "avatar", "TEXT NOT NULL DEFAULT ''"],
+  ["invites", "emailed_at", "INTEGER"],
+  ["triggers", "watch_url", "TEXT NOT NULL DEFAULT ''"],
+  ["triggers", "watch_config", "TEXT NOT NULL DEFAULT '{}'"],
+  ["triggers", "watch_state", "TEXT NOT NULL DEFAULT '{}'"],
 ];
 
 function addMissingColumns(db: DB): void {

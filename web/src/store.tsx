@@ -4,6 +4,8 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { api, type Agent, type Approval, type BusEvent, type Chat, type User } from "./api.ts";
 import { DraftWriter, clampDraft, loadUserDrafts } from "./drafts.ts";
+import { loadBrowserPrefs, saveBrowserPrefs, type BrowserPrefs } from "./ui/browserPrefs.ts";
+import { loadVoiceSettings, saveVoiceSettings, type VoiceSettings } from "./ui/voice.ts";
 
 // ---------------------------------------------------------------- router
 // ---------------------------------------------------------------- phone layout
@@ -62,11 +64,19 @@ function useSocket(enabled: boolean, onOpen: () => void): boolean {
     let stop = false;
     let delay = 500;
     let timer: number | undefined;
+    const sendPresence = () => {
+      if (ws && ws.readyState === WebSocket.OPEN) {
+        try {
+          ws.send(JSON.stringify({ type: "presence", visible: document.visibilityState === "visible" }));
+        } catch {}
+      }
+    };
     const connect = () => {
       ws = new WebSocket(`${location.protocol === "https:" ? "wss" : "ws"}://${location.host}/ws`);
       ws.onopen = () => {
         delay = 500;
         setUp(true);
+        sendPresence();
         openRef.current();
       };
       ws.onmessage = (m) => {
@@ -85,9 +95,11 @@ function useSocket(enabled: boolean, onOpen: () => void): boolean {
         delay = Math.min(delay * 2, 10_000);
       };
     };
+    document.addEventListener("visibilitychange", sendPresence);
     connect();
     return () => {
       stop = true;
+      document.removeEventListener("visibilitychange", sendPresence);
       clearTimeout(timer);
       ws?.close();
     };
@@ -129,6 +141,12 @@ interface Store {
   setDraft: (chatId: string, text: string) => void;
   clearDraft: (chatId: string) => void;
   clearAllDrafts: () => void;
+  voiceSettings: VoiceSettings;
+  updateVoiceSettings: (patch: Partial<VoiceSettings>) => void;
+  browserPrefs: BrowserPrefs;
+  updateBrowserPrefs: (patch: Partial<BrowserPrefs>) => void;
+  pipBrowser: { agentId: string; chatId?: string } | null;
+  setPipBrowser: (v: { agentId: string; chatId?: string } | null) => void;
 }
 const Ctx = createContext<Store | null>(null);
 export const useStore = (): Store => {
@@ -165,11 +183,31 @@ export function StoreProvider(props: { me: User; workspace: string; version: str
   if (!draftWriter.current) draftWriter.current = new DraftWriter(250);
   const [drafts, setDrafts] = useState<Record<string, string>>(() => loadUserDrafts(me.id));
   const [typingDraftChatId, setTypingDraftChatId] = useState("");
+  const [voiceSettings, setVoiceSettings] = useState<VoiceSettings>(() => loadVoiceSettings(me.id));
+  const [browserPrefs, setBrowserPrefs] = useState<BrowserPrefs>(() => loadBrowserPrefs(me.id, isPhone()));
+  const [pipBrowser, setPipBrowser] = useState<{ agentId: string; chatId?: string } | null>(null);
 
   useEffect(() => {
     setDrafts(loadUserDrafts(me.id));
     setTypingDraftChatId("");
+    setVoiceSettings(loadVoiceSettings(me.id));
+    setBrowserPrefs(loadBrowserPrefs(me.id, isPhone()));
+    setPipBrowser(null);
   }, [me.id]);
+
+  const updateVoiceSettings = useCallback(
+    (patch: Partial<VoiceSettings>) => {
+      setVoiceSettings(saveVoiceSettings(me.id, patch));
+    },
+    [me.id],
+  );
+
+  const updateBrowserPrefs = useCallback(
+    (patch: Partial<BrowserPrefs>) => {
+      setBrowserPrefs(saveBrowserPrefs(me.id, patch, isPhone()));
+    },
+    [me.id],
+  );
 
   useEffect(() => {
     const flush = () => draftWriter.current?.flushAll();
@@ -237,6 +275,19 @@ export function StoreProvider(props: { me: User; workspace: string; version: str
   useEffect(reloadAll, [reloadAll]);
   const online = useSocket(true, reloadAll);
 
+  // Navigate cleanly when a push notification click focuses this open window.
+  useEffect(() => {
+    if (typeof navigator === "undefined" || !("serviceWorker" in navigator)) return;
+    const onMsg = (ev: MessageEvent) => {
+      const d = ev.data;
+      if (d && d.type === "cc:navigate" && typeof d.url === "string" && d.url.startsWith("/") && !d.url.startsWith("//")) {
+        go(d.url);
+      }
+    };
+    navigator.serviceWorker.addEventListener("message", onMsg);
+    return () => navigator.serviceWorker.removeEventListener("message", onMsg);
+  }, [go]);
+
   const openChatId = /^\/chats\/([^/?]+)/.exec(path)?.[1] ?? "";
   const openRef = useRef(openChatId);
   openRef.current = openChatId;
@@ -250,6 +301,11 @@ export function StoreProvider(props: { me: User; workspace: string; version: str
   const chatReload = useRef<number | undefined>(undefined);
   useBus((e) => {
     if (e.type === "agent_status") setAgents((list) => list.map((a) => (a.id === e.agentId ? { ...a, status: e.status } : a)));
+    if (e.type === "browser_status") setAgents((list) => list.map((a) => (a.id === e.agentId ? { ...a, browser: e.status } : a)));
+    if (e.type === "browser_action")
+      setAgents((list) =>
+        list.map((a) => (a.id === e.agentId && a.browser ? { ...a, browser: { ...a.browser, currentAction: e.action } } : a)),
+      );
     if (e.type === "approval") {
       setPending((list) => {
         const rest = list.filter((x) => x.id !== e.approval.id);
@@ -315,8 +371,14 @@ export function StoreProvider(props: { me: User; workspace: string; version: str
       setDraft,
       clearDraft,
       clearAllDrafts,
+      voiceSettings,
+      updateVoiceSettings,
+      browserPrefs,
+      updateBrowserPrefs,
+      pipBrowser,
+      setPipBrowser,
     }),
-    [me, workspace, props.version, props.hosted, agents, users, chats, pending, online, path, go, toast, fail, reloadAgents, reloadUsers, reloadChats, reloadPending, openChatId, drafts, typingDraftChatId, setDraft, clearDraft, clearAllDrafts],
+    [me, workspace, props.version, props.hosted, agents, users, chats, pending, online, path, go, toast, fail, reloadAgents, reloadUsers, reloadChats, reloadPending, openChatId, drafts, typingDraftChatId, setDraft, clearDraft, clearAllDrafts, voiceSettings, updateVoiceSettings, browserPrefs, updateBrowserPrefs, pipBrowser],
   );
   return (
     <Ctx.Provider value={value}>

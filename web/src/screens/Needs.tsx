@@ -135,7 +135,22 @@ function Detail({ ap }: { ap: Approval }) {
         <code className="tool" style={{ background: "none", padding: 0, fontSize: 14 }}>
           {d.tool ?? (d.kind ? `sandbox.${d.kind}` : "action")}
         </code>
-        {d.tool ? (
+        {d.emailPreview ? (
+          <div className="email-ap-box" style={{ marginTop: 10 }}>
+            <div className="small">
+              <span className="muted">To:</span> {(d.emailPreview.to ?? []).join(", ")}
+            </div>
+            <div className="small">
+              <span className="muted">Subject:</span> <b>{d.emailPreview.subject}</b>
+            </div>
+            {d.emailPreview.attachments?.length > 0 && (
+              <div className="small">
+                <span className="muted">Attachments:</span> {d.emailPreview.attachments.join(", ")}
+              </div>
+            )}
+            <div className="email-ap-body">{d.emailPreview.body}</div>
+          </div>
+        ) : d.tool ? (
           <pre className="json" style={{ marginTop: 10 }}>
             {JSON.stringify(d.args ?? {}, null, 2)}
           </pre>

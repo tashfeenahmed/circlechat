@@ -1,18 +1,32 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-// Settings: server (and, for the owner, data export and delete), engines, models and keys (with spend), Slack bridge,
+// Settings: server (and, for the owner, data export and delete), engines, models and keys (with spend), Chat apps (Telegram and Slack),
 // and the integrations: apps, MCP servers, triggers and the tool log.
-import { useCallback, useEffect, useState, type FormEvent } from "react";
-import { api, type ApiKey } from "../api.ts";
+import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from "react";
+import { api, type ApiKey, type MailSettings, type OAuthProviderConfig, type OAuthProviderId, type PushDevice } from "../api.ts";
 import { useStore } from "../store.tsx";
 import { triggerInstall, usePwaInstall } from "../pwa.ts";
-import { AgentAv, COLOURS, EngIcon, Empty, Icon, Modal, UserAv, ago, dollars } from "../ui/ui.tsx";
-import { chatTitle } from "./Chats.tsx";
-import { Apps, McpServers, ToolLog, Triggers } from "./Integrations.tsx";
+import { AgentAv, COLOURS, EngIcon, Empty, GoogleMark, Icon, MicrosoftMark, Modal, Toggle, UserAv, ago, dollars } from "../ui/ui.tsx";
+import {
+  DICTATION_SHORTCUT_LABEL,
+  MAX_SPEECH_RATE,
+  MIN_SPEECH_RATE,
+  RECOGNITION_LANGUAGES,
+  SpeechQueue,
+  createBrowserVoiceDriver,
+  groupVoicesByLanguage,
+  isSpeechRecognitionSupported,
+  isSpeechSynthesisSupported,
+  resolveRecognitionLang,
+  type SpeechVoiceLike,
+} from "../ui/voice.ts";
+import { Apps, ChatApps, McpServers, ToolLog, Triggers } from "./Integrations.tsx";
+import { Logins } from "./Logins.tsx";
 
 export function SettingsScreen({ section, id }: { section: string; id?: string }) {
   const { go, hosted, isAdmin } = useStore();
+  const activeSection = section === "slack" ? "chat-apps" : section;
   const it = (k: string, icon: string, label: string, sub: string) => (
-    <div key={k} className={"row-chat" + (section === k ? " on" : "")} onClick={() => go(`/settings/${k}`)}>
+    <div key={k} className={"row-chat" + (activeSection === k ? " on" : "")} onClick={() => go(`/settings/${k}`)}>
       <span style={{ width: 40, height: 40, borderRadius: 12, background: "var(--bg)", display: "grid", placeItems: "center", color: "var(--ink-2)", flex: "none" }}>
         <Icon n={icon} />
       </span>
@@ -32,31 +46,39 @@ export function SettingsScreen({ section, id }: { section: string; id?: string }
         </div>
         <div className="scroll" style={{ marginTop: 8 }}>
           {it("server", "server", "Server", "Workspace, you, notifications")}
+          {isAdmin && it("email", "mail", "Email", "Password resets and invites")}
+          {it("voice", "mic", "Voice", "Dictation, reading aloud, voice mode")}
           {it("keys", "key", "API keys", "Personal keys for scripts")}
+          {isAdmin && it("oauth", "lock", "Sign-in and app connections", "Google and Microsoft OAuth")}
           {hosted && isAdmin && it("credits", "dollar", "Credits", "AI credits for CircleChat models")}
           {hosted && isAdmin && it("hosting", "globe", "Hosting", "Plan, backups, server, domain")}
           {it("engines", "cpu", "Engines", "The CLI agents on this server")}
           {it("models", "sliders", "Models and keys", "Providers and spending")}
-          {it("slack", "link", "Slack bridge", "Mirror a chat to Slack")}
           <div className="label" style={{ padding: "18px 24px 6px" }}>Integrations</div>
+          {it("chat-apps", "chat", "Chat apps", "Telegram and Slack")}
           {it("apps", "plug", "Apps", "Slack, Notion, GitHub and more")}
+          {it("logins", "lock", "Website logins", "Passwords and 2FA for agents")}
           {it("mcp", "server", "MCP servers", "Bring any MCP tool")}
-          {it("triggers", "zap", "Triggers", "Webhooks and schedules")}
+          {it("triggers", "zap", "Triggers", "Webhooks, schedules and watches")}
           {it("log", "list", "Tool log", "Every call, tamper-evident")}
         </div>
       </div>
       <div className="convo pane" style={{ background: "var(--bg)" }}>
-        {section === "server" && <Server />}
-        {section === "keys" && <ApiKeys />}
-        {section === "hosting" && hosted && isAdmin && <Hosting />}
-        {section === "credits" && hosted && isAdmin && <Credits />}
-        {section === "engines" && <Engines />}
-        {section === "models" && <Models />}
-        {section === "slack" && <Slack />}
-        {section === "apps" && <Apps />}
-        {section === "mcp" && <McpServers id={id} />}
-        {section === "triggers" && <Triggers id={id} />}
-        {section === "log" && <ToolLog />}
+        {activeSection === "server" && <Server />}
+        {activeSection === "email" && isAdmin && <EmailSettings />}
+        {activeSection === "voice" && <VoiceSettingsPane />}
+        {activeSection === "keys" && <ApiKeys />}
+        {activeSection === "oauth" && isAdmin && <OAuthSettings />}
+        {activeSection === "hosting" && hosted && isAdmin && <Hosting />}
+        {activeSection === "credits" && hosted && isAdmin && <Credits />}
+        {activeSection === "engines" && <Engines />}
+        {activeSection === "models" && <Models />}
+        {activeSection === "chat-apps" && <ChatApps />}
+        {activeSection === "apps" && <Apps />}
+        {activeSection === "logins" && <Logins />}
+        {activeSection === "mcp" && <McpServers id={id} />}
+        {activeSection === "triggers" && <Triggers id={id} />}
+        {activeSection === "log" && <ToolLog />}
       </div>
     </div>
   );
@@ -64,15 +86,88 @@ export function SettingsScreen({ section, id }: { section: string; id?: string }
 
 // ---------------------------------------------------------------- server
 function Server() {
-  const { workspace, setWorkspace, version, me, isAdmin, fail, toast, hosted, clearAllDrafts } = useStore();
+  const { workspace, setWorkspace, version, me, isAdmin, fail, toast, hosted, clearAllDrafts, browserPrefs, updateBrowserPrefs } = useStore();
   const [name, setName] = useState(workspace);
+  const [publicPages, setPublicPages] = useState(true);
   const [perm, setPerm] = useState(typeof Notification === "undefined" ? "unsupported" : Notification.permission);
   const [changingPw, setChangingPw] = useState(false);
+  const [br, setBr] = useState({
+    loaded: false,
+    enabled: !hosted,
+    idleMin: "10",
+    maxBrowsers: "2",
+    savedIdleMin: "10",
+    savedMax: "2",
+    available: true,
+    reason: "",
+  });
   const pwa = usePwaInstall();
+  useEffect(() => {
+    api
+      .get("/api/settings")
+      .then((s) => {
+        if (typeof s.publicPagesEnabled === "boolean") setPublicPages(s.publicPagesEnabled);
+        const idle = String(s.browserIdleMin ?? 10);
+        const max = String(s.browserMax ?? 2);
+        setBr({
+          loaded: true,
+          enabled: !!s.browserEnabled,
+          idleMin: idle,
+          maxBrowsers: max,
+          savedIdleMin: idle,
+          savedMax: max,
+          available: !!s.browserAvailable,
+          reason: String(s.browserReason ?? ""),
+        });
+      })
+      .catch(() => {});
+  }, []);
+  const togglePublicPages = async (next: boolean) => {
+    setPublicPages(next);
+    try {
+      await api.put("/api/settings", { publicPagesEnabled: next });
+      toast(next ? "Public share links allowed" : "Public share links turned off");
+    } catch (e) {
+      setPublicPages(!next);
+      fail(e);
+    }
+  };
   const save = async () => {
     try {
       await api.put("/api/settings", { workspace: name });
       setWorkspace(name);
+      toast("Saved");
+    } catch (e) {
+      fail(e);
+    }
+  };
+  const toggleBrowser = async (on: boolean) => {
+    try {
+      await api.put("/api/settings", { browserEnabled: on });
+      const s = await api.get("/api/settings");
+      setBr((cur) => ({
+        ...cur,
+        enabled: !!s.browserEnabled,
+        available: !!s.browserAvailable,
+        reason: String(s.browserReason ?? ""),
+      }));
+      toast(on ? "Agent browser turned on" : "Agent browser turned off");
+    } catch (e) {
+      fail(e);
+    }
+  };
+  const saveBrowserLimits = async () => {
+    const idleMin = Math.min(120, Math.max(1, Math.round(Number(br.idleMin) || 10)));
+    const maxBrowsers = Math.min(10, Math.max(1, Math.round(Number(br.maxBrowsers) || 2)));
+    try {
+      await api.put("/api/settings", { browserIdleMin: idleMin, browserMax: maxBrowsers });
+      setBr((cur) => ({
+        ...cur,
+        idleMin: String(idleMin),
+        maxBrowsers: String(maxBrowsers),
+        savedIdleMin: String(idleMin),
+        savedMax: String(maxBrowsers),
+      }));
       toast("Saved");
     } catch (e) {
       fail(e);
@@ -115,9 +210,106 @@ function Server() {
           Version
           <span className="right num">{version}</span>
         </div>
+        <div className="it">
+          <div className="grow">
+            Allow public share links
+            <div className="small muted">Let people share read-only page links outside this workspace. Turning this off disables existing links.</div>
+          </div>
+          <Toggle on={publicPages} disabled={!isAdmin} label="Allow public share links" onChange={togglePublicPages} />
+        </div>
       </div>
+      {br.loaded && (
+        <>
+          <div className="sect">Agent browser</div>
+          <div className="group">
+            <div className="it">
+              <span className="ic">
+                <Icon n="globe" />
+              </span>
+              <div className="grow">
+                Agent browser
+                <div className="small muted">
+                  {br.enabled && !br.available && br.reason
+                    ? br.reason
+                    : br.enabled
+                      ? "Agents can open web pages in a sandboxed browser. People can watch live and take control."
+                      : hosted
+                        ? "Off by default on hosted workspaces. Turn on to let agents browse the web."
+                        : "Turned off for this workspace."}
+                </div>
+              </div>
+              <Toggle on={br.enabled} onChange={toggleBrowser} disabled={!isAdmin} label="Agent browser" />
+            </div>
+            {br.enabled && (
+              <>
+                <div className="it">
+                  <div className="grow">
+                    Stop after idle
+                    <div className="small muted">Minutes before an unused browser stops</div>
+                  </div>
+                  <span className="right" style={{ gap: 8 }}>
+                    <input
+                      className="input sm num"
+                      style={{ width: 84 }}
+                      inputMode="numeric"
+                      aria-label="Idle timeout in minutes"
+                      disabled={!isAdmin}
+                      value={br.idleMin}
+                      onChange={(e) => setBr((cur) => ({ ...cur, idleMin: e.target.value.replace(/[^0-9]/g, "") }))}
+                    />
+                    <span className="small muted">min</span>
+                  </span>
+                </div>
+                <div className="it">
+                  <div className="grow">
+                    Maximum browsers at once
+                    <div className="small muted">Extra requests wait up to 30 seconds for a slot</div>
+                  </div>
+                  <span className="right" style={{ gap: 8 }}>
+                    <input
+                      className="input sm num"
+                      style={{ width: 84 }}
+                      inputMode="numeric"
+                      aria-label="Maximum browsers at once"
+                      disabled={!isAdmin}
+                      value={br.maxBrowsers}
+                      onChange={(e) => setBr((cur) => ({ ...cur, maxBrowsers: e.target.value.replace(/[^0-9]/g, "") }))}
+                    />
+                    {isAdmin && (
+                      <button
+                        className="btn sm"
+                        disabled={br.idleMin === br.savedIdleMin && br.maxBrowsers === br.savedMax}
+                        onClick={saveBrowserLimits}
+                      >
+                        Save
+                      </button>
+                    )}
+                  </span>
+                </div>
+              </>
+            )}
+          </div>
+        </>
+      )}
       <div className="sect">This device</div>
       <div className="group">
+        <div className="it">
+          <span className="ic">
+            <Icon n="globe" />
+          </span>
+          <div className="grow">
+            Open the browser panel automatically when an agent starts browsing
+            <div className="small muted">Show the live browser beside the chat as soon as an agent opens a page.</div>
+          </div>
+          <Toggle
+            on={browserPrefs.autoOpen}
+            onChange={(v) => {
+              updateBrowserPrefs({ autoOpen: v });
+              toast(v ? "Auto-open browser panel turned on" : "Auto-open browser panel turned off");
+            }}
+            label="Open the browser panel automatically when an agent starts browsing"
+          />
+        </div>
         <div className="it">
           <span className="ic">
             <Icon n="bell" />
@@ -135,6 +327,7 @@ function Server() {
           )}
           {perm === "granted" && <span className="status done">On</span>}
         </div>
+        {!pwa.desktop && <PushAlertsRow pwa={pwa} onPermChange={setPerm} />}
         {!pwa.standalone && !pwa.desktop && (
           <div className="it">
             <span className="ic">
@@ -190,12 +383,684 @@ function Server() {
   );
 }
 
+function urlBase64ToUint8Array(base64: string): Uint8Array<ArrayBuffer> {
+  const pad = "=".repeat((4 - (base64.length % 4)) % 4);
+  const raw = atob((base64 + pad).replace(/-/g, "+").replace(/_/g, "/"));
+  const buf = new ArrayBuffer(raw.length);
+  const out = new Uint8Array(buf);
+  for (let i = 0; i < raw.length; i++) out[i] = raw.charCodeAt(i);
+  return out;
+}
+
+function arrayBufferToBase64Url(buf: ArrayBuffer | null): string {
+  if (!buf) return "";
+  const bytes = new Uint8Array(buf);
+  let bin = "";
+  for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+  return btoa(bin).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/g, "");
+}
+
+function PushAlertsRow({
+  pwa,
+  onPermChange,
+}: {
+  pwa: { standalone: boolean; desktop: boolean; iosSafari: boolean };
+  onPermChange: (p: NotificationPermission) => void;
+}) {
+  const { me, fail, toast } = useStore();
+  const storageKey = `cc:push:device:${me.id}`;
+  const supported = typeof window !== "undefined" && "serviceWorker" in navigator && "PushManager" in window && typeof Notification !== "undefined";
+  const needsInstall = pwa.iosSafari && !pwa.standalone;
+  const [perm, setPerm] = useState<string>(typeof Notification === "undefined" ? "unsupported" : Notification.permission);
+  const [devices, setDevices] = useState<PushDevice[]>([]);
+  const [localId, setLocalId] = useState<string>(() => {
+    try {
+      return localStorage.getItem(storageKey) ?? "";
+    } catch {
+      return "";
+    }
+  });
+  const [hasSub, setHasSub] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [testing, setTesting] = useState(false);
+
+  const loadDevices = useCallback(async () => {
+    try {
+      const r = await api.get<{ devices: PushDevice[] }>("/api/push");
+      setDevices(r.devices);
+      return r.devices;
+    } catch {
+      return [];
+    }
+  }, []);
+
+  useEffect(() => {
+    let alive = true;
+    void loadDevices();
+    if (!supported) return;
+    const checkSub = async () => {
+      try {
+        const reg = await Promise.race([
+          navigator.serviceWorker.ready,
+          new Promise<null>((r) => setTimeout(() => r(null), 1500)),
+        ]);
+        const sub = await reg?.pushManager?.getSubscription();
+        if (alive) setHasSub(!!sub);
+      } catch {}
+    };
+    void checkSub();
+    return () => {
+      alive = false;
+    };
+  }, [loadDevices, supported]);
+
+  const localDeviceActive = !!localId && devices.some((d) => d.id === localId);
+  const isOn = hasSub || localDeviceActive;
+  const blocked = perm === "denied";
+
+  const toggle = async (next: boolean) => {
+    if (busy || !supported || needsInstall || blocked) return;
+    setBusy(true);
+    try {
+      if (next) {
+        let p = Notification.permission;
+        if (p === "default") {
+          p = await Notification.requestPermission();
+          setPerm(p);
+          onPermChange(p);
+        }
+        if (p !== "granted") {
+          if (p === "denied") toast("Notifications are blocked in your browser settings", true);
+          return;
+        }
+        const reg =
+          (await navigator.serviceWorker.getRegistration()) ??
+          (await navigator.serviceWorker.register("/sw.js"));
+        await navigator.serviceWorker.ready;
+        const { publicKey } = await api.get<{ publicKey: string }>("/api/push/key");
+        let sub = await reg.pushManager.getSubscription();
+        if (!sub) {
+          sub = await reg.pushManager.subscribe({
+            userVisibleOnly: true,
+            applicationServerKey: urlBase64ToUint8Array(publicKey),
+          });
+        }
+        const jsonSub = typeof sub.toJSON === "function" ? sub.toJSON() : null;
+        const p256dh = jsonSub?.keys?.p256dh || arrayBufferToBase64Url(sub.getKey?.("p256dh") ?? null);
+        const auth = jsonSub?.keys?.auth || arrayBufferToBase64Url(sub.getKey?.("auth") ?? null);
+        const r = await api.post<{ device: PushDevice }>("/api/push/subscribe", {
+          endpoint: sub.endpoint,
+          keys: { p256dh, auth },
+        });
+        try {
+          localStorage.setItem(storageKey, r.device.id);
+        } catch {}
+        setLocalId(r.device.id);
+        setHasSub(true);
+        await loadDevices();
+        toast("Alerts turned on for this device");
+      } else {
+        try {
+          const reg = await navigator.serviceWorker.getRegistration();
+          const sub = await reg?.pushManager?.getSubscription();
+          if (sub) await sub.unsubscribe();
+        } catch {}
+        if (localId) {
+          await api.del(`/api/push/${localId}`).catch(() => {});
+          try {
+            localStorage.removeItem(storageKey);
+          } catch {}
+        }
+        setLocalId("");
+        setHasSub(false);
+        await loadDevices();
+        toast("Alerts turned off for this device");
+      }
+    } catch (e) {
+      fail(e);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const removeDevice = async (d: PushDevice) => {
+    try {
+      await api.del(`/api/push/${d.id}`);
+      if (d.id === localId) {
+        try {
+          const reg = await navigator.serviceWorker.getRegistration();
+          const sub = await reg?.pushManager?.getSubscription();
+          if (sub) await sub.unsubscribe();
+        } catch {}
+        try {
+          localStorage.removeItem(storageKey);
+        } catch {}
+        setLocalId("");
+        setHasSub(false);
+      }
+      await loadDevices();
+      toast("Device removed");
+    } catch (e) {
+      fail(e);
+    }
+  };
+
+  const sendTest = async () => {
+    if (testing) return;
+    setTesting(true);
+    try {
+      const r = await api.post<{ ok: boolean; sent: number; failed: number }>("/api/push/test");
+      if (r.sent > 0) toast("Test alert sent");
+      else toast("Could not reach your subscribed devices", true);
+      await loadDevices();
+    } catch (e) {
+      fail(e);
+    } finally {
+      setTesting(false);
+    }
+  };
+
+  const helpText = blocked
+    ? "Notifications are blocked. Allow them for this site in your browser settings."
+    : needsInstall
+      ? "Install the app first, then turn this on."
+      : !supported
+        ? "This browser does not support background alerts."
+        : "Get alerts for DMs, @mentions and approvals even when CircleChat is closed.";
+
+  return (
+    <div className="it push-block">
+      <div className="push-head">
+        <span className="ic">
+          <Icon n="bell" />
+        </span>
+        <div className="grow" style={{ minWidth: 0 }}>
+          <div>Phone and desktop alerts</div>
+          <div className="small muted">{helpText}</div>
+        </div>
+        <div className="push-switch-wrap">
+          <span className="small muted">On this device</span>
+          <Toggle on={isOn} onChange={toggle} disabled={busy || blocked || needsInstall || !supported} label="On this device" />
+        </div>
+      </div>
+      {devices.length > 0 && (
+        <div className="push-devices">
+          <div className="push-devices-bar">
+            <span className="small muted" style={{ fontWeight: 600 }}>Your devices</span>
+            <button type="button" className="btn sm" disabled={testing} onClick={sendTest}>
+              {testing ? "Sending…" : "Send a test"}
+            </button>
+          </div>
+          {devices.map((d) => (
+            <div key={d.id} className="push-device-row">
+              <div className="grow" style={{ minWidth: 0 }}>
+                <div style={{ fontWeight: 500, fontSize: 14 }}>
+                  {d.label}
+                  {d.id === localId ? (
+                    <span className="small muted" style={{ whiteSpace: "nowrap" }}> · this device</span>
+                  ) : null}
+                </div>
+                <div className="small muted">
+                  Added {shortDate(d.createdAt)} · Last alert {d.lastOkAt ? ago(d.lastOkAt) : "none yet"}
+                </div>
+              </div>
+              <button type="button" className="btn sm ghost danger" onClick={() => removeDevice(d)}>
+                Remove
+              </button>
+            </div>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}
+
+// ---------------------------------------------------------------- outgoing email
+function EmailSettings() {
+  const { me, fail, toast } = useStore();
+  const [saved, setSaved] = useState<MailSettings | null>(null);
+  const [host, setHost] = useState("");
+  const [port, setPort] = useState("587");
+  const [secure, setSecure] = useState(false);
+  const [username, setUsername] = useState("");
+  const [password, setPassword] = useState("");
+  const [fromName, setFromName] = useState("");
+  const [fromEmail, setFromEmail] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [testing, setTesting] = useState(false);
+  const [testResult, setTestResult] = useState<{ ok: boolean; text: string } | null>(null);
+  const [confirmRemove, setConfirmRemove] = useState(false);
+
+  const apply = useCallback((m: MailSettings) => {
+    setSaved(m);
+    setHost(m.host);
+    setPort(String(m.port || 587));
+    setSecure(m.secure);
+    setUsername(m.username);
+    setPassword("");
+    setFromName(m.fromName);
+    setFromEmail(m.fromEmail);
+  }, []);
+
+  useEffect(() => {
+    api
+      .get<MailSettings>("/api/mail")
+      .then(apply)
+      .catch(fail);
+  }, [apply, fail]);
+
+  const isEnv = saved?.source === "env";
+
+  const save = async (e?: FormEvent) => {
+    e?.preventDefault();
+    if (busy || isEnv) return;
+    setBusy(true);
+    setTestResult(null);
+    try {
+      const payload: Record<string, unknown> = {
+        host: host.trim(),
+        port: Number(port) || 587,
+        secure,
+        username: username.trim(),
+        fromName: fromName.trim(),
+        fromEmail: fromEmail.trim(),
+      };
+      if (password !== "") payload.password = password;
+      const r = await api.put<MailSettings>("/api/mail", payload);
+      apply(r);
+      toast("Email settings saved");
+    } catch (err) {
+      fail(err);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const sendTest = async () => {
+    if (testing) return;
+    setTesting(true);
+    setTestResult(null);
+    try {
+      const r = await api.post<{ ok: boolean; to?: string; error?: string }>("/api/mail/test");
+      if (r.ok) {
+        setTestResult({ ok: true, text: `Test email sent to ${r.to || me.email}.` });
+      } else {
+        setTestResult({ ok: false, text: r.error || "Could not send test email." });
+      }
+    } catch (err) {
+      setTestResult({ ok: false, text: err instanceof Error ? err.message : String(err) });
+    } finally {
+      setTesting(false);
+    }
+  };
+
+  const remove = async () => {
+    if (busy) return;
+    setBusy(true);
+    setTestResult(null);
+    try {
+      const r = await api.del<MailSettings>("/api/mail");
+      apply(r);
+      setConfirmRemove(false);
+      toast("Email settings removed");
+    } catch (err) {
+      fail(err);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <div className="page">
+      <div className="row">
+        <h2 className="h2">Email</h2>
+        {saved?.configured && (
+          <span className="status done" style={{ marginLeft: "auto" }}>
+            <Icon n="check" />
+            Connected
+          </span>
+        )}
+      </div>
+      <p className="muted" style={{ marginTop: 4 }}>
+        Used to send password reset links and team invites.
+      </p>
+
+      {isEnv && (
+        <div className="mail-env-note" role="status">
+          <Icon n="server" size="sm" />
+          <span>Configured by environment variables on this server. Edit them there to make changes.</span>
+        </div>
+      )}
+
+      <form className="mail-card form" onSubmit={save}>
+        <div className="mail-host-row">
+          <div>
+            <label className="label" htmlFor="mail-host">SMTP host</label>
+            <input
+              id="mail-host"
+              className="input sm"
+              value={host}
+              onChange={(e) => setHost(e.target.value)}
+              placeholder="smtp.example.com"
+              disabled={isEnv}
+              required
+            />
+          </div>
+          <div>
+            <label className="label" htmlFor="mail-port">Port</label>
+            <input
+              id="mail-port"
+              className="input sm num"
+              type="number"
+              min={1}
+              max={65535}
+              value={port}
+              onChange={(e) => setPort(e.target.value)}
+              placeholder="587"
+              disabled={isEnv}
+              required
+            />
+          </div>
+        </div>
+
+        <div className="mail-toggle-row">
+          <div className="grow">
+            <div style={{ fontWeight: 500 }}>Use TLS</div>
+            <div className="small muted">Connect over implicit TLS (usually port 465).</div>
+          </div>
+          <Toggle on={secure} onChange={setSecure} disabled={isEnv} label="Use TLS" />
+        </div>
+
+        <div className="field-row mail-fields-row">
+          <div>
+            <label className="label" htmlFor="mail-user">Username</label>
+            <input
+              id="mail-user"
+              className="input sm"
+              value={username}
+              onChange={(e) => setUsername(e.target.value)}
+              placeholder="Optional"
+              autoComplete="off"
+              disabled={isEnv}
+            />
+          </div>
+          <div>
+            <div className="mail-label-row">
+              <label className="label" htmlFor="mail-pass" style={{ marginBottom: 0 }}>Password</label>
+              {saved?.hasPassword && <span className="mail-saved-pill">Saved</span>}
+            </div>
+            <input
+              id="mail-pass"
+              className="input sm"
+              type="password"
+              value={password}
+              onChange={(e) => setPassword(e.target.value)}
+              placeholder={saved?.hasPassword ? "Leave blank to keep" : "Optional"}
+              autoComplete="new-password"
+              disabled={isEnv}
+            />
+          </div>
+        </div>
+
+        <div className="field-row mail-fields-row">
+          <div>
+            <label className="label" htmlFor="mail-from-name">From name</label>
+            <input
+              id="mail-from-name"
+              className="input sm"
+              value={fromName}
+              onChange={(e) => setFromName(e.target.value)}
+              placeholder="CircleChat"
+              disabled={isEnv}
+            />
+          </div>
+          <div>
+            <label className="label" htmlFor="mail-from-email">From address</label>
+            <input
+              id="mail-from-email"
+              className="input sm"
+              type="email"
+              value={fromEmail}
+              onChange={(e) => setFromEmail(e.target.value)}
+              placeholder="noreply@example.com"
+              disabled={isEnv}
+              required
+            />
+          </div>
+        </div>
+
+        {testResult && (
+          <div className={testResult.ok ? "ok-msg" : "err-msg"} role="status">
+            {testResult.text}
+          </div>
+        )}
+
+        <div className="mail-actions">
+          {!isEnv && (
+            <button type="submit" className="btn primary" disabled={busy || !host.trim() || !fromEmail.trim()}>
+              Save
+            </button>
+          )}
+          <button type="button" className="btn" disabled={testing || !saved?.configured} onClick={sendTest}>
+            {testing ? "Sending…" : "Send a test email"}
+          </button>
+          {saved?.source === "settings" && !confirmRemove && (
+            <button type="button" className="btn ghost danger" style={{ marginLeft: "auto" }} onClick={() => setConfirmRemove(true)}>
+              Remove
+            </button>
+          )}
+          {saved?.source === "settings" && confirmRemove && (
+            <span className="mail-remove-confirm">
+              <button type="button" className="btn sm ghost" onClick={() => setConfirmRemove(false)}>
+                Cancel
+              </button>
+              <button type="button" className="btn sm danger" disabled={busy} onClick={remove}>
+                Confirm remove
+              </button>
+            </span>
+          )}
+        </div>
+      </form>
+      <p className="small muted" style={{ marginTop: 12 }}>
+        The password is encrypted in the server vault and never shown again. Without email set up, invite and reset links can still be copied by hand.
+      </p>
+    </div>
+  );
+}
+
+// ---------------------------------------------------------------- voice
+function VoiceSettingsPane() {
+  const { voiceSettings, updateVoiceSettings, toast } = useStore();
+  const canRecognize = useMemo(() => isSpeechRecognitionSupported(), []);
+  const canSpeak = useMemo(() => isSpeechSynthesisSupported(), []);
+  const browserLang = typeof navigator !== "undefined" && navigator.language ? navigator.language : "en-US";
+  const [voices, setVoices] = useState<SpeechVoiceLike[]>(() => {
+    if (!canSpeak) return [];
+    try {
+      return window.speechSynthesis.getVoices();
+    } catch {
+      return [];
+    }
+  });
+  const [testing, setTesting] = useState(false);
+  const queueRef = useRef<SpeechQueue | null>(null);
+
+  useEffect(() => {
+    if (!canSpeak) return;
+    const synth = window.speechSynthesis;
+    const refresh = () => {
+      try {
+        setVoices(synth.getVoices());
+      } catch {}
+    };
+    refresh();
+    synth.addEventListener?.("voiceschanged", refresh);
+    return () => {
+      synth.removeEventListener?.("voiceschanged", refresh);
+      queueRef.current?.stop();
+    };
+  }, [canSpeak]);
+
+  const voiceGroups = useMemo(() => groupVoicesByLanguage(voices), [voices]);
+
+  const toggleTestVoice = () => {
+    if (!canSpeak) return;
+    if (!queueRef.current) queueRef.current = new SpeechQueue(createBrowserVoiceDriver());
+    if (testing) {
+      queueRef.current.stop();
+      setTesting(false);
+      return;
+    }
+    setTesting(true);
+    const started = queueRef.current.speak("Hello from CircleChat. This is how agent replies will sound.", {
+      cleanMarkdown: false,
+      voiceUri: voiceSettings.voiceUri,
+      rate: voiceSettings.rate,
+      lang: resolveRecognitionLang(voiceSettings.recognitionLang, browserLang),
+      onEnd: () => setTesting(false),
+      onError: (msg) => {
+        setTesting(false);
+        toast(msg, true);
+      },
+    });
+    if (!started) setTesting(false);
+  };
+
+  return (
+    <div className="page">
+      <h2 className="h2">Voice</h2>
+      <p className="muted" style={{ marginTop: 4 }}>
+        Dictation, reading aloud and hands-free voice mode on this device.
+      </p>
+
+      <div className="voice-settings-note" role="note">
+        <span className="ic">
+          <Icon n="mic" size="sm" />
+        </span>
+        <div className="grow">
+          Dictation uses your browser's built-in speech recognition. In Chrome and Edge, your browser may send audio to its speech service to recognise it. CircleChat never receives or stores audio.
+        </div>
+      </div>
+
+      <div className="sect">Dictation</div>
+      <div className="group">
+        <div className="it">
+          <div className="grow">
+            Recognition language
+            {!canRecognize && <div className="small muted">Dictation is not available in this browser.</div>}
+          </div>
+          <select
+            className="input sm voice-select"
+            aria-label="Recognition language"
+            value={voiceSettings.recognitionLang}
+            disabled={!canRecognize}
+            onChange={(e) => updateVoiceSettings({ recognitionLang: e.target.value })}
+          >
+            <option value="">Browser default ({browserLang})</option>
+            {RECOGNITION_LANGUAGES.map(([code, label]) => (
+              <option key={code} value={code}>
+                {label}
+              </option>
+            ))}
+          </select>
+        </div>
+        <div className="it">
+          <div className="grow">
+            Keyboard shortcut
+            <div className="small muted">Toggle dictation in any chat composer.</div>
+          </div>
+          <span className="right">
+            <kbd className="voice-kbd">{DICTATION_SHORTCUT_LABEL}</kbd>
+          </span>
+        </div>
+      </div>
+
+      <div className="sect">Reading aloud</div>
+      <div className="group">
+        {!canSpeak ? (
+          <div className="it small muted">Reading aloud is not available in this browser.</div>
+        ) : (
+          <>
+            <div className="it">
+              <div className="grow">
+                Voice
+                <div className="small muted">Used for Read aloud and Voice mode on this device.</div>
+              </div>
+              <div className="voice-pick-row">
+                <select
+                  className="input sm voice-select"
+                  aria-label="Voice"
+                  value={voiceSettings.voiceUri}
+                  onChange={(e) => updateVoiceSettings({ voiceUri: e.target.value })}
+                >
+                  <option value="">Browser default</option>
+                  {voiceGroups.map((g) => (
+                    <optgroup key={g.lang} label={g.label}>
+                      {g.voices.map((v) => (
+                        <option key={v.voiceURI} value={v.voiceURI}>
+                          {v.name} ({v.lang})
+                        </option>
+                      ))}
+                    </optgroup>
+                  ))}
+                </select>
+                <button type="button" className={"btn sm" + (testing ? " primary" : "")} onClick={toggleTestVoice}>
+                  <Icon n={testing ? "stop" : "volume"} size="sm" />
+                  {testing ? "Stop" : "Test voice"}
+                </button>
+              </div>
+            </div>
+            <div className="it">
+              <div className="grow">
+                Speed
+                <div className="small muted">Between {MIN_SPEECH_RATE.toFixed(1)}x and {MAX_SPEECH_RATE.toFixed(1)}x.</div>
+              </div>
+              <div className="voice-speed-row">
+                <input
+                  type="range"
+                  className="voice-range"
+                  aria-label="Speed"
+                  min={MIN_SPEECH_RATE}
+                  max={MAX_SPEECH_RATE}
+                  step={0.1}
+                  value={voiceSettings.rate}
+                  onChange={(e) => updateVoiceSettings({ rate: Number(e.target.value) })}
+                />
+                <span className="num voice-speed-val">{voiceSettings.rate.toFixed(1)}x</span>
+              </div>
+            </div>
+            <div className="it">
+              <div className="grow">
+                Read new replies aloud automatically in the open chat
+                <div className="small muted">Speaks incoming agent replies while you keep the chat open.</div>
+              </div>
+              <Toggle
+                on={voiceSettings.autoRead}
+                onChange={(v) => updateVoiceSettings({ autoRead: v })}
+                label="Read new replies aloud automatically in the open chat"
+              />
+            </div>
+          </>
+        )}
+      </div>
+    </div>
+  );
+}
+
 function ChangePasswordModal({ onClose }: { onClose: () => void }) {
-  const { fail, toast } = useStore();
+  const { me, fail, toast } = useStore();
   const [currentPassword, setCurrentPassword] = useState("");
   const [password, setPassword] = useState("");
   const [revokeKeys, setRevokeKeys] = useState(false);
   const [busy, setBusy] = useState(false);
+  const hasPassword = me.hasPassword !== false;
+  const providers = me.authProviders ?? [];
+  const signInLabel =
+    providers.length === 1
+      ? `You sign in with ${providers[0] === "google" ? "Google" : "Microsoft"}.`
+      : providers.length > 1
+        ? "You sign in with Google or Microsoft."
+        : "Your account does not have a password yet.";
   const save = async (e?: FormEvent) => {
     e?.preventDefault();
     if (busy || !currentPassword || password.length < 8) return;
@@ -210,6 +1075,29 @@ function ChangePasswordModal({ onClose }: { onClose: () => void }) {
       setBusy(false);
     }
   };
+  if (!hasPassword) {
+    return (
+      <Modal
+        title="Password"
+        onClose={onClose}
+        width={460}
+        footer={
+          <button className="btn primary" style={{ marginLeft: "auto" }} onClick={onClose}>
+            Done
+          </button>
+        }
+      >
+        <div className="form">
+          <div className="oauth-info-box">
+            <b>{signInLabel}</b>
+            <div style={{ marginTop: 4 }}>
+              This account has no password. If you want to add one, ask a workspace admin for a password reset link.
+            </div>
+          </div>
+        </div>
+      </Modal>
+    );
+  }
   return (
     <Modal
       title="Change password"
@@ -919,141 +1807,6 @@ export function ProviderModal({ p, onClose, onSaved }: { p: Provider | null; onC
   );
 }
 
-// ---------------------------------------------------------------- slack bridge
-interface Bridge {
-  id: string;
-  kind: string;
-  chatId: string;
-  channel: string;
-  enabled: number;
-  status: string;
-  error: string;
-}
-function Slack() {
-  const { chats, agent, chat, isAdmin, fail, toast } = useStore();
-  const [list, setList] = useState<Bridge[]>([]);
-  const [f, setF] = useState({ chatId: "", channel: "", botToken: "", appToken: "" });
-  const [adding, setAdding] = useState(false);
-  const [busy, setBusy] = useState(false);
-  const load = useCallback(
-    () =>
-      isAdmin
-        ? api
-            .get("/api/bridges")
-            .then((r) => setList(r.bridges))
-            .catch(fail)
-        : Promise.resolve(),
-    [fail, isAdmin],
-  );
-  useEffect(() => {
-    load();
-  }, [load]);
-  const add = async () => {
-    setBusy(true);
-    try {
-      const r = await api.post("/api/bridges", f);
-      if (r.started) toast("Bridge is running");
-      else toast(`Saved, but it didn't start: ${r.error}`, true);
-      setAdding(false);
-      setF({ chatId: "", channel: "", botToken: "", appToken: "" });
-      load();
-    } catch (e) {
-      fail(e);
-    } finally {
-      setBusy(false);
-    }
-  };
-  return (
-    <div className="page">
-      <div className="row">
-        <h2 className="h2">Slack bridge</h2>
-        {isAdmin && (
-          <button className="btn primary sm" style={{ marginLeft: "auto" }} onClick={() => setAdding(true)}>
-            <Icon n="plus" size="sm" />
-            Add a bridge
-          </button>
-        )}
-      </div>
-      <p className="muted" style={{ marginTop: 4 }}>
-        Mirror a chat and a Slack channel both ways. Uses a Slack app with Socket Mode.
-      </p>
-      <div className="sect">Bridges</div>
-      <div className="group">
-        {list.length === 0 && (
-          <div className="it">
-            <Empty icon="link">No bridges yet.</Empty>
-          </div>
-        )}
-        {list.map((b) => {
-          const c = chat(b.chatId);
-          return (
-            <div key={b.id} className="it">
-              <span className="applogo" style={{ background: "#4A154B" }}>
-                Sl
-              </span>
-              <div className="grow">
-                {c ? chatTitle(c, agent) : "A chat"} <Icon n="handoff" size="sm" className="muted" /> <code>{b.channel}</code>
-                {b.error && <div className="err-msg">{b.error}</div>}
-              </div>
-              <span className={`status ${b.status === "running" || b.status === "connected" ? "done" : b.status === "error" ? "blocked" : "sleeping"}`}>{b.status}</span>
-            </div>
-          );
-        })}
-      </div>
-      {adding && (
-        <Modal
-          title="Add a Slack bridge"
-          onClose={() => setAdding(false)}
-          icon={
-            <span className="applogo" style={{ background: "#4A154B" }}>
-              Sl
-            </span>
-          }
-          footer={
-            <>
-              <button className="btn ghost" style={{ marginLeft: "auto" }} onClick={() => setAdding(false)}>
-                Cancel
-              </button>
-              <button className="btn primary" disabled={busy || !f.chatId || !f.channel || !f.botToken || !f.appToken} onClick={add}>
-                Connect
-              </button>
-            </>
-          }
-        >
-          <div className="form">
-            <div>
-              <label className="label">Chat</label>
-              <select className="input sm" value={f.chatId} onChange={(e) => setF({ ...f, chatId: e.target.value })}>
-                <option value="">Pick a chat</option>
-                {chats
-                  .filter((c) => c.kind !== "agents")
-                  .map((c) => (
-                    <option key={c.id} value={c.id}>
-                      {chatTitle(c, agent)}
-                    </option>
-                  ))}
-              </select>
-            </div>
-            <div>
-              <label className="label">Slack channel ID</label>
-              <input className="input sm mono" value={f.channel} onChange={(e) => setF({ ...f, channel: e.target.value })} placeholder="C0123456789" />
-            </div>
-            <div>
-              <label className="label">Bot token</label>
-              <input className="input sm mono" type="password" value={f.botToken} onChange={(e) => setF({ ...f, botToken: e.target.value })} placeholder="xoxb-…" autoComplete="off" />
-            </div>
-            <div>
-              <label className="label">App token</label>
-              <input className="input sm mono" type="password" value={f.appToken} onChange={(e) => setF({ ...f, appToken: e.target.value })} placeholder="xapp-…" autoComplete="off" />
-              <div className="hint">Both tokens go into the vault.</div>
-            </div>
-          </div>
-        </Modal>
-      )}
-    </div>
-  );
-}
-
 // ---------------------------------------------------------------- hosting (CircleChat Cloud only)
 interface HostingInfo {
   workspace: string;
@@ -1351,5 +2104,310 @@ function Credits() {
         ))}
       </div>
     </div>
+  );
+}
+
+// ---------------------------------------------------------------- Sign-in and app connections (OAuth)
+const OAUTH_HOWTO: Record<OAuthProviderId, { title: string; steps: string[]; portalUrl: string; portalLabel: string }> = {
+  google: {
+    title: "Google",
+    steps: [
+      "Open Google Cloud Console and pick or create a project.",
+      "Open APIs and Services, then OAuth consent screen, and enter your workspace name.",
+      "Open Credentials, choose Create Credentials, then OAuth client ID (Web application).",
+      "Paste the redirect URL below into Authorized redirect URIs.",
+      "Copy the Client ID and Client secret into the fields below and click Save.",
+    ],
+    portalUrl: "https://console.cloud.google.com/apis/credentials",
+    portalLabel: "Open Google Cloud Console",
+  },
+  microsoft: {
+    title: "Microsoft",
+    steps: [
+      "Open Microsoft Entra admin center and go to App registrations.",
+      "Select New registration and pick Web as the redirect URI platform.",
+      "Paste the redirect URL below as the Redirect URI.",
+      "Copy the Application (client) ID from Overview into Client ID below.",
+      "Open Certificates and secrets, add a client secret, and paste its value below.",
+    ],
+    portalUrl: "https://entra.microsoft.com/",
+    portalLabel: "Open Microsoft Entra",
+  },
+};
+
+function OAuthSettings() {
+  const { fail } = useStore();
+  const [providers, setProviders] = useState<OAuthProviderConfig[] | null>(null);
+  const load = useCallback(() => {
+    api
+      .get<{ providers: OAuthProviderConfig[] }>("/api/oauth/providers")
+      .then((r) => setProviders(r.providers))
+      .catch(fail);
+  }, [fail]);
+  useEffect(() => {
+    load();
+  }, [load]);
+
+  return (
+    <div className="page wide">
+      <h2 className="h2">Sign-in and app connections</h2>
+      <p className="muted" style={{ marginTop: 4 }}>
+        Add your own Google or Microsoft OAuth app so teammates can sign in and connect apps with one click. Client secrets stay encrypted in the vault.
+      </p>
+      {!providers ? (
+        <div className="muted" style={{ marginTop: 20 }}>Loading…</div>
+      ) : (
+        <div className="col" style={{ gap: 18, marginTop: 20 }}>
+          {providers.map((p) => (
+            <OAuthProviderCard key={p.id} provider={p} onSaved={setProviders} />
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}
+
+function OAuthProviderCard({
+  provider,
+  onSaved,
+}: {
+  provider: OAuthProviderConfig;
+  onSaved: (list: OAuthProviderConfig[]) => void;
+}) {
+  const { fail, toast } = useStore();
+  const info = OAUTH_HOWTO[provider.id];
+  const [clientId, setClientId] = useState(provider.clientId);
+  const [clientSecret, setClientSecret] = useState("");
+  const [tenant, setTenant] = useState(provider.tenant || "common");
+  const [enabledLogin, setEnabledLogin] = useState(provider.enabledLogin);
+  const [autoJoin, setAutoJoin] = useState(provider.autoJoin);
+  const [domains, setDomains] = useState(provider.allowedDomains.join(", "));
+  const [busy, setBusy] = useState(false);
+  const [copied, setCopied] = useState(false);
+  const [confirmRemove, setConfirmRemove] = useState(false);
+
+  useEffect(() => {
+    setClientId(provider.clientId);
+    setTenant(provider.tenant || "common");
+    setEnabledLogin(provider.enabledLogin);
+    setAutoJoin(provider.autoJoin);
+    setDomains(provider.allowedDomains.join(", "));
+  }, [provider]);
+
+  const copyRedirect = async () => {
+    try {
+      await navigator.clipboard.writeText(provider.redirectUrl);
+      setCopied(true);
+      toast("Redirect URL copied");
+      setTimeout(() => setCopied(false), 2000);
+    } catch {
+      toast("Select the URL and copy it", true);
+    }
+  };
+
+  const save = async (e?: FormEvent) => {
+    e?.preventDefault();
+    if (busy) return;
+    setBusy(true);
+    try {
+      const body: Record<string, unknown> = {
+        clientId: clientId.trim(),
+        enabledLogin,
+        autoJoin: enabledLogin ? autoJoin : false,
+        allowedDomains: domains
+          .split(/[\s,]+/)
+          .map((d) => d.trim())
+          .filter(Boolean),
+      };
+      if (clientSecret.trim()) body.clientSecret = clientSecret.trim();
+      if (provider.id === "microsoft") body.tenant = tenant.trim() || "common";
+      const r = await api.put<{ providers: OAuthProviderConfig[] }>(`/api/oauth/providers/${provider.id}`, body);
+      setClientSecret("");
+      onSaved(r.providers);
+      toast(`${info.title} OAuth saved`);
+    } catch (err) {
+      fail(err);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const remove = async () => {
+    if (busy) return;
+    setBusy(true);
+    try {
+      const r = await api.del<{ providers: OAuthProviderConfig[] }>(`/api/oauth/providers/${provider.id}`);
+      setClientSecret("");
+      setConfirmRemove(false);
+      onSaved(r.providers);
+      toast(`${info.title} OAuth removed`);
+    } catch (err) {
+      fail(err);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const statusText = !provider.configured
+    ? "Not set up yet."
+    : provider.enabledLogin
+      ? provider.autoJoin && provider.allowedDomains.length
+        ? `Ready for sign-in (auto-join for ${provider.allowedDomains.join(", ")}) and app connections.`
+        : "Ready for sign-in and app connections."
+      : "Ready for app connections. Sign-in button is off.";
+
+  const canSave = !!clientId.trim() && (provider.hasSecret || !!clientSecret.trim());
+
+  return (
+    <form className="oauth-card" onSubmit={save} aria-label={`${info.title} OAuth settings`}>
+      <div className="row" style={{ gap: 12 }}>
+        <span className="oauth-brand-ic">
+          {provider.id === "google" ? <GoogleMark size={22} /> : <MicrosoftMark size={20} />}
+        </span>
+        <div className="grow" style={{ minWidth: 0 }}>
+          <b style={{ fontSize: 17, fontWeight: 650 }}>{info.title}</b>
+          <div className="small muted">{statusText}</div>
+        </div>
+        <span className={`status ${provider.configured ? "done" : "off"}`}>
+          {provider.configured ? (provider.enabledLogin ? "Sign-in on" : "Ready") : "Not set up"}
+        </span>
+      </div>
+
+      <div className="oauth-howto">
+        <div className="row" style={{ marginBottom: 6 }}>
+          <b className="small">Setup steps</b>
+          <a href={info.portalUrl} target="_blank" rel="noopener noreferrer" className="small oauth-portal-link" style={{ marginLeft: "auto" }}>
+            {info.portalLabel}
+            <Icon n="arrow" size="sm" />
+          </a>
+        </div>
+        <ol className="oauth-steps">
+          {info.steps.map((s, i) => (
+            <li key={i}>{s}</li>
+          ))}
+        </ol>
+        <div style={{ marginTop: 10 }}>
+          <label className="label" htmlFor={`oauth-redir-${provider.id}`}>
+            Redirect URL
+          </label>
+          <div className="copy-row">
+            <input
+              id={`oauth-redir-${provider.id}`}
+              className="input sm mono oauth-copy-input"
+              readOnly
+              value={provider.redirectUrl}
+              onFocus={(e) => e.currentTarget.select()}
+            />
+            <button type="button" className="btn sm" onClick={copyRedirect}>
+              {copied ? "Copied" : "Copy"}
+            </button>
+          </div>
+        </div>
+      </div>
+
+      <div className="field-row">
+        <div>
+          <label className="label" htmlFor={`oauth-cid-${provider.id}`}>
+            Client ID
+          </label>
+          <input
+            id={`oauth-cid-${provider.id}`}
+            className="input sm mono"
+            value={clientId}
+            onChange={(e) => setClientId(e.target.value)}
+            placeholder={provider.id === "google" ? "123456.apps.googleusercontent.com" : "00000000-0000-0000-0000-000000000000"}
+            autoComplete="off"
+          />
+        </div>
+        <div>
+          <label className="label" htmlFor={`oauth-sec-${provider.id}`}>
+            Client secret
+          </label>
+          <input
+            id={`oauth-sec-${provider.id}`}
+            className="input sm mono"
+            type="password"
+            value={clientSecret}
+            onChange={(e) => setClientSecret(e.target.value)}
+            placeholder={provider.hasSecret ? "Saved. Leave blank to keep." : "Paste client secret"}
+            autoComplete="new-password"
+          />
+        </div>
+      </div>
+
+      {provider.id === "microsoft" && (
+        <div>
+          <label className="label" htmlFor="oauth-ms-tenant">
+            Tenant
+          </label>
+          <input
+            id="oauth-ms-tenant"
+            className="input sm mono"
+            value={tenant}
+            onChange={(e) => setTenant(e.target.value)}
+            placeholder="common"
+            autoComplete="off"
+          />
+          <div className="hint">Use common for any Microsoft account, or paste your directory (tenant) ID to limit to one organisation.</div>
+        </div>
+      )}
+
+      <div className="oauth-opts">
+        <div className="row" style={{ gap: 12 }}>
+          <div className="grow">
+            <div style={{ fontWeight: 500 }}>Allow sign in with {info.title}</div>
+            <div className="small muted">Shows a "Continue with {info.title}" button on the sign-in and invite pages.</div>
+          </div>
+          <Toggle on={enabledLogin} onChange={setEnabledLogin} label={`Allow sign in with ${info.title}`} />
+        </div>
+        {enabledLogin && (
+          <div className="col" style={{ gap: 10 }}>
+            <div className="row" style={{ gap: 12 }}>
+              <div className="grow">
+                <div style={{ fontWeight: 500 }}>People with these email domains can join</div>
+                <div className="small muted">Anyone with a verified email on these domains joins as a member without an invite link.</div>
+              </div>
+              <Toggle on={autoJoin} onChange={setAutoJoin} label={`Allow automatic join for ${info.title}`} />
+            </div>
+            {autoJoin && (
+              <div>
+                <label className="label" htmlFor={`oauth-dom-${provider.id}`}>
+                  Allowed email domains
+                </label>
+                <input
+                  id={`oauth-dom-${provider.id}`}
+                  className="input sm mono oauth-copy-input"
+                  value={domains}
+                  onChange={(e) => setDomains(e.target.value)}
+                  placeholder="lumen.io, acme.com"
+                />
+              </div>
+            )}
+          </div>
+        )}
+      </div>
+
+      <div className="row oauth-actions">
+        <span className="small muted grow">{provider.hasSecret ? "Client secret is stored encrypted in the vault." : "Enter both Client ID and Client secret to save."}</span>
+        {provider.configured &&
+          (confirmRemove ? (
+            <>
+              <button type="button" className="btn sm ghost" onClick={() => setConfirmRemove(false)}>
+                Cancel
+              </button>
+              <button type="button" className="btn sm danger" disabled={busy} onClick={remove}>
+                Confirm remove
+              </button>
+            </>
+          ) : (
+            <button type="button" className="btn sm ghost danger" disabled={busy} onClick={() => setConfirmRemove(true)}>
+              Remove
+            </button>
+          ))}
+        <button type="submit" className="btn sm primary" disabled={busy || !canSave}>
+          {busy ? "Saving…" : "Save"}
+        </button>
+      </div>
+    </form>
   );
 }

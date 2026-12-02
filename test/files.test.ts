@@ -300,6 +300,17 @@ test("agent delivery copies files link-safely to inbox and chat_attach sends fil
     const calls = (await owner.get(`/api/toollog?agent=${pip.id}`)).json.calls;
     assert.ok(calls.some((c: any) => c.tool === "chat_attach" && c.status === "ok"));
 
+    // Agent uses chat_attach with ~/work/... path and mid-turn interim meta (so agentReply waits for final reply)
+    writeFileSync(join(work, "scores.csv"), "name,score\nAlice,10\n");
+    const mTilde = (await owner.post(`/api/chats/${dm.id}/messages`, { body: '!tool chat_attach {"path":"~/work/scores.csv","caption":"Scores CSV"}' })).json.message;
+    const tildeReply = await agentReply(owner, dm.id, pip.id, mTilde.ts);
+    assert.match(tildeReply.body, /chat_attach -> Attached scores\.csv/);
+    const tildeAttachMsg = (await owner.get(`/api/chats/${dm.id}/messages`)).json.messages.find(
+      (x: any) => x.ts > mTilde.ts && x.authorType === "agent" && x.meta?.files?.[0]?.name === "scores.csv",
+    );
+    assert.ok(tildeAttachMsg, "chat_attach with ~/ path succeeded");
+    assert.equal(tildeAttachMsg.meta.interim, true, "chat_attach message marked interim so turn waiters wait for final reply");
+
     // Security checks on chat_attach: .. traversal, absolute path outside home, symlink escape, directory, oversized file
     symlinkSync(outsideFile, join(work, "escape.txt"));
     writeFileSync(join(work, "too-big.bin"), Buffer.alloc(60 * 1024, 7));
@@ -517,6 +528,354 @@ test("agent custom picture: upload (builder+), ETag/304, sniffed types, 2 MB cap
     migrated.close();
   } finally {
     rmSync(extractDir, { recursive: true, force: true });
+    await h.close();
+  }
+});
+
+test("Files library (GET /api/files): membership isolation, admin parity, filters, search, paging, deleted messages", async () => {
+  const h = await startApp();
+  try {
+    const owner = await setupOwner(h);
+    const pip = await mockAgent(owner, "pip", { style: "twin", colour: "mint" });
+
+    // Create two regular members: Sam and Pat
+    const samUser = (await owner.post("/api/users", { email: "sam@lumen.test", name: "Sam", password: "sam-password-1", role: "member" })).json.user;
+    const patUser = (await owner.post("/api/users", { email: "pat@lumen.test", name: "Pat", password: "pat-password-1", role: "member" })).json.user;
+    const sam = new Client(h.url);
+    await sam.post("/api/login", { email: "sam@lumen.test", password: "sam-password-1" });
+    const pat = new Client(h.url);
+    await pat.post("/api/login", { email: "pat@lumen.test", password: "pat-password-1" });
+
+    // Chat A: owner and Sam (add Pip after user uploads so Pip only runs the chat_attach turn). Chat B: Pat only (owner is NOT a member!).
+    const chatA = (await owner.post("/api/chats", { name: "Launch", users: [samUser.id], agents: [] })).json.chat;
+    const chatB = (await pat.post("/api/chats", { name: "Pat Private", agents: [] })).json.chat;
+
+    // Unauthenticated request refused
+    assert.equal((await new Client(h.url).get("/api/files")).status, 401);
+
+    // Upload files into Chat A: 2 images (same message -> tests time+id cursor), 1 PDF, 1 CSV, 1 MD, 1 ZIP, plus 1 unattached orphan
+    const fImg1 = (await uploadRaw(h.url, owner.cookie, chatA.id, "hero-banner.png", makePng(320, 200))).json.file;
+    const fImg2 = (await uploadRaw(h.url, owner.cookie, chatA.id, "pricing-card.jpg", makeJpeg(320, 200))).json.file;
+    const mImgs = (await owner.post(`/api/chats/${chatA.id}/messages`, { body: "Visuals", files: [fImg1.id, fImg2.id] })).json.message;
+
+    const fPdf = (await uploadRaw(h.url, sam.cookie, chatA.id, "launch-brief.pdf", "%PDF-1.7\nhello")).json.file;
+    const mPdf = (await sam.post(`/api/chats/${chatA.id}/messages`, { body: "Brief", files: [fPdf.id] })).json.message;
+
+    const fCsv = (await uploadRaw(h.url, owner.cookie, chatA.id, "beta-metrics.csv", "day,signups\nMon,42\n")).json.file;
+    await owner.post(`/api/chats/${chatA.id}/messages`, { body: "Metrics", files: [fCsv.id] });
+
+    const fMd = (await uploadRaw(h.url, owner.cookie, chatA.id, "release-notes.md", "# Release 2.0\n")).json.file;
+    await owner.post(`/api/chats/${chatA.id}/messages`, { body: "Notes", files: [fMd.id] });
+
+    const fZip = (await uploadRaw(h.url, owner.cookie, chatA.id, "press-kit.zip", Buffer.from([0x50, 0x4b, 0x03, 0x04]))).json.file;
+    await owner.post(`/api/chats/${chatA.id}/messages`, { body: "Archive", files: [fZip.id] });
+
+    // Unattached file should NOT appear in library
+    const fOrphan = (await uploadRaw(h.url, owner.cookie, chatA.id, "draft-orphan.png", makePng(10, 10))).json.file;
+
+    // Agent attaches a file in Chat A via chat_attach
+    await owner.post(`/api/chats/${chatA.id}/members`, { type: "agent", id: pip.id });
+    const { work } = agentDirs(h.dir, pip.id);
+    mkdirSync(work, { recursive: true });
+    writeFileSync(join(work, "agent-chart.png"), makePng(120, 90));
+    const ask = (await owner.post(`/api/chats/${chatA.id}/messages`, { body: '!tool chat_attach {"path":"agent-chart.png","caption":"Latest chart"}' })).json.message;
+    const attachReply = await waitFor(async () => {
+      const msgs = (await owner.get(`/api/chats/${chatA.id}/messages`)).json.messages as any[];
+      return msgs.find((m) => m.authorType === "agent" && m.authorId === pip.id && m.ts > ask.ts && /Attached agent-chart\.png/.test(m.body));
+    }, "pip chat_attach reply");
+    assert.ok(attachReply);
+
+    // Upload a secret file into Chat B (Pat's private chat)
+    const fSecret = (await uploadRaw(h.url, pat.cookie, chatB.id, "pat-secret.pdf", "%PDF-1.7\nsecret")).json.file;
+    await pat.post(`/api/chats/${chatB.id}/messages`, { body: "Private doc", files: [fSecret.id] });
+
+    // Membership isolation:
+    // 1. Sam sees all 7 attached files in Chat A, never orphan, never Pat's file
+    const samAll = await sam.get("/api/files");
+    assert.equal(samAll.status, 200);
+    assert.equal(samAll.json.files.length, 7);
+    assert.ok(!samAll.json.files.some((f: any) => f.id === fOrphan.id), "unattached file hidden");
+    assert.ok(!samAll.json.files.some((f: any) => f.id === fSecret.id), "other chat file hidden from member");
+    assert.equal((await sam.get(`/api/files?chat=${chatB.id}`)).status, 403);
+
+    // 2. Pat sees ONLY Pat's file in Chat B, never Chat A's files
+    const patAll = await pat.get("/api/files");
+    assert.equal(patAll.status, 200);
+    assert.deepEqual(
+      patAll.json.files.map((f: any) => f.name),
+      ["pat-secret.pdf"],
+    );
+    assert.equal((await pat.get(`/api/files?chat=${chatA.id}`)).status, 403);
+
+    // 3. Owner (admin) is NOT in Chat B -> admins get NO extra access here!
+    const ownerAll = await owner.get("/api/files");
+    assert.equal(ownerAll.status, 200);
+    assert.equal(ownerAll.json.files.length, 7);
+    assert.ok(!ownerAll.json.files.some((f: any) => f.id === fSecret.id), "admins get no extra access to chats they are not in");
+    assert.equal((await owner.get(`/api/files?chat=${chatB.id}`)).status, 403);
+
+    // Check returned shape on an agent file and a user file
+    const agentFile = ownerAll.json.files.find((f: any) => f.name === "agent-chart.png");
+    assert.ok(agentFile);
+    assert.equal(agentFile.kind, "image");
+    assert.equal(agentFile.mime, "image/png");
+    assert.equal(agentFile.chatId, chatA.id);
+    assert.equal(agentFile.chatName, "Launch");
+    assert.ok(agentFile.messageId);
+    assert.equal(typeof agentFile.ts, "number");
+    assert.equal(agentFile.sender.type, "agent");
+    assert.equal(agentFile.sender.id, pip.id);
+    assert.equal(agentFile.sender.name, "Pip");
+    assert.equal(agentFile.sender.style, "twin");
+    assert.equal(agentFile.sender.colour, "mint");
+
+    const userFile = ownerAll.json.files.find((f: any) => f.id === fPdf.id);
+    assert.equal(userFile.sender.type, "user");
+    assert.equal(userFile.sender.id, samUser.id);
+    assert.equal(userFile.sender.name, "Sam");
+    assert.equal(userFile.messageId, mPdf.id);
+
+    // Filters: kind=image, kind=document, kind=other
+    const imgs = (await owner.get("/api/files?kind=image")).json.files;
+    assert.deepEqual(imgs.map((f: any) => f.name).sort(), ["agent-chart.png", "hero-banner.png", "pricing-card.jpg"]);
+    const docs = (await owner.get("/api/files?kind=document")).json.files;
+    assert.deepEqual(docs.map((f: any) => f.name).sort(), ["beta-metrics.csv", "launch-brief.pdf", "release-notes.md"]);
+    const others = (await owner.get("/api/files?kind=other")).json.files;
+    assert.deepEqual(others.map((f: any) => f.name), ["press-kit.zip"]);
+
+    // Filter: from=agent vs from=user
+    const fromAgent = (await owner.get("/api/files?from=agent")).json.files;
+    assert.deepEqual(fromAgent.map((f: any) => f.name), ["agent-chart.png"]);
+    const fromUser = (await owner.get("/api/files?from=user")).json.files;
+    assert.equal(fromUser.length, 6);
+
+    // Filter: chat=<id>
+    const dmChat = (await owner.post("/api/chats", { dmAgent: pip.id })).json.chat;
+    const fDm = (await uploadRaw(h.url, owner.cookie, dmChat.id, "dm-only.txt", "hello")).json.file;
+    const dmMsg = (await owner.post(`/api/chats/${dmChat.id}/messages`, { body: "DM file", files: [fDm.id] })).json.message;
+    await agentReply(owner, dmChat.id, pip.id, dmMsg.ts);
+    const onlyDm = (await owner.get(`/api/files?chat=${dmChat.id}`)).json.files;
+    assert.deepEqual(onlyDm.map((f: any) => f.name), ["dm-only.txt"]);
+    assert.equal(onlyDm[0].chatName, "Pip");
+
+    // Search: multi-word case-insensitive
+    const searchRes = (await owner.get("/api/files?q=BRIEF%20launch")).json.files;
+    assert.deepEqual(searchRes.map((f: any) => f.name), ["launch-brief.pdf"]);
+    assert.equal((await owner.get("/api/files?q=nonexistent-xyz")).json.files.length, 0);
+
+    // Paging with limit=2 across all 8 files (including 2 files in the same message mImgs!)
+    const seen: string[] = [];
+    let cursor: string | null = null;
+    for (let i = 0; i < 10; i++) {
+      const qs: string = cursor ? `/api/files?limit=2&before=${encodeURIComponent(cursor)}` : "/api/files?limit=2";
+      const page = await owner.get(qs);
+      assert.equal(page.status, 200);
+      assert.ok(page.json.files.length <= 2);
+      for (const f of page.json.files) seen.push(f.id);
+      cursor = page.json.nextCursor;
+      if (!cursor) break;
+    }
+    assert.equal(seen.length, 8, "all 8 files paged with no drops");
+    assert.equal(new Set(seen).size, 8, "no duplicate files across pages");
+    assert.ok(seen.includes(fImg1.id) && seen.includes(fImg2.id), "both same-timestamp files included");
+
+    // Deleted message: deleting mImgs hides fImg1 and fImg2 from the library
+    h.app.db.prepare("DELETE FROM messages WHERE id = ?").run(mImgs.id);
+    const afterDel = (await owner.get(`/api/files?chat=${chatA.id}`)).json.files;
+    assert.equal(afterDel.length, 5);
+    assert.ok(!afterDel.some((f: any) => f.id === fImg1.id || f.id === fImg2.id), "deleted message files excluded");
+
+    // Bad input validation
+    assert.equal((await owner.get("/api/files?kind=video")).status, 400);
+    assert.equal((await owner.get("/api/files?from=robot")).status, 400);
+    assert.equal((await owner.get("/api/files?before=notacursor")).status, 400);
+    assert.equal((await owner.get("/api/files?before=12345:badid")).status, 400);
+    assert.equal((await owner.get("/api/files?limit=0")).status, 400);
+    assert.equal((await owner.get("/api/files?limit=abc")).status, 400);
+    assert.equal((await owner.get("/api/files?chat=c_does_not_exist")).status, 404);
+    // Limit above 60 is capped safely
+    assert.equal((await owner.get("/api/files?limit=999")).status, 200);
+    void patUser;
+  } finally {
+    await h.close();
+  }
+});
+
+test("Files library (GET /api/files): type buckets, sender, since, server sorting, sort paging, facets and isolation", async () => {
+  const h = await startApp();
+  try {
+    const owner = await setupOwner(h);
+    const pip = await mockAgent(owner, "pip", { style: "twin", colour: "mint" });
+    const samUser = (await owner.post("/api/users", { email: "sam2@lumen.test", name: "Sam", password: "sam-password-2", role: "member" })).json.user;
+    const patUser = (await owner.post("/api/users", { email: "pat2@lumen.test", name: "Pat", password: "pat-password-2", role: "member" })).json.user;
+    const sam = new Client(h.url);
+    await sam.post("/api/login", { email: "sam2@lumen.test", password: "sam-password-2" });
+    const pat = new Client(h.url);
+    await pat.post("/api/login", { email: "pat2@lumen.test", password: "pat-password-2" });
+
+    const chatA = (await owner.post("/api/chats", { name: "Alpha", users: [samUser.id], agents: [] })).json.chat;
+    const chatB = (await pat.post("/api/chats", { name: "Pat Secret Room", agents: [] })).json.chat;
+
+    // Upload one file per type bucket in Chat A with distinct sizes & names (plus a size tie and a case-insensitive name tie)
+    const fImg = (await uploadRaw(h.url, owner.cookie, chatA.id, "zebra-photo.png", makePng(40, 40))).json.file;
+    const mImg = (await owner.post(`/api/chats/${chatA.id}/messages`, { body: "img", files: [fImg.id] })).json.message;
+
+    const fPdf = (await uploadRaw(h.url, sam.cookie, chatA.id, "Alpha-Brief.pdf", "%PDF-1.7\n" + "a".repeat(500))).json.file;
+    const mPdf = (await sam.post(`/api/chats/${chatA.id}/messages`, { body: "pdf", files: [fPdf.id] })).json.message;
+
+    const fCsv = (await uploadRaw(h.url, owner.cookie, chatA.id, "metrics.csv", "a,b\n1,2\n" + "x".repeat(200))).json.file;
+    const mCsv = (await owner.post(`/api/chats/${chatA.id}/messages`, { body: "csv", files: [fCsv.id] })).json.message;
+
+    const fDoc = (await uploadRaw(h.url, sam.cookie, chatA.id, "alpha-notes.md", "# Notes\n" + "n".repeat(200))).json.file;
+    const mDoc = (await sam.post(`/api/chats/${chatA.id}/messages`, { body: "doc", files: [fDoc.id] })).json.message;
+
+    const fZip = (await uploadRaw(h.url, owner.cookie, chatA.id, "bundle.zip", Buffer.concat([Buffer.from([0x50, 0x4b, 0x03, 0x04]), Buffer.alloc(1200, 0x41)]))).json.file;
+    const mZip = (await owner.post(`/api/chats/${chatA.id}/messages`, { body: "zip", files: [fZip.id] })).json.message;
+
+    const fOther = (await uploadRaw(h.url, owner.cookie, chatA.id, "firmware.bin", Buffer.alloc(40, 0x01))).json.file;
+    const mOther = (await owner.post(`/api/chats/${chatA.id}/messages`, { body: "bin", files: [fOther.id] })).json.message;
+
+    // Give fDoc and fCsv identical sizes (208 bytes) to exercise size-tie keyset paging
+    const nowMs = Date.now();
+    const todayTs = nowMs - 60_000;
+    const fiveDaysAgo = nowMs - 5 * 86400_000;
+    const twentyDaysAgo = nowMs - 20 * 86400_000;
+    const oldYearTs = new Date(new Date().getFullYear() - 1, 5, 15).getTime();
+
+    h.app.db.prepare("UPDATE messages SET ts = ? WHERE id = ?").run(todayTs, mImg.id);
+    h.app.db.prepare("UPDATE messages SET ts = ? WHERE id = ?").run(todayTs - 10_000, mPdf.id);
+    h.app.db.prepare("UPDATE messages SET ts = ? WHERE id = ?").run(fiveDaysAgo, mCsv.id);
+    h.app.db.prepare("UPDATE messages SET ts = ? WHERE id = ?").run(twentyDaysAgo, mDoc.id);
+    h.app.db.prepare("UPDATE messages SET ts = ? WHERE id = ?").run(oldYearTs, mZip.id);
+    h.app.db.prepare("UPDATE messages SET ts = ? WHERE id = ?").run(oldYearTs - 5000, mOther.id);
+    h.app.db.prepare("UPDATE files SET size = 208 WHERE id IN (?, ?)").run(fCsv.id, fDoc.id);
+
+    // Agent file in Chat A
+    await owner.post(`/api/chats/${chatA.id}/members`, { type: "agent", id: pip.id });
+    const { work } = agentDirs(h.dir, pip.id);
+    mkdirSync(work, { recursive: true });
+    writeFileSync(join(work, "pip-report.txt"), "Agent summary line 1\nAgent summary line 2\n");
+    const ask = (await owner.post(`/api/chats/${chatA.id}/messages`, { body: '!tool chat_attach {"path":"pip-report.txt","caption":"Summary"}' })).json.message;
+    await waitFor(async () => {
+      const msgs = (await owner.get(`/api/chats/${chatA.id}/messages`)).json.messages as any[];
+      return msgs.find((m) => m.authorType === "agent" && m.authorId === pip.id && m.ts > ask.ts && /Attached pip-report\.txt/.test(m.body));
+    }, "pip attach report");
+
+    // Pat's private chat has files across all types (must NEVER leak via any filter/sort/facets)
+    const fPatPdf = (await uploadRaw(h.url, pat.cookie, chatB.id, "aaa-secret.pdf", "%PDF-1.7\n" + "z".repeat(9999))).json.file;
+    await pat.post(`/api/chats/${chatB.id}/messages`, { body: "pat secret", files: [fPatPdf.id] });
+
+    // 1. Type buckets
+    const byType = async (t: string) => (await owner.get(`/api/files?type=${t}`)).json.files.map((f: any) => f.name).sort();
+    assert.deepEqual(await byType("image"), ["zebra-photo.png"]);
+    assert.deepEqual(await byType("pdf"), ["Alpha-Brief.pdf"]);
+    assert.deepEqual(await byType("spreadsheet"), ["metrics.csv"]);
+    assert.deepEqual(await byType("document"), ["alpha-notes.md", "pip-report.txt"]);
+    assert.deepEqual(await byType("archive"), ["bundle.zip"]);
+    assert.deepEqual(await byType("other"), ["firmware.bin"]);
+
+    // Each file includes fileType
+    const allOwner = (await owner.get("/api/files")).json;
+    assert.equal(allOwner.files.length, 7);
+    assert.equal(allOwner.files.find((f: any) => f.id === fCsv.id).fileType, "spreadsheet");
+    assert.equal(allOwner.files.find((f: any) => f.id === fPdf.id).fileType, "pdf");
+    assert.equal(allOwner.files.find((f: any) => f.id === fZip.id).fileType, "archive");
+
+    // 2. Facets (chats & senders) obey membership strictly — Pat and Pat Secret Room never leak to owner or Sam
+    assert.deepEqual(
+      allOwner.chats.map((ch: any) => ch.id),
+      [chatA.id],
+    );
+    assert.ok(!allOwner.chats.some((ch: any) => ch.name === "Pat Secret Room"), "private chat hidden from facets");
+    assert.ok(!allOwner.senders.some((s: any) => s.id === patUser.id), "private chat sender hidden from facets");
+    assert.ok(allOwner.senders.some((s: any) => s.type === "user" && s.id === samUser.id), "Sam in senders facet");
+    assert.ok(allOwner.senders.some((s: any) => s.type === "agent" && s.id === pip.id), "Pip in senders facet");
+
+    // 3. Sender filter (user and agent) — filtering by Pat's id returns empty for owner, never leaks Chat B
+    const onlySam = (await owner.get(`/api/files?sender=user:${samUser.id}`)).json.files;
+    assert.deepEqual(onlySam.map((f: any) => f.name).sort(), ["Alpha-Brief.pdf", "alpha-notes.md"]);
+    const onlyPip = (await owner.get(`/api/files?sender=agent:${pip.id}`)).json.files;
+    assert.deepEqual(onlyPip.map((f: any) => f.name), ["pip-report.txt"]);
+    const tryPat = (await owner.get(`/api/files?sender=user:${patUser.id}`)).json.files;
+    assert.equal(tryPat.length, 0, "sender filter never leaks files from chats you are not in");
+
+    // 4. Modified (since) filter: numeric epoch and presets (7d, 30d, year, today)
+    const last7 = (await owner.get("/api/files?since=7d")).json.files;
+    assert.ok(last7.some((f: any) => f.id === fImg.id) && last7.some((f: any) => f.id === fCsv.id));
+    assert.ok(!last7.some((f: any) => f.id === fDoc.id), "20d old excluded from 7d");
+    assert.ok(!last7.some((f: any) => f.id === fZip.id), "last year excluded from 7d");
+    const last30 = (await owner.get("/api/files?since=30d")).json.files;
+    assert.ok(last30.some((f: any) => f.id === fDoc.id), "20d old included in 30d");
+    assert.ok(!last30.some((f: any) => f.id === fZip.id), "last year excluded from 30d");
+    const sinceEpoch = (await owner.get(`/api/files?since=${todayTs - 20_000}`)).json.files;
+    assert.ok(sinceEpoch.some((f: any) => f.id === fImg.id) && sinceEpoch.some((f: any) => f.id === fPdf.id));
+    assert.ok(!sinceEpoch.some((f: any) => f.id === fCsv.id));
+    const thisYear = (await owner.get("/api/files?since=year")).json.files;
+    assert.ok(!thisYear.some((f: any) => f.id === fZip.id), "previous year excluded");
+    assert.ok(!thisYear.some((f: any) => f.id === fPatPdf.id), "since never leaks another chat");
+
+    // 5. Server-side sorting + full keyset paging across every sort & direction (never leaks Chat B)
+    const pageAll = async (sort: string, dir: string) => {
+      const out: any[] = [];
+      let cursor: string | null = null;
+      for (let i = 0; i < 10; i++) {
+        const qs: string = `/api/files?sort=${sort}&dir=${dir}&limit=2${cursor ? `&before=${encodeURIComponent(cursor)}` : ""}`;
+        const res = await owner.get(qs);
+        assert.equal(res.status, 200);
+        assert.ok(res.json.files.length <= 2);
+        for (const f of res.json.files) out.push(f);
+        cursor = res.json.nextCursor;
+        if (!cursor) break;
+      }
+      assert.equal(out.length, 7, `all 7 files paged for ${sort}:${dir}`);
+      assert.equal(new Set(out.map((f) => f.id)).size, 7, `no duplicates for ${sort}:${dir}`);
+      assert.ok(!out.some((f) => f.id === fPatPdf.id), `no leak for ${sort}:${dir}`);
+      return out;
+    };
+
+    const byNameAsc = await pageAll("name", "asc");
+    assert.deepEqual(
+      byNameAsc.map((f) => f.name),
+      ["Alpha-Brief.pdf", "alpha-notes.md", "bundle.zip", "firmware.bin", "metrics.csv", "pip-report.txt", "zebra-photo.png"],
+    );
+    const byNameDesc = await pageAll("name", "desc");
+    assert.deepEqual(
+      byNameDesc.map((f) => f.name),
+      [...byNameAsc.map((f) => f.name)].reverse(),
+    );
+
+    const bySizeDesc = await pageAll("size", "desc");
+    for (let i = 1; i < bySizeDesc.length; i++) {
+      assert.ok(bySizeDesc[i - 1].size >= bySizeDesc[i].size, "size desc monotonic");
+    }
+    const bySizeAsc = await pageAll("size", "asc");
+    for (let i = 1; i < bySizeAsc.length; i++) {
+      assert.ok(bySizeAsc[i - 1].size <= bySizeAsc[i].size, "size asc monotonic");
+    }
+
+    const byModAsc = await pageAll("modified", "asc");
+    for (let i = 1; i < byModAsc.length; i++) {
+      assert.ok(byModAsc[i - 1].ts <= byModAsc[i].ts, "modified asc monotonic");
+    }
+    const byModDesc = await pageAll("modified", "desc");
+    for (let i = 1; i < byModDesc.length; i++) {
+      assert.ok(byModDesc[i - 1].ts >= byModDesc[i].ts, "modified desc monotonic");
+    }
+
+    // 6. Bad input validation for all new params
+    assert.equal((await owner.get("/api/files?type=executable")).status, 400);
+    assert.equal((await owner.get("/api/files?sender=invalid")).status, 400);
+    assert.equal((await owner.get("/api/files?sender=bot:123")).status, 400);
+    assert.equal((await owner.get("/api/files?since=yesterday")).status, 400);
+    assert.equal((await owner.get("/api/files?since=-100")).status, 400);
+    assert.equal((await owner.get("/api/files?sort=random")).status, 400);
+    assert.equal((await owner.get("/api/files?dir=sideways")).status, 400);
+    assert.equal((await owner.get("/api/files?sort=size&before=notacursor")).status, 400);
+    assert.equal((await owner.get("/api/files?sort=size&before=100:badid")).status, 400);
+    assert.equal((await owner.get("/api/files?sort=name&before=notacursor")).status, 400);
+    assert.equal((await owner.get("/api/files?sort=name&before=badid:abc")).status, 400);
+    assert.equal((await owner.get("/api/files?sort=name&before=f_abc:!!!notb64!!!")).status, 400);
+  } finally {
     await h.close();
   }
 });

@@ -895,3 +895,74 @@ test("one-off schedules through people routes: create, edit, validation and tick
 
   await c.del(`/api/triggers/${oneOff.id}`);
 });
+
+test("multi-chat MCP routing prefers active turn chat, and schedule/task tools accept natural variants", async () => {
+  // 1. Simulate an engine (like opencode) whose global MCP server URL was overwritten by chat B,
+  //    then receives a tool call while the agent is actively executing a turn in chat A.
+  const chatA = (await c.post("/api/chats", { name: "Route-A", agents: [pip.id] })).json.chat;
+  const chatB = (await c.post("/api/chats", { name: "Route-B", agents: [pip.id] })).json.chat;
+  const ownerId = (await c.get("/api/me")).json.user.id;
+  const tokB = h.app.gateway.issueToken(pip.id, chatB.id, { type: "user", id: ownerId });
+  const mcpCall = async (tok: string, name: string, args: Record<string, unknown>) => {
+    const res = await fetch(`${h.url}/mcp/${tok}`, {
+      method: "POST",
+      headers: { "content-type": "application/json", accept: "application/json, text/event-stream" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: args } }),
+    });
+    assert.equal(res.status, 200);
+    return res.json();
+  };
+  try {
+    // While idle, token B still resolves to chat B
+    await mcpCall(tokB, "remember", { text: "idle-in-b", scope: "chat" });
+    assert.ok(h.app.svc.memoriesFor(pip.id, chatB.id).some((m: any) => m.text === "idle-in-b"));
+    assert.ok(!h.app.svc.memoriesFor(pip.id, chatA.id).some((m: any) => m.text === "idle-in-b"));
+
+    // Start a slow turn in chat A so the worker's live context is chat A
+    const slowMsg = await say(chatA.id, "!slow 1500");
+    await waitFor(() => h.app.gateway.resolveContext(pip.id)?.chatId === chatA.id, "pip active in chat A");
+    await mcpCall(tokB, "remember", { text: "active-in-a", scope: "chat" });
+    await agentReply(c, chatA.id, pip.id, slowMsg.ts);
+    assert.ok(h.app.svc.memoriesFor(pip.id, chatA.id).some((m: any) => m.text === "active-in-a"), "live turn chat A received chat memory");
+    assert.ok(!h.app.svc.memoriesFor(pip.id, chatB.id).some((m: any) => m.text === "active-in-a"), "chat B did not receive chat A's tool call");
+  } finally {
+    h.app.gateway.revoke(tokB);
+  }
+
+  // 2. Schedule natural inputs: weekday names, time zone alias, natural 'at', and actionable errors
+  await c.patch("/api/me", { tz: "America/New_York" });
+  let m = await say(chatA.id, '!tool schedule_create {"name":"Weekday standup","prompt":"standup","cron":"0 9 * * MON-FRI","tz":"EST"}');
+  let r = await agentReply(c, chatA.id, pip.id, m.ts);
+  assert.match(r.body, /Schedule trg_[\w-]+ created/);
+  const scheds = (await c.get(`/api/chats/${chatA.id}/schedules`)).json.schedules;
+  const standup = scheds.find((s: any) => s.name === "Weekday standup");
+  assert.equal(standup.schedule, "0 9 * * 1-5");
+  assert.equal(standup.tz, "America/New_York");
+
+  m = await say(chatA.id, '!tool schedule_create {"name":"Call Sam","prompt":"call Sam","at":"tomorrow 15:30"}');
+  r = await agentReply(c, chatA.id, pip.id, m.ts);
+  assert.match(r.body, /Schedule trg_[\w-]+ created/);
+  const callSam = (await c.get(`/api/chats/${chatA.id}/schedules`)).json.schedules.find((s: any) => s.name === "Call Sam");
+  assert.ok(callSam && callSam.runAt > Date.now() && callSam.tz === "America/New_York");
+
+  // Bad cron / bad at / past at return actionable error messages
+  m = await say(chatA.id, '!tool schedule_create {"name":"Bad","prompt":"x","cron":"09:00"}');
+  r = await agentReply(c, chatA.id, pip.id, m.ts);
+  assert.match(r.body, /Use 5 fields.*0 9 \* \* 1-5/);
+
+  m = await say(chatA.id, '!tool schedule_create {"name":"Past","prompt":"x","at":"2020-01-01T10:00:00"}');
+  r = await agentReply(c, chatA.id, pip.id, m.ts);
+  assert.match(r.body, /must be in the future.*current time in America\/New_York/i);
+
+  // 3. task_get / task_comment accept `id` alias cleanly and give actionable errors
+  const task = (await c.post("/api/tasks", { chatId: chatA.id, title: "Check retries", assigneeType: "agent", assigneeId: pip.id })).json.task;
+  m = await say(chatA.id, `!tool task_get ${JSON.stringify({ id: task.id })}`);
+  r = await agentReply(c, chatA.id, pip.id, m.ts);
+  assert.match(r.body, /Check retries/);
+  m = await say(chatA.id, `!tool task_comment ${JSON.stringify({ id: task.id, body: "started" })}`);
+  r = await agentReply(c, chatA.id, pip.id, m.ts);
+  assert.match(r.body, /Comment added/);
+  assert.ok((await c.get(`/api/tasks/${task.id}`)).json.comments.some((cm: any) => cm.body === "started"));
+
+  for (const s of [standup, callSam]) await c.del(`/api/triggers/${s.id}`);
+});
