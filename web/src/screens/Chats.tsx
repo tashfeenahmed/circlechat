@@ -37,6 +37,7 @@ import {
   AgentAv,
   Cluster,
   Empty,
+  ConfirmWorkOnOwnModal,
   Filters,
   Icon,
   MemberAv,
@@ -470,7 +471,7 @@ interface ReplyTarget {
 }
 
 function Conversation({ chatId, info, msgId, browserAgentId }: { chatId: string; info: boolean; msgId?: string; browserAgentId?: string }) {
-  const { agent, user, me, go, fail, toast, reloadChats, voiceSettings, browserPrefs, updateBrowserPrefs, pipBrowser, setPipBrowser } = useStore();
+  const { agent, user, me, go, fail, toast, reloadChats, voiceSettings, browserPrefs, updateBrowserPrefs, pipBrowser, setPipBrowser, autoApprovalsEnabled } = useStore();
   const phone = usePhone();
   const [chat, setChat] = useState<Chat | null>(null);
   const [msgs, setMsgs] = useState<Message[]>([]);
@@ -1020,7 +1021,7 @@ function Conversation({ chatId, info, msgId, browserAgentId }: { chatId: string;
               <h3>{title}</h3>
               <div className="sub">
                 {dmAgent
-                  ? `${dmAgent.roleTitle || "Agent"} · ${dmSubStatus}`
+                  ? `${dmAgent.roleTitle || "Agent"} · ${dmSubStatus}${dmAgent.autonomy === "auto" && autoApprovalsEnabled ? " · Works on its own" : ""}`
                   : chat.kind === "agents"
                     ? "Agents only · you can read and join"
                     : memberNames}
@@ -1226,7 +1227,7 @@ function NowStrip({
   chatId: string;
   onOpenBrowser: (agentId: string, focusControl?: boolean) => void;
 }) {
-  const { go, pending } = useStore();
+  const { go, pending, autoApprovalsEnabled } = useStore();
   // a gateway approval doesn't change the agent's state, so look at what's pending too
   const agents = raw.map((a) =>
     pending.some((p) => p.agentId === a.id) && a.status.state !== "waiting_approval" ? { ...a, status: { ...a.status, state: "waiting_approval" as const } } : a,
@@ -1272,6 +1273,11 @@ function NowStrip({
           >
             <AgentAv a={a} size={30} dot={false} />
             <b>{a.name}</b>
+            {a.autonomy === "auto" && autoApprovalsEnabled && (
+              <span className="now-auto" title="Works on its own">
+                Works on its own
+              </span>
+            )}
             <span className="detail" style={v === "blocked" ? { color: "var(--blocked)" } : v === "waiting" || needsBrowser ? { color: "var(--waiting)" } : undefined}>
               {detail}
             </span>
@@ -1337,6 +1343,10 @@ function Thread({
           {m.meta?.originChat && chat.kind === "agents" ? " · hand-off" : ""}
         </div>,
       );
+    if (m.kind === "auto_action") {
+      out.push(<AutoActionNote key={m.id} m={m} />);
+      continue;
+    }
     if (CENTRED.has(m.kind)) {
       out.push(<CentredNote key={m.id} m={m} />);
       continue;
@@ -2379,17 +2389,116 @@ function EmailSentCard({ m }: { m: Message }) {
   );
 }
 
-function ApprovalCard({ m, ap }: { m: Message; ap?: Approval }) {
-  const { user, fail, go, toast } = useStore();
+function AutoActionNote({ m }: { m: Message }) {
+  const { agent, upsertAgent, isBuilder, fail, toast } = useStore();
+  const [open, setOpen] = useState(false);
   const [busy, setBusy] = useState(false);
+  const agentId = String(m.meta?.agentId ?? "");
+  const ag = agentId ? agent(agentId) : undefined;
+  const agentName = String(m.meta?.agentName ?? ag?.name ?? "Agent");
+  const toolName = String(m.meta?.tool ?? "");
+  const canRevert = isBuilder && !!ag && ag.autonomy === "auto";
+  const revert = async () => {
+    if (!ag) return;
+    setBusy(true);
+    try {
+      const r = await api.patch<{ agent: Agent }>(`/api/agents/${ag.id}`, { autonomy: "act" });
+      upsertAgent(r.agent);
+      toast(`${ag.name} will ask first again`);
+    } catch (e) {
+      fail(e);
+    } finally {
+      setBusy(false);
+    }
+  };
+  return (
+    <>
+      <div className="auto-note" role="note">
+        <span className="auto-note-ic" aria-hidden="true">
+          <Icon n="zap" size="sm" />
+        </span>
+        <span className="auto-note-text">
+          <b>{agentName}</b> ran <code className="tool">{toolName || "a tool"}</code> without asking
+        </span>
+        <span className="auto-note-actions">
+          <button type="button" className="btn xs ghost" onClick={() => setOpen(true)}>
+            Details
+          </button>
+          {canRevert && (
+            <button type="button" className="btn xs soft" disabled={busy} onClick={() => void revert()}>
+              {busy ? "Saving…" : "Ask first again"}
+            </button>
+          )}
+        </span>
+      </div>
+      {open && (
+        <Modal title={`${agentName} ran ${toolName || "a tool"}`} width={500} onClose={() => setOpen(false)}>
+          <div className="col" style={{ gap: 12 }}>
+            <div className="row" style={{ gap: 8, flexWrap: "wrap" }}>
+              <span className={`status ${m.meta?.status === "error" ? "blocked" : "done"}`}>
+                {m.meta?.status === "error" ? "Error" : "Completed"}
+              </span>
+              <span className="small muted">Ran automatically in Work on its own mode</span>
+              {m.meta?.identity && <span className="small muted">· {String(m.meta.identity)}</span>}
+            </div>
+            <div>
+              <label className="label">Arguments</label>
+              <pre className="json">{JSON.stringify(m.meta?.args ?? {}, null, 2)}</pre>
+            </div>
+            {m.meta?.result && (
+              <div>
+                <label className="label">Result</label>
+                <pre className="json">{String(m.meta.result)}</pre>
+              </div>
+            )}
+            {m.meta?.requestId && (
+              <div className="small muted">
+                Request ID: <code className="tool">{String(m.meta.requestId)}</code>
+              </div>
+            )}
+          </div>
+        </Modal>
+      )}
+    </>
+  );
+}
+
+function ApprovalCard({ m, ap }: { m: Message; ap?: Approval }) {
+  const { user, agent, upsertAgent, isBuilder, autoApprovalsEnabled, fail, go, toast } = useStore();
+  const [busy, setBusy] = useState(false);
+  const [confirmAuto, setConfirmAuto] = useState(false);
   const state = (m.meta.state as Approval["state"]) ?? ap?.state ?? "pending";
   const d = ap?.detail ?? {};
   const emailPreview = d.emailPreview as { to?: string[]; subject?: string; body?: string; attachments?: string[] } | undefined;
+  const alwaysAskReason = typeof d.alwaysAskReason === "string" ? d.alwaysAskReason : "";
+  const ag = ap?.agentId ? agent(ap.agentId) : undefined;
+  const showStopAsking =
+    state === "pending" &&
+    isBuilder &&
+    autoApprovalsEnabled &&
+    !!ag &&
+    ag.autonomy !== "auto" &&
+    !alwaysAskReason;
   const act = async (decision: "allow_once" | "allow_always" | "deny") => {
     setBusy(true);
     try {
       await decide(m.meta.approvalId, decision);
       toast(decision === "deny" ? "Denied. The agent was told." : "Approved");
+    } catch (e) {
+      fail(e);
+    } finally {
+      setBusy(false);
+    }
+  };
+  const stopAskingAndApprove = async () => {
+    if (!ag) return;
+    setBusy(true);
+    try {
+      const r = await api.patch<{ agent: Agent }>(`/api/agents/${ag.id}`, { autonomy: "auto" });
+      upsertAgent(r.agent);
+      await decide(m.meta.approvalId, "allow_once");
+      setConfirmAuto(false);
+      toast(`${ag.name} now works on its own`);
     } catch (e) {
       fail(e);
     } finally {
@@ -2426,12 +2535,17 @@ function ApprovalCard({ m, ap }: { m: Message; ap?: Approval }) {
             </code>
           </div>
         ) : null}
+        {alwaysAskReason && (
+          <div className="small muted" style={{ marginTop: 8 }}>
+            Always asks: {alwaysAskReason}
+          </div>
+        )}
         <div className="small muted" style={{ marginTop: 8 }}>
           {d.identity ? `as ${d.identity}` : d.sandbox ? `inside its ${d.sandbox} sandbox` : ""}
           {ap ? `${d.identity || d.sandbox ? " · " : ""}asked ${hhmm(ap.createdAt)}` : ""}
         </div>
       </div>
-      <div className="card-f">
+      <div className="card-f" style={{ flexWrap: "wrap" }}>
         {state === "pending" ? (
           <>
             <button className="btn primary sm" disabled={busy} onClick={() => act("allow_once")}>
@@ -2440,6 +2554,11 @@ function ApprovalCard({ m, ap }: { m: Message; ap?: Approval }) {
             <button className="btn sm" disabled={busy} onClick={() => act("allow_always")}>
               {ap?.source === "acp" ? "Always for this agent" : "Always in this chat"}
             </button>
+            {showStopAsking && (
+              <button type="button" className="btn sm ghost" disabled={busy} onClick={() => setConfirmAuto(true)}>
+                Stop asking for {ag.name}
+              </button>
+            )}
             <button className="btn sm ghost" disabled={busy} onClick={() => act("deny")}>
               Deny
             </button>
@@ -2454,6 +2573,14 @@ function ApprovalCard({ m, ap }: { m: Message; ap?: Approval }) {
           </span>
         )}
       </div>
+      {confirmAuto && ag && (
+        <ConfirmWorkOnOwnModal
+          agentName={ag.name}
+          busy={busy}
+          onClose={() => setConfirmAuto(false)}
+          onConfirm={() => void stopAskingAndApprove()}
+        />
+      )}
     </div>
   );
 }
@@ -2604,9 +2731,11 @@ function Composer({
   onDictationStart?: () => void;
 }) {
   const { me, fail, toast, drafts, setTypingDraftChatId, setDraft, clearDraft, voiceSettings } = useStore();
+  const phone = usePhone();
   const [text, setText] = useState(() => drafts[chat.id] ?? "");
   const [sending, setSending] = useState(false);
   const [mention, setMention] = useState<MentionQuery | null>(null);
+  const [plusOpen, setPlusOpen] = useState(false);
   const [sel, setSel] = useState(0);
   const [attachments, setAttachments] = useState<PendingAttachment[]>([]);
   const [dictSnap, setDictSnap] = useState<DictationSnapshot>({ phase: "idle", listening: false, transcribing: false, elapsedMs: 0, interim: "", error: "" });
@@ -2614,6 +2743,9 @@ function Composer({
   const ta = useRef<HTMLTextAreaElement>(null);
   const doneBtnRef = useRef<HTMLButtonElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const plusBtnRef = useRef<HTMLButtonElement>(null);
+  const plusMenuRef = useRef<HTMLDivElement>(null);
+  const plusItemRefs = useRef<(HTMLButtonElement | null)[]>([]);
   const attachmentsRef = useRef(attachments);
   attachmentsRef.current = attachments;
   const textRef = useRef(text);
@@ -2900,6 +3032,82 @@ function Composer({
       el.setSelectionRange(pos, pos);
     });
   };
+  // Close composer "+" menu on chat change, dictation start, outside click, or Escape
+  useEffect(() => {
+    setPlusOpen(false);
+  }, [chat.id, dictSnap.phase]);
+
+  useEffect(() => {
+    if (!plusOpen) return;
+    const onDown = (e: MouseEvent) => {
+      const target = e.target as Node;
+      if (plusMenuRef.current?.contains(target) || plusBtnRef.current?.contains(target)) return;
+      setPlusOpen(false);
+    };
+    const onKeyGlobal = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        setPlusOpen(false);
+        plusBtnRef.current?.focus();
+      } else if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+        const items = plusItemRefs.current.filter((el): el is HTMLButtonElement => !!el);
+        if (!items.length) return;
+        e.preventDefault();
+        const cur = items.indexOf(document.activeElement as HTMLButtonElement);
+        const next = e.key === "ArrowDown" ? (cur < 0 ? 0 : (cur + 1) % items.length) : cur <= 0 ? items.length - 1 : cur - 1;
+        items[next]?.focus();
+      }
+    };
+    document.addEventListener("mousedown", onDown);
+    document.addEventListener("keydown", onKeyGlobal);
+    plusItemRefs.current[0]?.focus();
+    return () => {
+      document.removeEventListener("mousedown", onDown);
+      document.removeEventListener("keydown", onKeyGlobal);
+    };
+  }, [plusOpen]);
+
+  const insertMentionAtCursor = () => {
+    const start = Math.min(text.length, Math.max(0, selRef.current.start ?? text.length));
+    const end = Math.min(text.length, Math.max(start, selRef.current.end ?? start));
+    const before = text.slice(0, start);
+    const after = text.slice(end);
+    const prefix = before && !/\s$/.test(before) ? " @" : "@";
+    const next = before + prefix + after;
+    const atPos = before.length + prefix.length - 1;
+    const nextCaret = atPos + 1;
+    updateText(next);
+    selRef.current = { start: nextCaret, end: nextCaret };
+    setMention({ q: "", start: atPos });
+    setSel(0);
+    requestAnimationFrame(() => {
+      ta.current?.focus();
+      ta.current?.setSelectionRange(nextCaret, nextCaret);
+    });
+  };
+
+  // Extensible list of actions inside the composer "+" menu
+  const plusItems: { id: string; icon: string; label: string; onSelect: () => void }[] = [
+    {
+      id: "attach",
+      icon: "clip",
+      label: "Attach a file",
+      onSelect: () => {
+        setPlusOpen(false);
+        fileInputRef.current?.click();
+      },
+    },
+    {
+      id: "mention",
+      icon: "at",
+      label: "Mention someone",
+      onSelect: () => {
+        setPlusOpen(false);
+        insertMentionAtCursor();
+      },
+    },
+  ];
+
   const uploading = attachments.some((a) => a.status === "uploading");
   const readyFileIds = attachments.filter((a) => a.status === "ready" && a.uploaded).map((a) => a.uploaded!.id);
   const canSend = !sending && !uploading && (!!text.trim() || readyFileIds.length > 0);
@@ -3114,15 +3322,69 @@ function Composer({
                 if (picked.length) addFiles(picked);
               }}
             />
-            <button
-              type="button"
-              className="round"
-              aria-label="Attach files"
-              title="Attach files"
-              onClick={() => fileInputRef.current?.click()}
-            >
-              <Icon n="clip" />
-            </button>
+            <div className="composer-plus-wrap">
+              <button
+                ref={plusBtnRef}
+                type="button"
+                className={"round composer-plus" + (plusOpen ? " open" : "")}
+                aria-label="Add to message"
+                title="Add to message"
+                aria-haspopup="menu"
+                aria-expanded={plusOpen}
+                onClick={() => {
+                  recordSelection();
+                  setMention(null);
+                  setPlusOpen((v) => !v);
+                }}
+              >
+                <Icon n="plus" />
+              </button>
+              {plusOpen &&
+                (phone ? (
+                  <div className="plus-sheet-backdrop" onMouseDown={(e) => e.target === e.currentTarget && setPlusOpen(false)}>
+                    <div ref={plusMenuRef} className="plus-sheet" role="menu" aria-label="Add to message">
+                      <div className="plus-sheet-grab" aria-hidden="true" />
+                      {plusItems.map((item, i) => (
+                        <button
+                          key={item.id}
+                          ref={(el) => {
+                            plusItemRefs.current[i] = el;
+                          }}
+                          type="button"
+                          role="menuitem"
+                          className="plus-menu-item"
+                          onClick={item.onSelect}
+                        >
+                          <span className="plus-menu-ic">
+                            <Icon n={item.icon} size="sm" />
+                          </span>
+                          <span>{item.label}</span>
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                ) : (
+                  <div ref={plusMenuRef} className="plus-popover" role="menu" aria-label="Add to message">
+                    {plusItems.map((item, i) => (
+                      <button
+                        key={item.id}
+                        ref={(el) => {
+                          plusItemRefs.current[i] = el;
+                        }}
+                        type="button"
+                        role="menuitem"
+                        className="plus-menu-item"
+                        onClick={item.onSelect}
+                      >
+                        <span className="plus-menu-ic">
+                          <Icon n={item.icon} size="sm" />
+                        </span>
+                        <span>{item.label}</span>
+                      </button>
+                    ))}
+                  </div>
+                ))}
+            </div>
             <textarea
               ref={ta}
               rows={1}
@@ -3150,20 +3412,6 @@ function Composer({
                 setTimeout(() => setMention(null), 150);
               }}
             />
-            <button
-              type="button"
-              className="round"
-              aria-label="Mention an agent"
-              title="Mention an agent"
-              onClick={() => {
-                const next = text + (text && !/\s$/.test(text) ? " @" : "@");
-                updateText(next);
-                setMention({ q: "", start: next.length - 1 });
-                ta.current?.focus();
-              }}
-            >
-              <Icon n="at" />
-            </button>
             {canDictate && (
               <button
                 type="button"

@@ -226,6 +226,7 @@ const EXPORT_TABLES = [
   "oauth_providers",
   "user_identities",
   "logins",
+  "catalog_calls",
 ];
 
 /**
@@ -309,6 +310,8 @@ export async function eraseWorkspace(app: App): Promise<void> {
   if (existsSync(filesDir)) for (const f of readdirSync(filesDir)) rmSync(join(filesDir, f), { recursive: true, force: true });
   const avatarsDir = join(app.cfg.dataDir, "avatars");
   if (existsSync(avatarsDir)) for (const f of readdirSync(avatarsDir)) rmSync(join(avatarsDir, f), { recursive: true, force: true });
+  const logosDir = join(app.cfg.dataDir, "catalog-logos");
+  if (existsSync(logosDir)) for (const f of readdirSync(logosDir)) rmSync(join(logosDir, f), { recursive: true, force: true });
   app.push.start();
 }
 

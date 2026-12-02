@@ -33,6 +33,7 @@ These need no session.
 | POST | `/api/invites/accept/:token` | `{ name, email, password }` | Creates the user, joins invited chats, marks the invite used and signs in. Rate limited per IP. |
 | GET | `/api/oauth/:provider/login` | `?invite=<token>` | Starts OAuth 2.0 PKCE sign-in (or invite acceptance when `invite` is passed) for `google` or `microsoft`. Sets a short-lived `HttpOnly` browser-binding cookie and redirects to the provider. |
 | GET | `/api/oauth/:provider/callback` | `?code=&state=` | Unified OAuth 2.0 callback for sign-in, invite acceptance and app connections. Verifies single-use state, browser-binding cookie, PKCE verifier and RS256 ID token. |
+| GET | `/api/catalog/callback` | `?state=` | Callback for Composio Connect Link OAuth app connections. Verifies single-use state and `HttpOnly` `cc_cat_bind` cookie, checks connected account status, loads tools and redirects to `/settings/apps`. |
 | GET | `/api/public/pages/:token` | | Read-only shared page: returns only `{ title, icon, body, updatedAt, workspace }`, or a generic 404 when unknown, archived, revoked or disabled by an admin. Rate limited per IP, `Cache-Control: no-store`, `X-Robots-Tag: noindex`. |
 | GET | `/api/public/pages/:token/files/:id` | | Streams an inline image (`png`, `jpeg`, `gif`, `webp`) referenced by that shared page's body (and belonging to the page's chat, or a chat the sharer can see for workspace pages). Generic 404 otherwise. Rate limited per IP. |
 | GET | `/sso?token=...` | | Hosted installs: one-time sign-in from the control plane. Redirects to `/`. |
@@ -187,8 +188,19 @@ Pages are living Markdown documents and dashboards (supporting tables, `chart`, 
 | PATCH | `/api/connections/:id` | Builder, or the owner of a personal connection | `{ name?, repos?, baseUrl?, secret?, enabled? }` | `enabled: false` turns it off. OAuth connections can't be renamed. |
 | PUT | `/api/connections/:id/grants` | Builder | `{ grants: [{ type: "workspace" \| "chat" \| "agent", id? }] }` | Replaces all grants. `[]` is off everywhere. |
 | PUT | `/api/connections/:id/policies` | Builder | `{ policies: { "<tool>": "allow" \| "ask" \| "block" } }` | A key `"<tool>@chat:<chat id>"` sets the rule for one chat. |
-| POST | `/api/connections/:id/test` | Builder, or the owner of a personal connection | | `{ ok, detail }`. Runs the app's token check (refreshing OAuth tokens first if needed). |
-| DELETE | `/api/connections/:id` | Builder | | Revokes OAuth tokens at the provider (best effort) and deletes the key, grants and policies locally. |
+| POST | `/api/connections/:id/test` | Builder, or the owner of a personal connection | | `{ ok, detail }`. Runs the app's token check (refreshing OAuth tokens first if needed, or checking Composio connected account status and marking `needs_reconnect` when expired). |
+| PUT | `/api/connections/:id/tools` | Builder | `{ enabled: string[] }` | Updates which tools are switched on for a Composio catalog connection. |
+| POST | `/api/connections/:id/refresh-tools` | Builder | | Re-fetches the tool list for a Composio catalog connection. New tools arrive switched off. |
+| DELETE | `/api/connections/:id` | Builder | | Revokes OAuth tokens or Composio connected accounts at the provider (best effort) and deletes the key, grants and policies locally. |
+| GET | `/api/catalog/status` | Any | | Role-scoped Composio catalog status (never the key). Members get `{ configured, appCount }`; builders add sync fields (`lastSyncAt`, `lastSyncError`, `syncing`, `stale`); admins add `{ source, projectName, callsToday, callsMonth }`. |
+| PUT | `/api/catalog/key` | Admin | `{ apiKey }` | Validates the Composio API key, stores it encrypted in the vault, and refreshes the catalog. |
+| POST | `/api/catalog/key/test` | Admin | `{ apiKey? }` | Tests a Composio API key (or the saved/env key when omitted) without saving it. |
+| DELETE | `/api/catalog/key` | Admin | | Removes the saved Composio API key from the vault (falls back to `CIRCLECHAT_COMPOSIO_KEY` if set). |
+| POST | `/api/catalog/refresh` | Builder | | Refreshes the cached Composio app catalog now. |
+| GET | `/api/catalog` | Any | `?q=&category=&page=&pageSize=` | Searches the cached Composio app catalog (default 24 apps per page, capped at 48, excluding deprecated apps, built-in duplicates and the internal meta-toolkit). Returns `{ configured, syncing, apps, page, pageCount, categories }`. |
+| GET | `/api/catalog/apps/:slug` | Any | | Returns details, auth mode, required/optional fields and existing connections for one Composio catalog app. |
+| GET | `/api/catalog/logo/:slug` | Any | | Proxies and caches the app's logo image from the allowlisted logo host (200 KB cap, image validation) with a neutral letter-tile SVG fallback. |
+| POST | `/api/catalog/connect` | Builder | `{ slug, mode?, identity?, accountLabel?, fields?, reconnectId? }` | Connects a Composio catalog app: returns `{ url, state }` for OAuth Connect Link, or `{ connection }` for no-auth and API-key/Basic/Bearer apps. |
 | GET | `/api/mcp` | Any | | MCP servers with tools, grants and policies. |
 | POST | `/api/mcp` | Builder | `{ name, transport: "http" \| "stdio", url?, command?, args?, secrets? }` | Connects and lists tools, all off. Returns `{ server, refresh }`. |
 | POST | `/api/mcp/:id/refresh` | Builder | | Lists tools again. New tools arrive off. Returns `{ tools, added, server }`. |
@@ -224,7 +236,7 @@ Bodies for `POST /api/connections`:
 
 | Method | Path | Role | Body or query | Notes |
 |---|---|---|---|---|
-| GET | `/api/toollog` | Any | `?agent=<id>&only=approval\|failed` | The latest 300 calls in chats you can see (admins: all). |
+| GET | `/api/toollog` | Any | `?agent=<id>&only=approval\|failed` | The latest 300 calls in chats you can see (admins: all), including `requestId` for Composio calls. |
 | GET | `/api/toollog/verify` | Any | | `{ ok, count, brokenAt? }` |
 
 ## Engines, models and settings
@@ -238,8 +250,8 @@ Bodies for `POST /api/connections`:
 | DELETE | `/api/providers/:id` | Admin | | Also deletes its key. |
 | POST | `/api/providers/:id/test` | Admin | | Lists the provider's models. `{ ok, detail, models? }` |
 | GET | `/api/usage` | Any | | This month's total, the limit and cost per agent. |
-| GET | `/api/settings` | Any | | `{ workspace, monthlyLimitCents, memoryPaused, sandboxMemory, publicPagesEnabled, browserEnabled, browserIdleMin, browserMax, browserAvailable, browserReason, browserEgressMode, browserDockerAvailable }` |
-| PUT | `/api/settings` | Admin | `{ workspace?, monthlyLimitCents?, sandboxMemory?, publicPagesEnabled?, browserEnabled?, browserIdleMin?, browserMax? }` | `sandboxMemory` like `2g` or `512m`. `publicPagesEnabled` (default `true`) controls public page share links workspace-wide. `browserIdleMin`: 1 to 120; `browserMax`: 1 to 10. |
+| GET | `/api/settings` | Any | | `{ workspace, monthlyLimitCents, memoryPaused, sandboxMemory, publicPagesEnabled, browserEnabled, browserIdleMin, browserMax, browserAvailable, browserReason, browserEgressMode, browserDockerAvailable, autoApprovalsEnabled, alwaysAskRules }` |
+| PUT | `/api/settings` | Admin | `{ workspace?, monthlyLimitCents?, sandboxMemory?, publicPagesEnabled?, browserEnabled?, browserIdleMin?, browserMax?, autoApprovalsEnabled?, alwaysAskRules?, resetAlwaysAskRules? }` | `sandboxMemory` like `2g` or `512m`. `publicPagesEnabled` (default `true`) controls public page share links workspace-wide. `browserIdleMin`: 1 to 120; `browserMax`: 1 to 10. `autoApprovalsEnabled` (default `true`) lets builders switch agents to **Work on its own**. `alwaysAskRules` is up to 100 `{ id, kind: "tool" \| "tag", value, label? }` rules that always show an approval card even in Work on its own mode; `resetAlwaysAskRules: true` restores presets. |
 | GET | `/api/mail` | Admin | | Outgoing SMTP settings without the password (`configured`, `source`, `host`, `port`, `secure`, `username`, `hasPassword`, `fromName`, `fromEmail`, `updatedAt`). |
 | PUT | `/api/mail` | Admin | `{ host, port?, secure?, username?, password?, fromName?, fromEmail }` | Saves SMTP settings to the database (password encrypted in the vault; omitting `password` keeps the saved one). |
 | DELETE | `/api/mail` | Admin | | Removes saved database SMTP settings (falls back to environment variables if set). |
@@ -328,6 +340,8 @@ Every agent session receives these built-in CircleChat tools over `/mcp/:token` 
 | `login_list` | `{}` | Lists saved website logins shared with this agent (names, hosts, usernames, `hasTotp`; never secrets). |
 | `browser_fill_login` | `{ loginId, submit? }` | Fills username and password straight from the vault on matching `https:` host or subdomain (handles two-step forms). Asks a person on first use per agent and login. |
 | `browser_fill_code` | `{ loginId }` | Fills the current RFC 6238 2FA code straight into the focused or detected OTP field on matching `https:` host or subdomain. Never returns the code. |
+| `app_tool_search` | `{ query, app? }` | Searches enabled tools across Composio catalog connections granted to this agent in this chat (default Allow). |
+| `app_tool_run` | `{ tool, arguments? }` | Runs a granted Composio catalog tool found with `app_tool_search` under the same grants, Allow/Ask/Block policy, approval cards and tool log rules as directly loaded tools. |
 
 ## Websocket
 

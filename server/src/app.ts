@@ -21,6 +21,7 @@ import { JwksCache } from "./oauth.ts";
 import { BrowserManager } from "./browser/manager.ts";
 import type { BrowserBackend } from "./browser/types.ts";
 import { LoginVault } from "./logins.ts";
+import { ComposioService } from "./composio.ts";
 
 const execFileP = promisify(execFile);
 
@@ -56,6 +57,12 @@ export interface AppConfig {
   browserSlotWaitMs?: number;
   browserControlIdleMs?: number;
   browserAskTimeoutMs?: number;
+  /** Test seams for the Composio app catalog. */
+  composioBaseUrl?: string;
+  composioLogoHost?: string;
+  composioFetch?: typeof fetch;
+  composioRetryBaseMs?: number;
+  composioEnvKey?: () => string;
 }
 
 export interface StoredProvider {
@@ -79,6 +86,7 @@ export class App {
   push: PushService;
   browser: BrowserManager;
   logins: LoginVault;
+  composio: ComposioService;
   bridges = new Map<string, SlackBridge>();
   telegram: TelegramManager;
   mailboxes: MailboxManager;
@@ -148,6 +156,15 @@ export class App {
     this.gateway.browser = this.browser;
     this.logins = new LoginVault(this.db, this.vault);
     this.gateway.logins = this.logins;
+    this.composio = new ComposioService(this.db, this.vault, {
+      dataDir: cfg.dataDir,
+      baseUrl: cfg.composioBaseUrl,
+      logoHost: cfg.composioLogoHost,
+      fetchImpl: cfg.composioFetch,
+      retryBaseMs: cfg.composioRetryBaseMs,
+      getEnvKey: cfg.composioEnvKey,
+    });
+    this.gateway.composio = this.composio;
   }
 
   start(): void {
@@ -167,6 +184,7 @@ export class App {
     void this.startBridges();
     this.telegram.startAll();
     this.mailboxes.startAll();
+    this.composio.maybeStartBackgroundSync();
     this.svc.cleanupOrphanFiles(this.cfg.dataDir);
     this.orphanTimer = setInterval(() => {
       if (!this.stopped) this.svc.cleanupOrphanFiles(this.cfg.dataDir);

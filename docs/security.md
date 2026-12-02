@@ -42,7 +42,7 @@ The ACP client in CircleChat offers no file system or terminal access to the eng
 
 ## Vault
 
-- **App keys, OAuth client secrets, OAuth connection tokens, MCP secrets, model provider keys, Slack bridge tokens, Telegram bot tokens, agent mailbox passwords, SMTP mail passwords, Web Push VAPID private keys and the hosting secret** are encrypted with AES-256-GCM (`server/src/crypto.ts`). OAuth access and refresh tokens refresh automatically in the gateway, are revoked at the provider on disconnect (best effort), and never enter an agent sandbox, log, API response or workspace export. Telegram tokens are masked in all errors and URLs so they never appear in logs or responses.
+- **App keys, OAuth client secrets, OAuth connection tokens, Composio API keys, MCP secrets, model provider keys, Slack bridge tokens, Telegram bot tokens, agent mailbox passwords, SMTP mail passwords, Web Push VAPID private keys and the hosting secret** are encrypted with AES-256-GCM (`server/src/crypto.ts`). OAuth access and refresh tokens refresh automatically in the gateway, are revoked at the provider on disconnect (best effort), and never enter an agent sandbox, log, API response or workspace export. Telegram tokens are masked in all errors and URLs so they never appear in logs or responses.
 - The vault key is `CIRCLECHAT_MASTER_KEY` or `data/master.key` (mode 600). It never enters a sandbox and is not part of backups or exports.
 - API responses never return secret values, only flags such as `hasKey`, `hasSecret` and `hasPassword`.
 
@@ -58,6 +58,7 @@ The gateway (`server/src/gateway.ts`) is the only path from an agent to connecte
 - **HTTP pinning.** HTTP connections only call their own host, don't follow redirects, and catalog apps check extra fields against strict patterns.
 - **GitHub repo list.** A GitHub connection can be limited to named repos.
 - **Personal connections** act "as you" only on your own requests, never on someone else's, a hand-off or a trigger.
+- **Composio app catalog.** The workspace Composio API key is stored in the vault (admin-only to view source, set, test or remove; never returned or exported). For apps connected via Composio, OAuth tokens and API keys are held in Composio's vault rather than CircleChat's; CircleChat stores only the connected account ID and revokes/deletes it on disconnect (best effort). Connect Link callbacks verify a 10-minute single-use server state bound to an `HttpOnly`, `SameSite=Lax` cookie (`cc_cat_bind`). New connections start with no grants, read tools default to **Allow**, write and unknown tools default to **Ask**, and newly refreshed tools arrive switched off. Tool outputs are capped at 60 KB and wrapped as untrusted app data before reaching the agent. App logos are served through CircleChat's server-side proxy (`/api/catalog/logo/:slug`) restricted strictly to `logos.composio.dev` (manual redirect validation, 200 KB cap, image byte sniffing, rejection of SVGs containing `<script>`, event handlers, `<iframe`/`<object`/`<embed` or `javascript:`/`foreignObject`, served with `Content-Security-Policy: default-src 'none'; style-src 'unsafe-inline'; sandbox` and `X-Content-Type-Options: nosniff`, rendered only via `<img>`), with a neutral letter-tile SVG fallback.
 
 ## Approvals
 

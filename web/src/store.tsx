@@ -147,6 +147,8 @@ interface Store {
   updateBrowserPrefs: (patch: Partial<BrowserPrefs>) => void;
   pipBrowser: { agentId: string; chatId?: string } | null;
   setPipBrowser: (v: { agentId: string; chatId?: string } | null) => void;
+  autoApprovalsEnabled: boolean;
+  setAutoApprovalsEnabled: (v: boolean) => void;
 }
 const Ctx = createContext<Store | null>(null);
 export const useStore = (): Store => {
@@ -186,6 +188,15 @@ export function StoreProvider(props: { me: User; workspace: string; version: str
   const [voiceSettings, setVoiceSettings] = useState<VoiceSettings>(() => loadVoiceSettings(me.id));
   const [browserPrefs, setBrowserPrefs] = useState<BrowserPrefs>(() => loadBrowserPrefs(me.id, isPhone()));
   const [pipBrowser, setPipBrowser] = useState<{ agentId: string; chatId?: string } | null>(null);
+  const [autoApprovalsEnabled, setAutoApprovalsEnabled] = useState(true);
+  useEffect(() => {
+    api
+      .get<{ autoApprovalsEnabled?: boolean }>("/api/settings")
+      .then((s) => {
+        if (typeof s.autoApprovalsEnabled === "boolean") setAutoApprovalsEnabled(s.autoApprovalsEnabled);
+      })
+      .catch(() => {});
+  }, []);
 
   useEffect(() => {
     setDrafts(loadUserDrafts(me.id));
@@ -377,8 +388,10 @@ export function StoreProvider(props: { me: User; workspace: string; version: str
       updateBrowserPrefs,
       pipBrowser,
       setPipBrowser,
+      autoApprovalsEnabled,
+      setAutoApprovalsEnabled,
     }),
-    [me, workspace, props.version, props.hosted, agents, users, chats, pending, online, path, go, toast, fail, reloadAgents, reloadUsers, reloadChats, reloadPending, openChatId, drafts, typingDraftChatId, setDraft, clearDraft, clearAllDrafts, voiceSettings, updateVoiceSettings, browserPrefs, updateBrowserPrefs, pipBrowser],
+    [me, workspace, props.version, props.hosted, agents, users, chats, pending, online, path, go, toast, fail, reloadAgents, reloadUsers, reloadChats, reloadPending, openChatId, drafts, typingDraftChatId, setDraft, clearDraft, clearAllDrafts, voiceSettings, updateVoiceSettings, browserPrefs, updateBrowserPrefs, pipBrowser, autoApprovalsEnabled],
   );
   return (
     <Ctx.Provider value={value}>

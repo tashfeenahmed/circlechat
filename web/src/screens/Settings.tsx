@@ -2,10 +2,10 @@
 // Settings: server (and, for the owner, data export and delete), engines, models and keys (with spend), Chat apps (Telegram and Slack),
 // and the integrations: apps, MCP servers, triggers and the tool log.
 import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from "react";
-import { api, type ApiKey, type MailSettings, type OAuthProviderConfig, type OAuthProviderId, type PushDevice } from "../api.ts";
+import { api, type AlwaysAskRule, type ApiKey, type CatalogStatus, type MailSettings, type OAuthProviderConfig, type OAuthProviderId, type PushDevice } from "../api.ts";
 import { useStore } from "../store.tsx";
 import { triggerInstall, usePwaInstall } from "../pwa.ts";
-import { AgentAv, COLOURS, EngIcon, Empty, GoogleMark, Icon, MicrosoftMark, Modal, Toggle, UserAv, ago, dollars } from "../ui/ui.tsx";
+import { AgentAv, COLOURS, EngIcon, Empty, GoogleMark, Icon, MicrosoftMark, Modal, Seg, Toggle, UserAv, ago, dollars } from "../ui/ui.tsx";
 import {
   DICTATION_SHORTCUT_LABEL,
   MAX_SPEECH_RATE,
@@ -50,6 +50,7 @@ export function SettingsScreen({ section, id }: { section: string; id?: string }
           {it("voice", "mic", "Voice", "Dictation, reading aloud, voice mode")}
           {it("keys", "key", "API keys", "Personal keys for scripts")}
           {isAdmin && it("oauth", "lock", "Sign-in and app connections", "Google and Microsoft OAuth")}
+          {isAdmin && it("catalog", "grid", "App catalog", "Composio key and usage")}
           {hosted && isAdmin && it("credits", "dollar", "Credits", "AI credits for CircleChat models")}
           {hosted && isAdmin && it("hosting", "globe", "Hosting", "Plan, backups, server, domain")}
           {it("engines", "cpu", "Engines", "The CLI agents on this server")}
@@ -60,6 +61,7 @@ export function SettingsScreen({ section, id }: { section: string; id?: string }
           {it("logins", "lock", "Website logins", "Passwords and 2FA for agents")}
           {it("mcp", "server", "MCP servers", "Bring any MCP tool")}
           {it("triggers", "zap", "Triggers", "Webhooks, schedules and watches")}
+          {isAdmin && it("approvals", "shield", "Approvals", "Auto mode and always-ask list")}
           {it("log", "list", "Tool log", "Every call, tamper-evident")}
         </div>
       </div>
@@ -69,6 +71,7 @@ export function SettingsScreen({ section, id }: { section: string; id?: string }
         {activeSection === "voice" && <VoiceSettingsPane />}
         {activeSection === "keys" && <ApiKeys />}
         {activeSection === "oauth" && isAdmin && <OAuthSettings />}
+        {activeSection === "catalog" && isAdmin && <CatalogKeySettings />}
         {activeSection === "hosting" && hosted && isAdmin && <Hosting />}
         {activeSection === "credits" && hosted && isAdmin && <Credits />}
         {activeSection === "engines" && <Engines />}
@@ -78,6 +81,7 @@ export function SettingsScreen({ section, id }: { section: string; id?: string }
         {activeSection === "logins" && <Logins />}
         {activeSection === "mcp" && <McpServers id={id} />}
         {activeSection === "triggers" && <Triggers id={id} />}
+        {activeSection === "approvals" && isAdmin && <ApprovalSettings />}
         {activeSection === "log" && <ToolLog />}
       </div>
     </div>
@@ -2409,5 +2413,402 @@ function OAuthProviderCard({
         </button>
       </div>
     </form>
+  );
+}
+
+// ---------------------------------------------------------------- Composio app catalog key (admin)
+function CatalogKeySettings() {
+  const { fail, toast, go } = useStore();
+  const [status, setStatus] = useState<CatalogStatus | null>(null);
+  const [apiKey, setApiKey] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [testing, setTesting] = useState(false);
+  const [refreshing, setRefreshing] = useState(false);
+  const [confirmRemove, setConfirmRemove] = useState(false);
+  const [testRes, setTestRes] = useState<{ ok: boolean; detail: string } | null>(null);
+
+  const load = useCallback(() => {
+    api
+      .get<CatalogStatus>("/api/catalog/status")
+      .then((s) => setStatus(s))
+      .catch(fail);
+  }, [fail]);
+
+  useEffect(() => {
+    load();
+  }, [load]);
+
+  const save = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!apiKey.trim()) return;
+    setBusy(true);
+    setTestRes(null);
+    try {
+      const r = await api.put<{ ok: boolean; projectName: string; status: CatalogStatus }>("/api/catalog/key", { apiKey: apiKey.trim() });
+      setApiKey("");
+      setStatus(r.status);
+      toast("Composio key saved");
+    } catch (err) {
+      fail(err);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const test = async () => {
+    setTesting(true);
+    setTestRes(null);
+    try {
+      const r = await api.post<{ ok: boolean; detail: string }>("/api/catalog/key/test", apiKey.trim() ? { apiKey: apiKey.trim() } : {});
+      setTestRes(r);
+    } catch (err) {
+      setTestRes({ ok: false, detail: err instanceof Error ? err.message : String(err) });
+    } finally {
+      setTesting(false);
+    }
+  };
+
+  const remove = async () => {
+    setBusy(true);
+    setTestRes(null);
+    try {
+      const r = await api.del<{ ok: boolean; status: CatalogStatus }>("/api/catalog/key");
+      setStatus(r.status);
+      setConfirmRemove(false);
+      toast("Composio key removed");
+    } catch (err) {
+      fail(err);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const refresh = async () => {
+    setRefreshing(true);
+    try {
+      const r = await api.post<{ ok: boolean; status: CatalogStatus }>("/api/catalog/refresh");
+      setStatus(r.status);
+      toast("App catalog refreshed");
+    } catch (err) {
+      fail(err);
+    } finally {
+      setRefreshing(false);
+    }
+  };
+
+  const configured = !!status?.configured;
+  const fromSettings = status?.source === "settings";
+  const fromEnv = status?.source === "env";
+
+  return (
+    <div className="page">
+      <div className="row" style={{ gap: 10, flexWrap: "wrap" }}>
+        <h2 className="h2">App catalog</h2>
+        <button type="button" className="btn sm" style={{ marginLeft: "auto" }} onClick={() => go("/settings/apps")}>
+          Open Apps
+          <Icon n="arrow" size="sm" />
+        </button>
+      </div>
+      <p className="muted" style={{ marginTop: 4 }}>
+        Add one Composio API key so builders can connect about 2,000 more apps. The key stays encrypted in this server's vault.
+      </p>
+
+      <div className="sect">Composio API key</div>
+      <form className="cat-key-card" onSubmit={save}>
+        <div className="row" style={{ gap: 12, flexWrap: "wrap" }}>
+          <span className="oauth-brand-ic">
+            <Icon n="grid" />
+          </span>
+          <div className="grow" style={{ minWidth: 0 }}>
+            <b style={{ fontSize: 16, fontWeight: 600 }}>{status?.projectName || "Composio"}</b>
+            <div className="small muted">
+              {configured
+                ? fromEnv
+                  ? "Key is set through the CIRCLECHAT_COMPOSIO_KEY environment variable."
+                  : "Key is set and encrypted in the vault."
+                : "No key is saved yet."}
+            </div>
+          </div>
+          <span className={`status ${configured ? "done" : "sleeping"}`}>
+            <Icon n={configured ? "check" : "key"} />
+            {configured ? "Key is set" : "Not set"}
+          </span>
+        </div>
+
+        <div>
+          <label className="label" htmlFor="composio-api-key">
+            {configured ? "Replace API key" : "Composio project API key"}
+          </label>
+          <input
+            id="composio-api-key"
+            className="input sm mono"
+            type="password"
+            value={apiKey}
+            onChange={(e) => setApiKey(e.target.value)}
+            placeholder={configured ? "Paste a new API key" : "Paste Composio API key"}
+            autoComplete="off"
+          />
+          <div className="hint">Never shown again after saving. Built-in apps keep working with or without a key.</div>
+        </div>
+
+        {testRes && <div className={testRes.ok ? "ok-msg" : "err-msg"}>{testRes.detail}</div>}
+
+        <div className="row" style={{ gap: 8, flexWrap: "wrap" }}>
+          <button type="button" className="btn sm" disabled={testing || (!configured && !apiKey.trim())} onClick={test}>
+            {testing ? "Testing…" : "Test"}
+          </button>
+          {fromSettings &&
+            (confirmRemove ? (
+              <>
+                <button type="button" className="btn sm ghost" onClick={() => setConfirmRemove(false)}>
+                  Cancel
+                </button>
+                <button type="button" className="btn sm danger" disabled={busy} onClick={remove}>
+                  Confirm remove
+                </button>
+              </>
+            ) : (
+              <button type="button" className="btn sm ghost danger" disabled={busy} onClick={() => setConfirmRemove(true)}>
+                Remove
+              </button>
+            ))}
+          <button type="submit" className="btn sm primary" style={{ marginLeft: "auto" }} disabled={busy || !apiKey.trim()}>
+            {busy ? "Saving…" : "Save key"}
+          </button>
+        </div>
+      </form>
+
+      <div className="sect">Catalog usage</div>
+      <div className="cat-key-card">
+        <div className="cat-stats-grid">
+          <div className="cat-stat-tile">
+            <span className="cat-stat-lbl">Catalog tool calls today</span>
+            <span className="cat-stat-val">{(status?.callsToday ?? 0).toLocaleString()}</span>
+          </div>
+          <div className="cat-stat-tile">
+            <span className="cat-stat-lbl">This month</span>
+            <span className="cat-stat-val">{(status?.callsMonth ?? 0).toLocaleString()}</span>
+          </div>
+        </div>
+        <div className="small muted">Composio bills by tool call. CircleChat counts every catalog tool run here.</div>
+      </div>
+
+      {configured && (
+        <>
+          <div className="sect">Catalog sync</div>
+          <div className="cat-key-card">
+            <div className="row" style={{ gap: 12, flexWrap: "wrap" }}>
+              <div className="grow">
+                <b style={{ fontWeight: 600 }}>Cached app list</b>
+                <div className="small muted">
+                  {status?.syncing
+                    ? "Refreshing the catalog in the background."
+                    : status?.lastSyncAt
+                      ? `Last refreshed ${ago(status.lastSyncAt)}. Refreshes automatically once a day.`
+                      : "Waiting for first sync."}
+                </div>
+                {status?.lastSyncError && <div className="err-msg" style={{ marginTop: 6 }}>{status.lastSyncError}</div>}
+              </div>
+              <button type="button" className="btn sm" disabled={refreshing || !!status?.syncing} onClick={refresh}>
+                <Icon n="refresh" size="sm" />
+                {refreshing || status?.syncing ? "Refreshing…" : "Refresh"}
+              </button>
+            </div>
+          </div>
+        </>
+      )}
+    </div>
+  );
+}
+
+// ---------------------------------------------------------------- workspace approval settings
+function ApprovalSettings() {
+  const { fail, toast, autoApprovalsEnabled, setAutoApprovalsEnabled } = useStore();
+  const [rules, setRules] = useState<AlwaysAskRule[]>([]);
+  const [loaded, setLoaded] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [kind, setKind] = useState<"tool" | "tag">("tool");
+  const [value, setValue] = useState("");
+  const [label, setLabel] = useState("");
+
+  const load = useCallback(() => {
+    api
+      .get<{ autoApprovalsEnabled?: boolean; alwaysAskRules?: AlwaysAskRule[] }>("/api/settings")
+      .then((s) => {
+        if (typeof s.autoApprovalsEnabled === "boolean") setAutoApprovalsEnabled(s.autoApprovalsEnabled);
+        if (Array.isArray(s.alwaysAskRules)) setRules(s.alwaysAskRules);
+        setLoaded(true);
+      })
+      .catch(fail);
+  }, [fail, setAutoApprovalsEnabled]);
+
+  useEffect(() => {
+    load();
+  }, [load]);
+
+  const toggleWorkspaceAuto = async (next: boolean) => {
+    setBusy(true);
+    setAutoApprovalsEnabled(next);
+    try {
+      await api.put("/api/settings", { autoApprovalsEnabled: next });
+      toast(next ? "Agents may work without approvals" : "All agents will ask first");
+    } catch (e) {
+      setAutoApprovalsEnabled(!next);
+      fail(e);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const persistRules = async (next: AlwaysAskRule[], msg: string) => {
+    setBusy(true);
+    try {
+      const r = await api.put<{ alwaysAskRules?: AlwaysAskRule[] }>("/api/settings", { alwaysAskRules: next });
+      if (Array.isArray(r.alwaysAskRules)) setRules(r.alwaysAskRules);
+      toast(msg);
+    } catch (e) {
+      fail(e);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const addRule = async (e: FormEvent) => {
+    e.preventDefault();
+    const cleanVal = value.trim().toLowerCase().replace(/[^a-z0-9_.:-]/g, "");
+    if (!cleanVal) return;
+    if (rules.some((r) => r.kind === kind && r.value.toLowerCase() === cleanVal)) {
+      toast("That entry is already on the list", true);
+      return;
+    }
+    const next: AlwaysAskRule[] = [
+      ...rules,
+      {
+        id: `rule_${kind}_${cleanVal}`,
+        kind,
+        value: cleanVal,
+        ...(label.trim() ? { label: label.trim() } : {}),
+      },
+    ];
+    await persistRules(next, "Added to always-ask list");
+    setValue("");
+    setLabel("");
+  };
+
+  const removeRule = async (ruleId: string) => {
+    const next = rules.filter((r) => r.id !== ruleId);
+    await persistRules(next, "Removed from always-ask list");
+  };
+
+  const restoreDefaults = async () => {
+    setBusy(true);
+    try {
+      const r = await api.put<{ alwaysAskRules?: AlwaysAskRule[] }>("/api/settings", { resetAlwaysAskRules: true });
+      if (Array.isArray(r.alwaysAskRules)) setRules(r.alwaysAskRules);
+      toast("Defaults restored");
+    } catch (e) {
+      fail(e);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <div className="page">
+      <h2 className="h2">Approvals</h2>
+      <p className="muted" style={{ marginTop: 4 }}>
+        Control whether agents can work without approvals and which high-risk actions always require a person.
+      </p>
+
+      <div className="sect">Workspace mode</div>
+      <div className="cat-key-card">
+        <div className="row" style={{ gap: 14 }}>
+          <span className="cat-empty-ic" style={{ width: 40, height: 40, borderRadius: 12 }}>
+            <Icon n="shield" />
+          </span>
+          <div className="grow">
+            <b style={{ fontWeight: 600 }}>Agents may work without approvals</b>
+            <div className="small muted" style={{ marginTop: 2 }}>
+              Let builders switch individual agents to Work on its own. Turning this off makes every agent ask first right away.
+            </div>
+          </div>
+          <Toggle
+            on={autoApprovalsEnabled}
+            disabled={busy}
+            label="Agents may work without approvals"
+            onChange={(v) => void toggleWorkspaceAuto(v)}
+          />
+        </div>
+      </div>
+
+      <div className="row" style={{ marginTop: 24, gap: 10 }}>
+        <div className="sect" style={{ margin: 0 }}>Always ask, even for agents that work on their own</div>
+        <button type="button" className="btn xs ghost" style={{ marginLeft: "auto" }} disabled={busy} onClick={() => void restoreDefaults()}>
+          Restore defaults
+        </button>
+      </div>
+      <div className="cat-key-card" style={{ marginTop: 10 }}>
+        <div className="small muted">
+          Tools matching any rule below still show an approval card for every agent, even in Work on its own mode. Blocked tools are never run.
+        </div>
+
+        {loaded && rules.length === 0 ? (
+          <div className="cat-info-card">No always-ask rules set. Add a tool name or tag below, or restore defaults.</div>
+        ) : (
+          <div className="always-ask-list">
+            {rules.map((r) => (
+              <div key={r.id} className="always-ask-row">
+                <span className={"always-ask-kind " + r.kind}>{r.kind === "tag" ? "Tag" : "Tool"}</span>
+                <div className="grow" style={{ minWidth: 0 }}>
+                  <div className="row" style={{ gap: 8, flexWrap: "wrap" }}>
+                    <code className="tool">{r.value}</code>
+                    {r.label && <span className="small muted">{r.label}</span>}
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  className="btn xs ghost danger"
+                  disabled={busy}
+                  aria-label={`Remove ${r.value}`}
+                  onClick={() => void removeRule(r.id)}
+                >
+                  Remove
+                </button>
+              </div>
+            ))}
+          </div>
+        )}
+
+        <form className="always-ask-form" onSubmit={addRule}>
+          <Seg
+            value={kind}
+            options={[
+              ["tool", "Tool"],
+              ["tag", "Tag"],
+            ]}
+            onChange={(v) => setKind(v)}
+          />
+          <input
+            className="input sm mono grow"
+            style={{ minWidth: 190 }}
+            value={value}
+            onChange={(e) => setValue(e.target.value)}
+            placeholder={kind === "tool" ? "Tool name, e.g. email_send" : "Tag name, e.g. payment"}
+            aria-label={kind === "tool" ? "Tool name" : "Tag name"}
+          />
+          <input
+            className="input sm"
+            style={{ flex: "0 1 170px" }}
+            value={label}
+            onChange={(e) => setLabel(e.target.value)}
+            placeholder="Short note (optional)"
+            aria-label="Short note"
+          />
+          <button type="submit" className="btn sm primary" disabled={busy || !value.trim()}>
+            Add
+          </button>
+        </form>
+      </div>
+    </div>
   );
 }

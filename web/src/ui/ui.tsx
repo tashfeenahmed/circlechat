@@ -366,6 +366,142 @@ export function formatBytes(bytes: number): string {
   if (bytes < 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
   return `${(bytes / (1024 * 1024 * 1024)).toFixed(1)} GB`;
 }
+export function buildPageItems(page: number, pageCount: number): (number | "ellipsis")[] {
+  if (pageCount <= 7) return Array.from({ length: pageCount }, (_, i) => i + 1);
+  if (page <= 3) return [1, 2, 3, 4, "ellipsis", pageCount];
+  if (page >= pageCount - 2) return [1, "ellipsis", pageCount - 3, pageCount - 2, pageCount - 1, pageCount];
+  return [1, "ellipsis", page - 1, page, page + 1, "ellipsis", pageCount];
+}
+
+export function Pagination({
+  page,
+  pageCount,
+  onChange,
+  label = "Pages",
+  compact = false,
+  disabled = false,
+}: {
+  page: number;
+  pageCount: number;
+  onChange: (page: number) => void;
+  label?: string;
+  compact?: boolean;
+  disabled?: boolean;
+}) {
+  if (pageCount <= 1) return null;
+  const cur = Math.min(pageCount, Math.max(1, page));
+  const items = compact ? [] : buildPageItems(cur, pageCount);
+  const goPage = (n: number) => {
+    const clamped = Math.min(pageCount, Math.max(1, n));
+    if (!disabled && clamped !== cur) onChange(clamped);
+  };
+  return (
+    <nav className={"pager" + (compact ? " compact" : "")} aria-label={label}>
+      {!compact && (
+        <span className="sr-only" aria-live="polite">
+          Page {cur} of {pageCount}
+        </span>
+      )}
+      <button
+        type="button"
+        className="pager-btn"
+        disabled={disabled || cur <= 1}
+        aria-label="Previous page"
+        onClick={() => goPage(cur - 1)}
+      >
+        <Icon n="left" size="sm" />
+        <span>Previous</span>
+      </button>
+      {compact ? (
+        <span className="pager-status" aria-live="polite" aria-label={`Page ${cur} of ${pageCount}`}>
+          {cur} of {pageCount}
+        </span>
+      ) : (
+        <div className="pager-nums">
+          {items.map((it, idx) =>
+            it === "ellipsis" ? (
+              <span key={`e-${idx}`} className="pager-gap" aria-hidden="true">
+                …
+              </span>
+            ) : (
+              <button
+                key={it}
+                type="button"
+                className={"pager-num" + (it === cur ? " on" : "")}
+                aria-current={it === cur ? "page" : undefined}
+                aria-label={`Page ${it}`}
+                disabled={disabled}
+                onClick={() => goPage(it)}
+              >
+                {it}
+              </button>
+            ),
+          )}
+        </div>
+      )}
+      <button
+        type="button"
+        className="pager-btn"
+        disabled={disabled || cur >= pageCount}
+        aria-label="Next page"
+        onClick={() => goPage(cur + 1)}
+      >
+        <span>Next</span>
+        <Icon n="right" size="sm" />
+      </button>
+    </nav>
+  );
+}
+
+export function ConfirmWorkOnOwnModal({
+  agentName,
+  busy = false,
+  onConfirm,
+  onClose,
+}: {
+  agentName: string;
+  busy?: boolean;
+  onConfirm: () => void;
+  onClose: () => void;
+}) {
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Enter" && !busy) {
+        e.preventDefault();
+        onConfirm();
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [busy, onConfirm]);
+  return (
+    <Modal
+      title={`Let ${agentName} work on its own?`}
+      width={460}
+      onClose={onClose}
+      footer={
+        <>
+          <button type="button" className="btn ghost" style={{ marginLeft: "auto" }} disabled={busy} onClick={onClose}>
+            Cancel
+          </button>
+          <button type="button" className="btn primary" disabled={busy} onClick={onConfirm}>
+            {busy ? "Saving…" : "Work on its own"}
+          </button>
+        </>
+      }
+    >
+      <div className="col" style={{ gap: 10, fontSize: 14.5, color: "var(--ink-2)", lineHeight: 1.5 }}>
+        <p>
+          {agentName} will run tools whose rule is Ask without stopping for approval. Each action will post a one-line note in chat.
+        </p>
+        <p>
+          Blocked tools, the workspace always-ask list, spending limits, and grants still apply.
+        </p>
+      </div>
+    </Modal>
+  );
+}
+
 export const AUTONOMY: [Agent["autonomy"], string][] = [
   ["ask", "Asks first"],
   ["act", "Does it, then tells me"],
