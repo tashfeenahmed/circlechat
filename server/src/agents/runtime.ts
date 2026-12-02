@@ -248,9 +248,13 @@ export class AgentWorker {
       ];
       proc = spawn("docker", args, { stdio: ["pipe", "pipe", "pipe"] }) as ChildProcessWithoutNullStreams;
     } else {
+      const cleanEnv: NodeJS.ProcessEnv = { ...process.env };
+      delete cleanEnv.CIRCLECHAT_CATALOG_TOKEN;
+      delete cleanEnv.CIRCLECHAT_COMPOSIO_KEY;
+      delete cleanEnv.CIRCLECHAT_MASTER_KEY;
       proc = spawn(spec.command, spec.args, {
         cwd: spec.cwd,
-        env: { ...process.env, ...spec.env },
+        env: { ...cleanEnv, ...spec.env },
         stdio: ["pipe", "pipe", "pipe"],
       }) as ChildProcessWithoutNullStreams;
     }

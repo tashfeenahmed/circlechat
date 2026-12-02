@@ -38,6 +38,9 @@ export async function startApp(
     browserControlIdleMs?: number;
     browserAskTimeoutMs?: number;
     composioBaseUrl?: string;
+    composioManagedUrl?: string;
+    composioManagedToken?: string;
+    composioMetaRefreshIntervalMs?: number;
     composioLogoHost?: string;
     composioFetch?: typeof fetch;
     composioRetryBaseMs?: number;
@@ -66,6 +69,9 @@ export async function startApp(
     browserControlIdleMs: opts.browserControlIdleMs,
     browserAskTimeoutMs: opts.browserAskTimeoutMs,
     composioBaseUrl: opts.composioBaseUrl,
+    composioManagedUrl: opts.composioManagedUrl ?? "",
+    composioManagedToken: opts.composioManagedToken ?? "",
+    composioMetaRefreshIntervalMs: opts.composioMetaRefreshIntervalMs,
     composioLogoHost: opts.composioLogoHost,
     composioFetch: opts.composioFetch,
     composioRetryBaseMs: opts.composioRetryBaseMs ?? 20,

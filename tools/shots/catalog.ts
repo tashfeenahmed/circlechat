@@ -7,8 +7,9 @@ import { createServer, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
 import { join, resolve } from "node:path";
 import puppeteer, { type Browser, type Page } from "puppeteer-core";
-import { startApp, Client, waitFor } from "../../test/helpers.ts";
+import { startApp, Client, waitFor, type Harness } from "../../test/helpers.ts";
 import { id } from "../../server/src/crypto.ts";
+import { setHosting } from "../../server/src/hosting.ts";
 
 const OUT = resolve(process.argv[2] ?? join(import.meta.dirname, "..", "..", "tmp-shots-catalog"));
 const CHROME = process.env.CHROME_PATH ?? "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome";
@@ -259,6 +260,175 @@ async function startDemoComposioServer(validKey: string): Promise<{ apiBase: str
     apiBase: `${baseUrl}/api/v3.1`,
     logoHost: `127.0.0.1:${port}`,
     close: () => new Promise<void>((r) => { server.closeAllConnections?.(); server.close(() => r()); }),
+  };
+}
+
+async function startDemoManagedGateway(token: string, realApiKey = ""): Promise<{
+  consoleUrl: string;
+  gatewayUrl: string;
+  logoHost: string;
+  setOutOfCredits: (v: boolean) => void;
+  close(): Promise<void>;
+}> {
+  let baseUrl = "";
+  let creditsEmpty = false;
+  const realReadCache = new Map<string, { status: number; body: string }>();
+  const server: Server = createServer((req, res) => {
+    let raw = "";
+    req.on("data", (c) => (raw += c));
+    req.on("end", () => {
+      void (async () => {
+        let body: any = raw;
+        try {
+          body = raw ? JSON.parse(raw) : undefined;
+        } catch {}
+        const u = new URL(req.url!, "http://127.0.0.1");
+        if (u.pathname.startsWith("/logos/")) {
+          const slug = decodeURIComponent(u.pathname.slice("/logos/".length));
+          const app = DEMO_APPS.find((x) => x.slug === slug);
+          if (!app) {
+            res.writeHead(404).end();
+            return;
+          }
+          res.writeHead(200, { "content-type": "image/svg+xml" }).end(logoSvg(app));
+          return;
+        }
+        // Hosted control plane credits endpoint
+        if (u.pathname.startsWith("/api/hosted/")) {
+          res.writeHead(200, { "content-type": "application/json" }).end(
+            JSON.stringify({
+              usedPct: creditsEmpty ? 100 : 38,
+              creditsPerEur: 100,
+              monthlyCredits: 1000,
+              balanceEur: creditsEmpty ? 0 : 6.2,
+              included: { grantEur: 10, leftEur: creditsEmpty ? 0 : 6.2, usedEur: creditsEmpty ? 10 : 3.8, periodStart: "2026-12-01" },
+              topupEur: 0,
+              usage: [{ day: new Date().toISOString().slice(0, 10), eur: 0.42, pct: 4.2 }],
+              packs: [10, 25, 50],
+              plan: "pro",
+              low: creditsEmpty,
+              empty: creditsEmpty,
+              catalog: { calls: 618, eur: 6.18 },
+            }),
+          );
+          return;
+        }
+        if (req.headers["authorization"] !== `Bearer ${token}`) {
+          res.writeHead(401, { "content-type": "application/json" }).end(JSON.stringify({ error: { message: "Unauthorized" } }));
+          return;
+        }
+        if (req.method === "GET" && u.pathname === "/apps/v1/_meta") {
+          res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ pricePerCallEur: 0.01, managed: true }));
+          return;
+        }
+        // When COMPOSIO_API_KEY is set, pass catalog reads straight through to the real Composio API
+        // so managed-mode screenshots show the real catalogue and real logos (never printing the key).
+        if (
+          realApiKey &&
+          req.method === "GET" &&
+          (u.pathname === "/apps/v1/toolkits" || u.pathname.startsWith("/apps/v1/toolkits/"))
+        ) {
+          const upstreamPath = u.pathname.slice("/apps/v1".length) + u.search;
+          const cached = realReadCache.get(upstreamPath);
+          if (cached) {
+            res.writeHead(cached.status, { "content-type": "application/json" }).end(cached.body);
+            return;
+          }
+          try {
+            const upstream = await fetch(`https://backend.composio.dev/api/v3.1${upstreamPath}`, {
+              method: "GET",
+              headers: { "x-api-key": realApiKey, accept: "application/json" },
+              signal: AbortSignal.timeout(20_000),
+            });
+            const text = await upstream.text();
+            if (upstream.ok) realReadCache.set(upstreamPath, { status: upstream.status, body: text });
+            res.writeHead(upstream.status, { "content-type": "application/json" }).end(text);
+          } catch {
+            res.writeHead(502, { "content-type": "application/json" }).end(JSON.stringify({ error: { message: "Upstream unavailable" } }));
+          }
+          return;
+        }
+        if (req.method === "GET" && u.pathname === "/apps/v1/toolkits") {
+          const items = DEMO_APPS.map((a) => ({
+            slug: a.slug,
+            name: a.name,
+            auth_schemes: a.noAuth ? ["NO_AUTH"] : a.apiKey ? ["API_KEY"] : ["OAUTH2"],
+            composio_managed_auth_schemes: a.noAuth || a.apiKey ? [] : ["OAUTH2"],
+            no_auth: !!a.noAuth,
+            meta: {
+              description: a.desc,
+              logo: `${baseUrl}/logos/${a.slug}`,
+              tools_count: a.slug === "pipedrive" ? PIPEDRIVE_TOOLS.length : 12,
+              triggers_count: 0,
+              categories: a.cats.map((c) => ({ id: c, name: c })),
+            },
+          }));
+          res.writeHead(200, { "content-type": "application/json" }).end(
+            JSON.stringify({ items, total_items: items.length, next_cursor: null }),
+          );
+          return;
+        }
+        if (req.method === "GET" && u.pathname.startsWith("/apps/v1/toolkits/")) {
+          const slug = decodeURIComponent(u.pathname.slice("/apps/v1/toolkits/".length));
+          const a = DEMO_APPS.find((x) => x.slug === slug);
+          if (!a) {
+            res.writeHead(404, { "content-type": "application/json" }).end(JSON.stringify({ error: { message: "Not found" } }));
+            return;
+          }
+          res.writeHead(200, { "content-type": "application/json" }).end(
+            JSON.stringify({
+              slug: a.slug,
+              name: a.name,
+              auth_schemes: a.noAuth ? ["NO_AUTH"] : a.apiKey ? ["API_KEY"] : ["OAUTH2"],
+              composio_managed_auth_schemes: a.noAuth || a.apiKey ? [] : ["OAUTH2"],
+              no_auth: !!a.noAuth,
+              meta: { description: a.desc, logo: `${baseUrl}/logos/${a.slug}`, categories: a.cats.map((c) => ({ id: c, name: c })) },
+            }),
+          );
+          return;
+        }
+        if (req.method === "GET" && u.pathname === "/apps/v1/tools") {
+          const slug = u.searchParams.get("toolkit_slug") ?? "";
+          const list = slug === "pipedrive" ? PIPEDRIVE_TOOLS : slug === "hackernews" ? HN_TOOLS : [];
+          res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ items: list, total_items: list.length, next_cursor: null }));
+          return;
+        }
+        if (req.method === "POST" && u.pathname.startsWith("/apps/v1/tools/execute/")) {
+          if (creditsEmpty) {
+            res.writeHead(402, { "content-type": "application/json", "x-request-id": "log_demo_402" }).end(
+              JSON.stringify({
+                error: {
+                  code: "out_of_credits",
+                  message: "This workspace is out of AI credits. An owner can top up in Settings, Credits.",
+                },
+              }),
+            );
+            return;
+          }
+          res.writeHead(200, { "content-type": "application/json", "x-request-id": "log_demo_managed" }).end(
+            JSON.stringify({ successful: true, log_id: "log_demo_managed", data: { ok: true, args: body?.arguments ?? {} } }),
+          );
+          return;
+        }
+        res.writeHead(404, { "content-type": "application/json" }).end(JSON.stringify({ error: { message: "Not found" } }));
+      })();
+    });
+  });
+  await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+  const port = (server.address() as AddressInfo).port;
+  baseUrl = `http://127.0.0.1:${port}`;
+  return {
+    consoleUrl: baseUrl,
+    gatewayUrl: `${baseUrl}/apps/v1`,
+    logoHost: `127.0.0.1:${port}`,
+    setOutOfCredits: (v: boolean) => {
+      creditsEmpty = v;
+    },
+    close: () =>
+      new Promise<void>((r) => {
+        server.closeAllConnections?.();
+        server.close(() => r());
+      }),
   };
 }
 
@@ -845,6 +1015,398 @@ try {
     },
     noteIfOld: "old code: Chat composer without + menu",
   });
+
+  // ---------------------------------------------------------------- Managed hosted catalog screens
+  // Spin up a second demo workspace configured in managed mode; on older commits that lack managed mode,
+  // each screen cleanly falls back to the nearest existing screen without throwing.
+  const MANAGED_TOKEN = "cctok_demo_shots_managed_only";
+  let fakeManaged: Awaited<ReturnType<typeof startDemoManagedGateway>> | null = null;
+  let mh: Harness | null = null;
+  let mc: Client | null = null;
+  let hasManaged = false;
+  let mSalesId = "";
+  let mCookieVal = "";
+
+  try {
+    fakeManaged = await startDemoManagedGateway(MANAGED_TOKEN, USE_REAL_CATALOG ? REAL_KEY : "");
+    mh = await startApp({
+      approvalTtlMs: 10 * 60_000,
+      composioManagedUrl: fakeManaged.gatewayUrl,
+      composioManagedToken: MANAGED_TOKEN,
+      ...(USE_REAL_CATALOG ? {} : { composioLogoHost: fakeManaged.logoHost }),
+      composioRetryBaseMs: 10,
+    } as any);
+    mh.app.triggers.stop();
+    mc = new Client(mh.url);
+    await mc.post("/api/setup", { workspace: "Lumen", name: "Maya", email: "maya@lumen.test", password: "screenshots only" });
+    await mc.post("/api/login", { email: "maya@lumen.test", password: "screenshots only" });
+    await mc.patch("/api/me", { tz: "Europe/Dublin" });
+    setHosting(mh.app, { consoleUrl: fakeManaged.consoleUrl, instanceId: "inst_lumen_demo", secret: "demo_host_secret" });
+
+    const probe = await mc.get("/api/catalog/status");
+    hasManaged = probe.status === 200 && probe.json?.managed === true;
+
+    if (hasManaged) {
+      await waitFor(async () => (await mc!.get("/api/catalog/status")).json.appCount >= 50, "managed catalog sync", 15_000);
+      mCookieVal = mc.cookie.split("=")[1];
+
+      const mAgent = async (name: string, roleTitle: string, style: string, colour: string) =>
+        (await mc!.post("/api/agents", { name, handle: name.toLowerCase(), roleTitle, style, colour, engine: "mock", sandbox: "local", autonomy: "act" })).json.agent;
+      const mWren = await mAgent("Wren", "Writer", "leafy", "butter");
+      const mMilo = await mAgent("Milo", "Engineer", "classic", "sky");
+      const mPip = await mAgent("Pip", "Research", "twin", "mint");
+      const mJuno = await mAgent("Juno", "Planner", "curly", "coral");
+      await mc.patch(`/api/agents/${mJuno.id}`, { autonomy: "auto" }).catch(() => {});
+
+      const mLaunch = (await mc.post("/api/chats", { name: "Launch", users: [], agents: [mWren.id, mMilo.id, mPip.id, mJuno.id] })).json.chat;
+      const mSales = (await mc.post("/api/chats", { name: "Sales pipeline", users: [], agents: [mPip.id, mJuno.id] })).json.chat;
+      mSalesId = mSales.id;
+      const mMe = (await mc.get("/api/me")).json.user;
+
+      const mGh = (await mc.post("/api/connections", { app: "github", name: "GitHub", secret: "demo", repos: ["lumen/app"], identity: "agent" })).json.connection;
+      await mc.put(`/api/connections/${mGh.id}/grants`, { grants: [{ type: "workspace" }] });
+
+      // Seed connected Pipedrive in managed workspace
+      const pCid = id("conn_");
+      const normTools = PIPEDRIVE_TOOLS.map((tool) => ({
+        slug: tool.slug,
+        toolName: tool.slug.toLowerCase(),
+        name: tool.name,
+        description: tool.description,
+        category: tool.tags.includes("readOnlyHint") ? "read" : "write",
+        important: tool.tags.includes("important"),
+        inputSchema: tool.input_parameters,
+        tags: tool.tags,
+      }));
+      mh.app.db
+        .prepare("INSERT INTO connections(id, app, name, identity, owner_user_id, secret_id, config, status, created_at) VALUES(?,?,?,?,?,?,?,?,?)")
+        .run(
+          pCid,
+          "composio",
+          "Pipedrive",
+          "agent",
+          "",
+          "",
+          JSON.stringify({
+            slug: "pipedrive",
+            appName: "Pipedrive",
+            connectedAccountId: "ca_demo_pipedrive",
+            composioUserId: "ccws_demo",
+            accountLabel: "sales@lumen.co",
+            noAuth: false,
+            authScheme: "OAUTH2",
+            tools: normTools,
+            enabledTools: ["pipedrive_list_deals", "pipedrive_get_deal", "pipedrive_create_deal", "pipedrive_add_note"],
+            toolsFetchedAt: Date.now(),
+          }),
+          "ok",
+          Date.now(),
+        );
+      await mc.put(`/api/connections/${pCid}/grants`, { grants: [{ type: "chat", id: mSales.id }] });
+
+      // Seed realistic monthly/daily calls (today 42 -> €0.42, month 618 -> €6.18)
+      const todayStr = new Date().toISOString().slice(0, 10);
+      const monthPrefix = todayStr.slice(0, 7);
+      const earlierDay = todayStr.endsWith("-01") ? todayStr : `${monthPrefix}-01`;
+      mh.app.db.prepare("INSERT OR REPLACE INTO catalog_calls(day, count) VALUES(?, ?)").run(todayStr, 42);
+      if (earlierDay !== todayStr) {
+        mh.app.db.prepare("INSERT OR REPLACE INTO catalog_calls(day, count) VALUES(?, ?)").run(earlierDay, 576);
+      }
+
+      // Seed Sales pipeline chat showing: auto_action note with 1 cent mark, approval card with 1 cent mark,
+      // and an out-of-credits tool failure with the owner notice + Top up button
+      const mDay = new Date();
+      mDay.setHours(10, 15, 0, 0);
+      let mt = mDay.getTime();
+      const mSay = (chatId: string, authorType: "user" | "agent", authorId: string, body: string, gapMin = 2) => {
+        mt += gapMin * 60_000;
+        mh!.app.db
+          .prepare("INSERT INTO messages(id, chat_id, author_type, author_id, kind, body, meta, ts) VALUES(?,?,?,?, 'text', ?, '{}', ?)")
+          .run(id("m_"), chatId, authorType, authorId, body, mt);
+      };
+      mSay(mLaunch.id, "user", mMe.id, "Let's wrap up the Q2 customer updates.", 0);
+      mSay(mSales.id, "user", mMe.id, "@juno add the Q2 call summary to Northstar, and @pip open a Beacon Labs deal for 14,500 EUR.", 0);
+      mt += 60_000;
+      mh.app.db
+        .prepare("INSERT INTO messages(id, chat_id, author_type, author_id, kind, body, meta, ts) VALUES(?,?,?,?,?,?,?,?)")
+        .run(
+          id("m_"),
+          mSales.id,
+          "system",
+          "",
+          "auto_action",
+          "Juno ran pipedrive_add_note without asking",
+          JSON.stringify({
+            agentId: mJuno.id,
+            agentName: mJuno.name,
+            tool: "pipedrive_add_note",
+            args: { dealId: "401", content: "Q2 pricing call completed. Legal review next Tuesday." },
+            identity: "Pipedrive (agent identity)",
+            resource: "Pipedrive",
+            status: "ok",
+            result: "Added note to deal #401.",
+          }),
+          mt,
+        );
+      mt += 60_000;
+      const mAp = mh.app.svc.createApproval({
+        agentId: mPip.id,
+        chatId: mSales.id,
+        source: "gateway",
+        title: "Pip wants to use pipedrive_create_deal",
+        detail: {
+          tool: "pipedrive_create_deal",
+          args: { title: "Beacon Labs annual plan", value: 14500, currency: "EUR", stage: "Proposal" },
+          identity: "Pipedrive (agent identity)",
+          resource: "Pipedrive",
+          category: "write",
+          requester: { type: "user", id: mMe.id },
+        },
+        options: [
+          { id: "allow_once", label: "Approve once" },
+          { id: "allow_always", label: "Always in this chat" },
+          { id: "deny", label: "Deny" },
+        ],
+        ttlMs: 10 * 60_000,
+      });
+      mh.app.db.prepare("UPDATE approvals SET created_at = ? WHERE id = ?").run(mt, mAp.id);
+      mh.app.db
+        .prepare("INSERT INTO messages(id, chat_id, author_type, author_id, kind, body, meta, ts) VALUES(?,?,?,?,?,?,?,?)")
+        .run(
+          id("m_"),
+          mSales.id,
+          "system",
+          "",
+          "approval",
+          mAp.title,
+          JSON.stringify({ approvalId: mAp.id }),
+          mt,
+        );
+
+      mSay(mSales.id, "user", mMe.id, "@pip also pull the latest open deals list from Pipedrive.", 2);
+      mSay(
+        mSales.id,
+        "agent",
+        mPip.id,
+        "The workspace is out of AI credits, so I could not run `pipedrive_list_deals`. An owner can top up in Settings, Credits.",
+        1,
+      );
+      mt += 10_000;
+      mh.app.db
+        .prepare("INSERT INTO messages(id, chat_id, author_type, author_id, kind, body, meta, ts) VALUES(?,?,?,?,?,?,?,?)")
+        .run(
+          id("m_"),
+          mSales.id,
+          "system",
+          "",
+          "system",
+          "This workspace is out of AI credits. Agents cannot run catalog tools until credits are topped up.",
+          JSON.stringify({ reason: "out_of_credits", ownerOnly: true, tool: "pipedrive_list_deals" }),
+          mt,
+        );
+      await mc.post(`/api/chats/${mSales.id}/read`).catch(() => {});
+    }
+  } catch {
+    hasManaged = false;
+  }
+
+  const takeManagedPair = async (
+    screenName: string,
+    managedPath: string,
+    fallbackPath: string,
+    opts: {
+      prepManaged?: (page: Page, isPhone: boolean) => Promise<boolean>;
+      prepFallback?: (page: Page, isPhone: boolean) => Promise<boolean>;
+      noteIfOld: string;
+    },
+  ) => {
+    const useManaged = hasManaged && !!mh && !!mCookieVal;
+    const targetUrl = useManaged ? mh!.url : h.url;
+    const targetCookie = useManaged ? mCookieVal : cookieVal;
+    const targetPath = useManaged ? managedPath : fallbackPath;
+    for (const [suffix, vp, isPhone] of [
+      ["", DESKTOP_VP, false],
+      [".phone", PHONE_VP, true],
+    ] as const) {
+      const page = await browser!.newPage();
+      try {
+        await page.setViewport(vp);
+        await page.setCookie({ name: "cc_session", value: targetCookie, url: targetUrl });
+        await page.goto(targetUrl + targetPath, { waitUntil: "networkidle0" });
+        await page.waitForSelector(".app-root", { timeout: 10_000 });
+        await settle(page);
+        let ranNew = false;
+        const prepFn = useManaged ? opts.prepManaged : opts.prepFallback;
+        if (prepFn) {
+          try {
+            const ok = await prepFn(page, isPhone);
+            ranNew = useManaged && ok;
+          } catch {
+            ranNew = false;
+          }
+        }
+        await page.evaluate(() => (document.activeElement as HTMLElement | null)?.blur());
+        await page.mouse.move(0, 0).catch(() => {});
+        await settle(page);
+        const outPath = join(OUT, `${screenName}${suffix}.png`);
+        await page.screenshot({ path: outPath });
+        console.log(`${screenName}${suffix}.png: ${ranNew ? "new-feature steps ran" : opts.noteIfOld}`);
+      } finally {
+        await page.close();
+      }
+    }
+  };
+
+  // --- Screen 14: apps-managed (More apps in managed mode with price line and no key panel) ---
+  await takeManagedPair("apps-managed", "/settings/apps", "/settings/apps", {
+    prepManaged: async (page) => {
+      const line = await page.waitForSelector(".cat-price-line", { timeout: 6000 });
+      await page.waitForSelector("section[aria-label='More apps'] .cat-grid .cat-card", { timeout: 8000 });
+      if (!line) return false;
+      await page.evaluate(() => {
+        document.querySelector("section[aria-label='More apps']")?.scrollIntoView({ block: "start" });
+      });
+      return true;
+    },
+    prepFallback: async (page) => {
+      await page.evaluate(() => {
+        document.querySelector("section[aria-label='More apps']")?.scrollIntoView({ block: "start" });
+      });
+      return false;
+    },
+    noteIfOld: "old code: More apps in own-key mode (no managed price line)",
+  });
+
+  // --- Screen 15: apps-managed-detail (app detail panel with price next to Connect) ---
+  await takeManagedPair("apps-managed-detail", "/settings/apps", "/settings/apps", {
+    prepManaged: async (page) => {
+      let [btn] = await page.$$("xpath/.//section[@aria-label='More apps']//button[contains(., 'Salesforce')]");
+      if (!btn) {
+        const input = await page.$('input[aria-label="Search more apps"]');
+        if (input) {
+          await input.type("salesforce");
+          await waitFor(
+            async () => (await page.$$("xpath/.//section[@aria-label='More apps']//button[contains(., 'Salesforce')]")).length > 0,
+            "Salesforce managed search result",
+            8000,
+          );
+          [btn] = await page.$$("xpath/.//section[@aria-label='More apps']//button[contains(., 'Salesforce')]");
+        }
+      }
+      if (!btn) return false;
+      await btn.click();
+      await page.waitForSelector(".cat-panel .cat-panel-price", { timeout: 5000 });
+      await waitFor(
+        async () => page.evaluate(() => /Sign in on Salesforce/i.test(document.querySelector(".cat-panel")?.textContent ?? "")),
+        "Salesforce managed detail",
+        8000,
+      );
+      return true;
+    },
+    prepFallback: async (page) => {
+      let [btn] = await page.$$("xpath/.//section[@aria-label='More apps']//button[contains(., 'Salesforce')]");
+      if (!btn) {
+        const input = await page.$('input[aria-label="Search more apps"]');
+        if (input) {
+          await input.type("salesforce");
+          await waitFor(
+            async () => (await page.$$("xpath/.//section[@aria-label='More apps']//button[contains(., 'Salesforce')]")).length > 0,
+            "Salesforce fallback search result",
+            8000,
+          ).catch(() => {});
+          [btn] = await page.$$("xpath/.//section[@aria-label='More apps']//button[contains(., 'Salesforce')]");
+        }
+      }
+      if (btn) {
+        await btn.click();
+        await page.waitForSelector(".cat-panel", { timeout: 5000 }).catch(() => {});
+      }
+      return false;
+    },
+    noteIfOld: "old code: app detail panel without managed price",
+  });
+
+  // --- Screen 16: settings-catalog-managed (Settings > App catalog in managed mode) ---
+  await takeManagedPair("settings-catalog-managed", "/settings/catalog", hasCatalog ? "/settings/catalog" : "/settings/apps", {
+    prepManaged: async (page) => {
+      await waitFor(
+        async () => page.evaluate(() => /Managed by CircleChat hosting/.test(document.body.innerText)),
+        "managed settings screen",
+        6000,
+      );
+      return true;
+    },
+    noteIfOld: "old code: Settings App catalog with own-key form",
+  });
+
+  // Flip managed workspace to out-of-credits for screens 17 & 18
+  if (hasManaged && fakeManaged && mh) {
+    fakeManaged.setOutOfCredits(true);
+    try {
+      (mh.app.composio as any).setOutOfCredits?.(true);
+    } catch {}
+  }
+
+  // --- Screen 17: apps-out-of-credits (calm out-of-credits banner while catalog stays browsable) ---
+  await takeManagedPair("apps-out-of-credits", "/settings/apps", "/settings/apps", {
+    prepManaged: async (page) => {
+      const banner = await page.waitForSelector(".cat-credits-banner", { timeout: 6000 });
+      await page.waitForSelector("section[aria-label='More apps'] .cat-grid .cat-card", { timeout: 8000 });
+      if (!banner) return false;
+      await page.evaluate(() => {
+        document.querySelector("section[aria-label='More apps']")?.scrollIntoView({ block: "start" });
+      });
+      return true;
+    },
+    prepFallback: async (page) => {
+      await page.evaluate(() => {
+        document.querySelector("section[aria-label='More apps']")?.scrollIntoView({ block: "start" });
+      });
+      return false;
+    },
+    noteIfOld: "old code: Apps screen without out-of-credits banner",
+  });
+
+  // --- Screen 18: chat-catalog-credits (approval card with no cost mark + out-of-credits reply & owner notice) ---
+  await takeManagedPair("chat-catalog-credits", `/chats/${mSalesId}`, `/chats/${sales.id}`, {
+    prepManaged: async (page, isPhone) => {
+      const card = await page.waitForSelector(".card", { timeout: 6000 });
+      const creditNote = await page.waitForSelector(".credit-chat-note", { timeout: 6000 });
+      if (!card || !creditNote) return false;
+      if (isPhone) {
+        // Hide the duplicate global credit toast so the inline chat credit notice is unobstructed
+        const hideBtn = await page.$('.credit-note button[aria-label="Hide"]');
+        if (hideBtn) await hideBtn.click();
+      }
+      await page.evaluate(() => {
+        const th = document.querySelector(".thread");
+        if (th) th.scrollTop = th.scrollHeight;
+      });
+      return true;
+    },
+    prepFallback: async (page) => {
+      await page.evaluate(() => {
+        const th = document.querySelector(".thread");
+        if (th) th.scrollTop = th.scrollHeight;
+      });
+      return false;
+    },
+    noteIfOld: "old code: chat approval without out-of-credits notice",
+  });
+
+  // Clean up managed harness before exiting try block
+  if (mh) {
+    try {
+      if (mc) {
+        const pending = (await mc.get("/api/approvals?state=pending")).json?.approvals ?? [];
+        for (const ap of pending) {
+          await mc.post(`/api/approvals/${ap.id}/decide`, { decision: "deny", reason: "done" }).catch(() => {});
+        }
+      }
+    } catch {}
+    await mh.close();
+  }
+  if (fakeManaged) await fakeManaged.close();
 } finally {
   if (browser) await browser.close();
   // Resolve any pending approvals cleanly before closing the DB so waiting agent turns exit cleanly

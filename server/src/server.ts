@@ -222,6 +222,7 @@ export function createHttpServer(app: App): HttpServer {
         ws.send(JSON.stringify(e));
         return;
       }
+      if ((e.type === "message" || e.type === "message_updated") && (e.message as any)?.meta?.ownerOnly && !isAdminUser()) return;
       if ("chatId" in e && e.chatId && !visible(e.chatId)) return;
       if (e.type === "chat" && !visible((e.chat as any).id)) return;
       ws.send(JSON.stringify(e));
