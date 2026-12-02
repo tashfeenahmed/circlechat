@@ -333,7 +333,7 @@ export function AuthScreen({
           <p className="small muted">{setup ? "Your server, your data." : `${workspace || "CircleChat"} · your server, your data`}</p>
         </form>
         )}
-        <p className="small muted">{hosted ? "CircleChat 2.0 · hosted by CircleChat Cloud in the EU · open source (AGPL-3.0)" : "CircleChat 2.0 · self-hosted · open source (AGPL-3.0)"}</p>
+        <p className="small muted">{hosted ? "CircleChat 2.1 · hosted by CircleChat Cloud in the EU · open source (AGPL-3.0)" : "CircleChat 2.1 · self-hosted · open source (AGPL-3.0)"}</p>
       </div>
       <AuthSide />
     </div>
@@ -481,7 +481,7 @@ export function InviteScreen({ token, onDone, onSignIn }: { token: string; onDon
             </button>
           </form>
         )}
-        <p className="small muted">CircleChat 2.0 · open source (AGPL-3.0)</p>
+        <p className="small muted">CircleChat 2.1 · open source (AGPL-3.0)</p>
       </div>
       <AuthSide />
     </div>
@@ -588,7 +588,7 @@ export function ResetScreen({ token, onDone, onSignIn }: { token: string; onDone
             </button>
           </form>
         )}
-        <p className="small muted">CircleChat 2.0 · open source (AGPL-3.0)</p>
+        <p className="small muted">CircleChat 2.1 · open source (AGPL-3.0)</p>
       </div>
       <AuthSide />
     </div>
