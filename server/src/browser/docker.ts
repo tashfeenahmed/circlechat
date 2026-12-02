@@ -3,7 +3,7 @@
 // Builds browser and proxy images on demand (tagged by folder hash like egress.ts),
 // isolates each browser container on its own --internal Docker network behind a
 // filtering forward proxy, and relays control calls over 127.0.0.1 with bearer auth.
-import { execFile } from "node:child_process";
+import { execFile, spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { mkdirSync, readFileSync } from "node:fs";
 import http from "node:http";
@@ -16,6 +16,7 @@ import type {
   BrowserBackend,
   BrowserFillCodeResult,
   BrowserFillLoginResult,
+  BrowserImageCheck,
   BrowserInputEvent,
   BrowserInstance,
   BrowserPageInfo,
@@ -27,8 +28,124 @@ import type {
 } from "./types.ts";
 
 const execFileP = promisify(execFile);
-const docker = (args: string[], timeout = 60_000) =>
+const defaultDockerExec = (args: string[], timeout = 60_000) =>
   execFileP("docker", args, { timeout, maxBuffer: 20 * 1024 * 1024 }).then((r) => r.stdout.trim());
+const docker = defaultDockerExec;
+
+let cachedPriorityTools: { nice: boolean; ionice: boolean } | null = null;
+function detectPriorityTools(): { nice: boolean; ionice: boolean } {
+  if (cachedPriorityTools) return cachedPriorityTools;
+  const has = (bin: string) => {
+    try {
+      const r = spawnSync("which", [bin], { stdio: "ignore", timeout: 1_000 });
+      return r.status === 0;
+    } catch {
+      return false;
+    }
+  };
+  cachedPriorityTools = {
+    nice: process.platform !== "win32" && has("nice"),
+    ionice: process.platform === "linux" && has("ionice"),
+  };
+  return cachedPriorityTools;
+}
+
+/** Wrap a command with lowest CPU/IO priority (`ionice -c3` and/or `nice -n 19`) where available. */
+export function wrapLowPriority(
+  cmd: string,
+  args: string[],
+  tools: { nice: boolean; ionice: boolean } = detectPriorityTools(),
+): { cmd: string; args: string[] } {
+  let c = cmd;
+  let a = [...args];
+  if (tools.nice) {
+    a = ["-n", "19", c, ...a];
+    c = "nice";
+  }
+  if (tools.ionice) {
+    a = ["-c3", c, ...a];
+    c = "ionice";
+  }
+  return { cmd: c, args: a };
+}
+
+function defaultDockerBuild(
+  args: string[],
+  opts: { timeoutMs: number; signal?: AbortSignal; lowPriority?: boolean },
+): Promise<void> {
+  if (opts.signal?.aborted) {
+    return Promise.reject(new Error("Build cancelled."));
+  }
+  const wrapped = opts.lowPriority ? wrapLowPriority("docker", args) : { cmd: "docker", args };
+  return new Promise<void>((resolve, reject) => {
+    const proc = spawn(wrapped.cmd, wrapped.args, { stdio: ["ignore", "pipe", "pipe"] });
+    let tail = "";
+    const keep = (chunk: Buffer | string) => {
+      tail = (tail + String(chunk)).slice(-1200);
+    };
+    proc.stdout?.on("data", keep);
+    proc.stderr?.on("data", keep);
+
+    let settled = false;
+    let killTimer: NodeJS.Timeout | undefined;
+    let timeoutTimer: NodeJS.Timeout | undefined;
+
+    const killChild = () => {
+      try {
+        if (proc.exitCode === null && proc.signalCode === null) proc.kill("SIGTERM");
+      } catch {}
+      clearTimeout(killTimer);
+      killTimer = setTimeout(() => {
+        try {
+          if (proc.exitCode === null && proc.signalCode === null) proc.kill("SIGKILL");
+        } catch {}
+      }, 500);
+      killTimer.unref();
+    };
+
+    const cleanup = () => {
+      clearTimeout(timeoutTimer);
+      clearTimeout(killTimer);
+      opts.signal?.removeEventListener("abort", onAbort);
+    };
+
+    const finish = (err?: Error) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      if (err) reject(err);
+      else resolve();
+    };
+
+    const onAbort = () => {
+      killChild();
+      finish(new Error("Build cancelled."));
+    };
+    opts.signal?.addEventListener("abort", onAbort, { once: true });
+
+    timeoutTimer = setTimeout(() => {
+      killChild();
+      finish(new Error("Docker build timed out."));
+    }, opts.timeoutMs);
+    timeoutTimer.unref();
+
+    proc.once("error", (e) => finish(e));
+    proc.once("exit", (code, sig) => {
+      if (code === 0) finish();
+      else {
+        const lastLine =
+          tail
+            .split("\n")
+            .map((l) => l.trim())
+            .filter(Boolean)
+            .slice(-2)
+            .join(" ")
+            .slice(0, 240) || `exit ${code ?? sig ?? "error"}`;
+        finish(new Error(`Docker build failed (${lastLine})`));
+      }
+    });
+  });
+}
 
 export interface DockerBrowserTestHooks {
   /** host -> ip overrides inside the filtering proxy (e.g. to prove DNS rebinding is blocked) */
@@ -49,6 +166,12 @@ export interface DockerBrowserOptions {
   egressAllow?: string[];
   /** Test-only hooks (never wired from env, settings or API). */
   testHooks?: DockerBrowserTestHooks;
+  /** Test-only override for the browser/ folder path. */
+  browserDir?: string;
+  /** Test-only seam to intercept docker CLI reads/removals without running real Docker. */
+  dockerExec?: (args: string[], timeoutMs?: number) => Promise<string>;
+  /** Test-only seam to intercept docker build invocations. */
+  dockerBuild?: (args: string[], opts: { timeoutMs: number; signal?: AbortSignal; lowPriority?: boolean }) => Promise<void>;
 }
 
 function hashFiles(dir: string, names: string[]): string {
@@ -273,13 +396,37 @@ class DockerBrowserInstance implements BrowserInstance {
 
 export class DockerBrowserBackend implements BrowserBackend {
   private opts: DockerBrowserOptions;
+  private exec: (args: string[], timeoutMs?: number) => Promise<string>;
+  private runBuild: (args: string[], opts: { timeoutMs: number; signal?: AbortSignal; lowPriority?: boolean }) => Promise<void>;
+  private browserDir: string;
   private dockerOkCache?: { ok: boolean; at: number };
   private proxyInfo?: { name: string; ctlPort: number; ctlToken: string; configHash: string };
-  private buildingBrowser?: Promise<string>;
-  private buildingProxy?: Promise<string>;
+  private buildLock: Promise<unknown> = Promise.resolve();
+  private buildingAll?: Promise<{ pruned: string[] }>;
 
   constructor(opts: DockerBrowserOptions) {
     this.opts = opts;
+    this.exec = opts.dockerExec ?? defaultDockerExec;
+    this.runBuild = opts.dockerBuild ?? defaultDockerBuild;
+    this.browserDir = opts.browserDir ?? join(REPO_ROOT, "browser");
+  }
+
+  private serializedBuild<T>(fn: () => Promise<T>): Promise<T> {
+    const next = this.buildLock.then(fn, fn);
+    this.buildLock = next.then(
+      () => undefined,
+      () => undefined,
+    );
+    return next;
+  }
+
+  private expectedImageTags(): { browserImage: string; proxyImage: string } {
+    const browserTag = hashFiles(this.browserDir, ["Dockerfile", "package.json", "ipfilter.mjs", "server.mjs"]);
+    const proxyTag = hashFiles(this.browserDir, ["proxy.Dockerfile", "ipfilter.mjs", "proxy.mjs"]);
+    return {
+      browserImage: `circlechat/browser:${browserTag}`,
+      proxyImage: `circlechat/browser-proxy:${proxyTag}`,
+    };
   }
 
   async isAvailable(): Promise<{ ok: boolean; reason?: string }> {
@@ -288,7 +435,7 @@ export class DockerBrowserBackend implements BrowserBackend {
       return this.dockerOkCache.ok ? { ok: true } : { ok: false, reason: "Docker is not available on this server." };
     }
     try {
-      await docker(["info", "--format", "{{.ServerVersion}}"], 5_000);
+      await this.exec(["info", "--format", "{{.ServerVersion}}"], 5_000);
       this.dockerOkCache = { ok: true, at: nowMs };
       return { ok: true };
     } catch {
@@ -297,38 +444,123 @@ export class DockerBrowserBackend implements BrowserBackend {
     }
   }
 
-  private async ensureBrowserImage(): Promise<string> {
-    if (this.buildingBrowser) return this.buildingBrowser;
-    const p = (async () => {
-      const dir = join(REPO_ROOT, "browser");
-      const tag = hashFiles(dir, ["Dockerfile", "package.json", "ipfilter.mjs", "server.mjs"]);
-      const image = `circlechat/browser:${tag}`;
-      if (!(await docker(["images", "-q", image]))) {
-        await docker(["build", "-t", image, "-f", join(dir, "Dockerfile"), dir], 15 * 60_000);
+  async inspectImages(): Promise<BrowserImageCheck> {
+    const { browserImage, proxyImage } = this.expectedImageTags();
+    const [bId, pId] = await Promise.all([
+      this.exec(["images", "-q", browserImage], 15_000).catch(() => ""),
+      this.exec(["images", "-q", proxyImage], 15_000).catch(() => ""),
+    ]);
+    const browserReady = !!bId.trim();
+    const proxyReady = !!pId.trim();
+    return {
+      ready: browserReady && proxyReady,
+      browserReady,
+      proxyReady,
+      browserImage,
+      proxyImage,
+    };
+  }
+
+  /**
+   * Remove old `circlechat/browser:*` and `circlechat/browser-proxy:*` tags that are
+   * no longer current and not used by any running container.
+   */
+  async pruneOldImages(currentBrowserImage: string, currentProxyImage: string): Promise<string[]> {
+    const keepTags = new Set([currentBrowserImage, currentProxyImage]);
+    const inUseRefs = new Set<string>();
+    const inUseIds = new Set<string>();
+    try {
+      const psRefs = await this.exec(["ps", "--no-trunc", "--format", "{{.Image}}"], 15_000);
+      for (const line of psRefs.split("\n")) {
+        const ref = line.trim();
+        if (ref) inUseRefs.add(ref);
       }
-      return image;
-    })().finally(() => {
-      this.buildingBrowser = undefined;
+      const runningIds = (await this.exec(["ps", "-q"], 15_000))
+        .split("\n")
+        .map((s) => s.trim())
+        .filter(Boolean);
+      if (runningIds.length > 0) {
+        const inspected = await this.exec(["inspect", "--format", "{{.Image}}", ...runningIds], 15_000).catch(() => "");
+        for (const line of inspected.split("\n")) {
+          const imgId = line.trim();
+          if (imgId) inUseIds.add(imgId);
+        }
+      }
+    } catch {
+      // If we cannot inspect running containers safely, do not prune anything.
+      return [];
+    }
+
+    const pruned: string[] = [];
+    for (const repo of ["circlechat/browser", "circlechat/browser-proxy"]) {
+      let out = "";
+      try {
+        out = await this.exec(["images", "--no-trunc", "--format", "{{.Repository}}:{{.Tag}} {{.ID}}", repo], 15_000);
+      } catch {
+        continue;
+      }
+      for (const line of out.split("\n")) {
+        const trimmed = line.trim();
+        if (!trimmed) continue;
+        const [ref, imgId = ""] = trimmed.split(/\s+/);
+        if (!ref || ref.endsWith(":<none>")) continue;
+        if (keepTags.has(ref)) continue;
+        if (inUseRefs.has(ref) || (imgId && inUseIds.has(imgId))) continue;
+        try {
+          await this.exec(["rmi", ref], 30_000);
+          pruned.push(ref);
+        } catch {
+          // Image may still be referenced by a stopped container; skip quietly.
+        }
+      }
+    }
+    return pruned;
+  }
+
+  async buildImages(opts: { signal?: AbortSignal; lowPriority?: boolean; onStep?: (step: string) => void } = {}): Promise<{ pruned: string[] }> {
+    if (this.buildingAll) return this.buildingAll;
+    const lowPriority = opts.lowPriority !== false;
+    const p = this.serializedBuild(async () => {
+      if (opts.signal?.aborted) throw new Error("Build cancelled.");
+      const check = await this.inspectImages();
+      let builtAny = false;
+      if (!check.proxyReady) {
+        opts.onStep?.("Building browser proxy image");
+        await this.runBuild(["build", "-t", check.proxyImage, "-f", join(this.browserDir, "proxy.Dockerfile"), this.browserDir], {
+          timeoutMs: 10 * 60_000,
+          signal: opts.signal,
+          lowPriority,
+        });
+        builtAny = true;
+      }
+      if (opts.signal?.aborted) throw new Error("Build cancelled.");
+      if (!check.browserReady) {
+        opts.onStep?.("Building browser image");
+        await this.runBuild(["build", "-t", check.browserImage, "-f", join(this.browserDir, "Dockerfile"), this.browserDir], {
+          timeoutMs: 15 * 60_000,
+          signal: opts.signal,
+          lowPriority,
+        });
+        builtAny = true;
+      }
+      if (opts.signal?.aborted) throw new Error("Build cancelled.");
+      const pruned = builtAny ? await this.pruneOldImages(check.browserImage, check.proxyImage) : [];
+      return { pruned };
+    }).finally(() => {
+      this.buildingAll = undefined;
     });
-    this.buildingBrowser = p;
+    this.buildingAll = p;
     return p;
   }
 
+  private async ensureBrowserImage(): Promise<string> {
+    await this.buildImages({ lowPriority: false });
+    return this.expectedImageTags().browserImage;
+  }
+
   private async ensureProxyImage(): Promise<string> {
-    if (this.buildingProxy) return this.buildingProxy;
-    const p = (async () => {
-      const dir = join(REPO_ROOT, "browser");
-      const tag = hashFiles(dir, ["proxy.Dockerfile", "ipfilter.mjs", "proxy.mjs"]);
-      const image = `circlechat/browser-proxy:${tag}`;
-      if (!(await docker(["images", "-q", image]))) {
-        await docker(["build", "-t", image, "-f", join(dir, "proxy.Dockerfile"), dir], 10 * 60_000);
-      }
-      return image;
-    })().finally(() => {
-      this.buildingProxy = undefined;
-    });
-    this.buildingProxy = p;
-    return p;
+    await this.buildImages({ lowPriority: false });
+    return this.expectedImageTags().proxyImage;
   }
 
   private async ensureProxy(egressMode: "open" | "none" | "allowlist", egressAllow: string[]): Promise<{ name: string; ctlPort: number; ctlToken: string }> {

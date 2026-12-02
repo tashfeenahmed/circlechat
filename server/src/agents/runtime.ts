@@ -52,6 +52,9 @@ export class AgentWorker {
   private running = false;
   private stopping = false;
   private idleTimer?: NodeJS.Timeout;
+  private restartTimer?: NodeJS.Timeout;
+  private pumpPromise?: Promise<void>;
+  private warmPromise?: Promise<void>;
   private replyBuf = new Map<string, string>(); // sessionId -> reply text
   private activeSession?: string;
   private activeChat?: string;
@@ -269,10 +272,19 @@ export class AgentWorker {
     try {
       await conn.initialize();
     } catch (e) {
-      this.log({ kind: "error", text: `could not start: ${(e as Error).message}` });
-      this.kill();
-      this.setState("crashed", (e as Error).message);
+      if (!this.stopping && !this.rt.isShuttingDown) {
+        this.log({ kind: "error", text: `could not start: ${(e as Error).message}` });
+        this.kill();
+        this.setState("crashed", (e as Error).message);
+      } else {
+        this.kill(proc);
+      }
       throw e;
+    }
+    if (this.stopping || this.rt.isShuttingDown) {
+      conn.abort("agent stopped");
+      this.kill(proc);
+      throw new Error("agent stopped");
     }
     this.restarts = 0;
     this.log({
@@ -290,17 +302,21 @@ export class AgentWorker {
     this.sessions.clear(); // engine session ids are kept in the db and re-loaded on restart
     this.rt.modelProxy.revoke(this.modelToken);
     this.modelToken = "";
-    if (this.stopping) {
-      this.setState(this.status.state === "sleeping" ? "sleeping" : "stopped");
+    if (this.stopping || this.rt.isShuttingDown) {
+      if (!this.rt.isShuttingDown) this.setState(this.status.state === "sleeping" ? "sleeping" : "stopped");
       return;
     }
     this.log({ kind: "error", text: `engine stopped: ${err.message}` });
     this.setState("crashed", err.message);
     // restart only when there is work waiting; back off on repeated crashes
     const delay = Math.min(60_000, 1000 * 2 ** this.restarts++);
-    setTimeout(() => {
-      if (this.svc.queued(this.agentId).length) void this.pump();
-    }, delay).unref();
+    clearTimeout(this.restartTimer);
+    this.restartTimer = setTimeout(() => {
+      this.restartTimer = undefined;
+      if (this.stopping || this.rt.isShuttingDown) return;
+      if (this.svc.queued(this.agentId).length) void this.pump().catch(() => {});
+    }, delay);
+    this.restartTimer.unref();
   }
 
   private kill(proc = this.proc): void {
@@ -316,8 +332,12 @@ export class AgentWorker {
     }
   }
 
-  async stop(reason: "stopped" | "sleeping" = "stopped"): Promise<void> {
+  async stop(reason: "stopped" | "sleeping" = "stopped", waitMs = 2_000): Promise<void> {
+    this.stopping = true;
     clearTimeout(this.idleTimer);
+    this.idleTimer = undefined;
+    clearTimeout(this.restartTimer);
+    this.restartTimer = undefined;
     const conn = this.conn;
     const proc = this.proc;
     if (conn && this.activeSession) conn.cancel(this.activeSession);
@@ -328,8 +348,47 @@ export class AgentWorker {
     this.sessions.clear();
     this.rt.modelProxy.revoke(this.modelToken);
     this.modelToken = "";
-    if (proc) this.kill(proc);
-    this.setState(reason);
+    // Synchronously reject any pending ACP calls (initialize, newSession, prompt) so in-flight deliveries unwind immediately.
+    conn?.abort(reason === "sleeping" ? "agent sleeping" : "agent stopped");
+    let procExit: Promise<void> | undefined;
+    if (proc) {
+      if (proc.exitCode === null && proc.signalCode === null) {
+        procExit = new Promise<void>((resolve) => {
+          const done = () => {
+            clearTimeout(sigkillTimer);
+            resolve();
+          };
+          proc.once("exit", done);
+          proc.once("close", done);
+          const sigkillTimer = setTimeout(() => {
+            try {
+              if (proc.exitCode === null && proc.signalCode === null) proc.kill("SIGKILL");
+            } catch {}
+            resolve();
+          }, Math.min(500, waitMs));
+          sigkillTimer.unref();
+        });
+      }
+      this.kill(proc);
+    }
+    const pending = [this.pumpPromise, this.warmPromise, this.starting, procExit].filter(Boolean) as Promise<unknown>[];
+    if (pending.length > 0) {
+      let timer: NodeJS.Timeout | undefined;
+      try {
+        const all = Promise.allSettled(pending).then(() => undefined);
+        const bounded = new Promise<void>((resolve) => {
+          timer = setTimeout(resolve, waitMs);
+          timer.unref();
+        });
+        await Promise.race([all, bounded]);
+      } finally {
+        clearTimeout(timer);
+      }
+    }
+    if (!this.rt.isShuttingDown) {
+      this.stopping = false;
+      this.setState(reason);
+    }
   }
 
   async newSession(chatId: string): Promise<void> {
@@ -351,17 +410,26 @@ export class AgentWorker {
    * which took ~7 s). Safe to call often: it does nothing when already warm or busy.
    */
   async warm(chatId?: string): Promise<void> {
-    if (this.running || this.stopping) return;
-    try {
-      await this.ensureStarted();
-      if (chatId && !this.sessions.has(chatId) && !this.running) {
-        const owner = this.svc.db.prepare("SELECT id FROM users ORDER BY created_at LIMIT 1").get() as any;
-        await this.sessionFor(chatId, { fromType: "user", fromId: owner?.id ?? "" } as Delivery);
+    if (this.running || this.stopping || this.rt.isShuttingDown) return;
+    if (this.warmPromise) return this.warmPromise;
+    const p = (async () => {
+      try {
+        await this.ensureStarted();
+        if (this.stopping || this.rt.isShuttingDown) return;
+        if (chatId && !this.sessions.has(chatId) && !this.running) {
+          const owner = this.svc.db.prepare("SELECT id FROM users ORDER BY created_at LIMIT 1").get() as any;
+          if (this.stopping || this.rt.isShuttingDown) return;
+          await this.sessionFor(chatId, { fromType: "user", fromId: owner?.id ?? "" } as Delivery);
+        }
+      } catch {
+        return; // a real message will retry and report the error in the chat
       }
-    } catch {
-      return; // a real message will retry and report the error in the chat
-    }
-    if (!this.running) this.armIdle();
+      if (!this.running && !this.stopping && !this.rt.isShuttingDown) this.armIdle();
+    })();
+    this.warmPromise = p.finally(() => {
+      if (this.warmPromise === p) this.warmPromise = undefined;
+    });
+    return this.warmPromise;
   }
 
   private async sessionFor(chatId: string, d: Delivery): Promise<SessionInfo> {
@@ -393,11 +461,13 @@ export class AgentWorker {
     let sessionId = "";
     let primed = false;
     if (stored && (await conn.loadSession(stored.engine_session_id, cwd, mcp))) {
+      if (this.stopping || this.rt.isShuttingDown) throw new Error("agent stopped");
       sessionId = stored.engine_session_id;
       primed = true;
       this.log({ kind: "lifecycle", text: "resumed earlier session" }, chatId);
     } else {
       sessionId = await conn.newSession(cwd, mcp);
+      if (this.stopping || this.rt.isShuttingDown) throw new Error("agent stopped");
       this.svc.db
         .prepare(
           "INSERT INTO agent_sessions(agent_id, scope, engine_session_id, updated_at) VALUES(?,?,?,?) ON CONFLICT DO UPDATE SET engine_session_id = excluded.engine_session_id, updated_at = excluded.updated_at",
@@ -412,34 +482,42 @@ export class AgentWorker {
 
   // ---------------------------------------------------------------- the work loop
   async pump(): Promise<void> {
-    if (this.running) return;
+    if (this.running || this.stopping || this.rt.isShuttingDown) return;
     this.running = true;
     clearTimeout(this.idleTimer);
-    try {
-      for (;;) {
-        const next = this.svc.queued(this.agentId)[0];
-        if (!next) break;
-        await this.runDelivery(next);
+    const p = (async () => {
+      try {
+        for (;;) {
+          if (this.stopping || this.rt.isShuttingDown) break;
+          const next = this.svc.queued(this.agentId)[0];
+          if (!next) break;
+          await this.runDelivery(next);
+        }
+      } finally {
+        this.running = false;
+        if (!this.stopping && !this.rt.isShuttingDown) this.armIdle();
       }
-    } finally {
-      this.running = false;
-      this.armIdle();
-    }
+    })();
+    this.pumpPromise = p.finally(() => {
+      if (this.pumpPromise === p) this.pumpPromise = undefined;
+    });
+    return this.pumpPromise;
   }
 
   private armIdle(): void {
     clearTimeout(this.idleTimer);
     const ms = this.rt.opts.idleSleepMs;
-    if (ms > 0 && this.conn) this.idleTimer = setTimeout(() => void this.stop("sleeping"), ms);
+    if (ms > 0 && this.conn && !this.stopping && !this.rt.isShuttingDown) this.idleTimer = setTimeout(() => void this.stop("sleeping"), ms);
     this.idleTimer?.unref?.();
   }
 
   private async runDelivery(d: Delivery): Promise<void> {
+    if (this.stopping || this.rt.isShuttingDown) return;
     let a: Agent;
     try {
       a = this.agent();
     } catch {
-      this.svc.setDeliveryState(d.id, "failed", "agent missing or archived");
+      if (!this.stopping && !this.rt.isShuttingDown) this.svc.setDeliveryState(d.id, "failed", "agent missing or archived");
       return;
     }
     if (this.svc.overBudget(a.id)) {
@@ -458,6 +536,7 @@ export class AgentWorker {
     try {
       await this.ensureStarted();
     } catch (e) {
+      if (this.stopping || this.rt.isShuttingDown) return;
       this.svc.setDeliveryState(d.id, "failed", (e as Error).message);
       this.svc.insertMessage({
         chatId: d.chatId,
@@ -469,11 +548,13 @@ export class AgentWorker {
       });
       return;
     }
-    const conn = this.conn!;
+    if (this.stopping || this.rt.isShuttingDown || !this.conn) return;
+    const conn = this.conn;
     let session: SessionInfo;
     try {
       session = await this.sessionFor(d.chatId, d);
     } catch (e) {
+      if (this.stopping || this.rt.isShuttingDown) return;
       this.svc.setDeliveryState(d.id, "failed", (e as Error).message);
       this.svc.insertMessage({
         chatId: d.chatId,
@@ -485,6 +566,7 @@ export class AgentWorker {
       });
       return;
     }
+    if (this.stopping || this.rt.isShuttingDown) return;
     this.svc.setDeliveryState(d.id, "injected");
     this.currentRequester = { type: d.fromType, id: d.fromId };
     this.activeSession = session.sessionId;
@@ -507,6 +589,7 @@ export class AgentWorker {
         }, this.rt.opts.turnTimeoutMs);
       });
       let r = await Promise.race([turn, timeout]);
+      if (this.stopping || this.rt.isShuttingDown) return;
       let reply = (this.replyBuf.get(session.sessionId) ?? "").trim();
       let textCall = false;
       // A tool call written out as text: nothing ran. Ask once more in the same session.
@@ -514,6 +597,7 @@ export class AgentWorker {
         this.log({ kind: "lifecycle", text: "the reply was a tool call written as text; asked again" }, d.chatId);
         this.replyBuf.set(session.sessionId, "");
         r = await Promise.race([conn.prompt(session.sessionId, TOOL_CALL_REMINDER), timeout]);
+        if (this.stopping || this.rt.isShuttingDown) return;
         reply = (this.replyBuf.get(session.sessionId) ?? "").trim();
         textCall = looksLikeTextToolCall(reply);
       }
@@ -544,6 +628,7 @@ export class AgentWorker {
       }
       this.svc.db.prepare("UPDATE agent_sessions SET updated_at = ? WHERE agent_id = ? AND scope = ?").run(now(), a.id, d.chatId);
     } catch (e) {
+      if (this.stopping || this.rt.isShuttingDown) return;
       const msg = (e as Error).message;
       this.svc.setDeliveryState(d.id, "failed", msg);
       // Never retry a whole turn automatically: it may have had side effects.
@@ -560,8 +645,10 @@ export class AgentWorker {
       this.flushStream();
       this.replyBuf.delete(session.sessionId);
       this.activeSession = undefined;
-      this.svc.bus.emitEvent({ type: "typing", chatId: d.chatId, agentId: a.id, on: false });
-      if (this.conn && !this.conn.isClosed) this.setState("idle");
+      if (!this.stopping && !this.rt.isShuttingDown) {
+        this.svc.bus.emitEvent({ type: "typing", chatId: d.chatId, agentId: a.id, on: false });
+        if (this.conn && !this.conn.isClosed) this.setState("idle");
+      }
       this.activeChat = undefined;
     }
   }
@@ -735,6 +822,7 @@ export class AgentWorker {
 
   /** Permission requests from inside the sandbox. External actions are gated separately by the gateway. */
   private async onPermission(req: PermissionRequest): Promise<PermissionOutcome> {
+    if (this.stopping || this.rt.isShuttingDown) return { outcome: "cancelled" };
     const a = this.agent();
     const kind = req.toolCall?.kind ?? "other";
     const title = req.toolCall?.title ?? kind;
@@ -766,6 +854,7 @@ export class AgentWorker {
     });
     if (chatId) this.svc.insertMessage({ chatId, authorType: "system", authorId: "", kind: "approval", body: ap.title, meta: { approvalId: ap.id } });
     const decided: any = await this.rt.waitForApproval(ap.id, ap.expiresAt);
+    if (this.stopping || this.rt.isShuttingDown) return { outcome: "cancelled" };
     this.setState("working", title, chatId);
     let opt;
     if (decided.state === "approved") opt = decided.decision === "allow_always" ? (pick(["allow_always"]) ?? allowOnce) : allowOnce;
@@ -785,6 +874,9 @@ export class AgentWorker {
 export class AgentRuntime {
   private workers = new Map<string, AgentWorker>();
   private approvalWaiters = new Map<string, (ap: any) => void>();
+  private approvalTimers = new Map<string, NodeJS.Timeout>();
+  private offBus?: () => void;
+  private shuttingDown = false;
   approvalTtlMs?: number;
 
   db: DB;
@@ -804,6 +896,10 @@ export class AgentRuntime {
   egressPending = false;
   egressError = "";
 
+  get isShuttingDown(): boolean {
+    return this.shuttingDown;
+  }
+
   constructor(db: DB, svc: Services, gateway: Gateway, bus: Bus, opts: RuntimeOptions) {
     this.db = db;
 
@@ -814,22 +910,35 @@ export class AgentRuntime {
     this.bus = bus;
 
     this.opts = opts;
-    svc.onDelivery((d) => void this.worker(d.agentId).pump());
+    svc.onDelivery((d) => {
+      if (this.shuttingDown) return;
+      void this.worker(d.agentId)
+        .pump()
+        .catch(() => {});
+    });
     gateway.onWaiting = (agentId, waiting, detail) => {
+      if (this.shuttingDown) return;
       const w = this.workers.get(agentId);
       if (w && w.status.state !== "stopped") w.markWaiting(waiting, detail);
     };
     gateway.onToolDone = (agentId, _chatId, tool, args, result, isError) => {
+      if (this.shuttingDown) return;
       this.workers.get(agentId)?.noteToolDone(tool, args, result, isError);
     };
     gateway.resolveContext = (agentId) => {
       const w = this.workers.get(agentId);
       return w?.currentChat && w.currentRequester ? { chatId: w.currentChat, requester: w.currentRequester } : undefined;
     };
-    bus.onEvent((e) => {
+    this.offBus = bus.onEvent((e) => {
+      if (this.shuttingDown) return;
       if (e.type === "approval") {
         const ap: any = e.approval;
         if (ap.state !== "pending") {
+          const t = this.approvalTimers.get(ap.id);
+          if (t) {
+            clearTimeout(t);
+            this.approvalTimers.delete(ap.id);
+          }
           this.approvalWaiters.get(ap.id)?.(ap);
           this.approvalWaiters.delete(ap.id);
         }
@@ -853,14 +962,23 @@ export class AgentRuntime {
   }
 
   waitForApproval(aid: string, expiresAt: number): Promise<any> {
+    if (this.shuttingDown) return Promise.resolve({ state: "cancelled" });
     return new Promise((resolve) => {
       this.approvalWaiters.set(aid, resolve);
-      setTimeout(
-        () => {
-          if (this.approvalWaiters.has(aid)) resolve(this.svc.decideApproval(aid, "expired", "", "system"));
-        },
-        Math.max(0, expiresAt - Date.now()),
-      ).unref();
+      const timer = setTimeout(() => {
+        this.approvalTimers.delete(aid);
+        if (this.shuttingDown) {
+          this.approvalWaiters.delete(aid);
+          resolve({ state: "cancelled" });
+          return;
+        }
+        if (this.approvalWaiters.has(aid)) {
+          this.approvalWaiters.delete(aid);
+          resolve(this.svc.decideApproval(aid, "expired", "", "system"));
+        }
+      }, Math.max(0, expiresAt - Date.now()));
+      timer.unref();
+      this.approvalTimers.set(aid, timer);
     });
   }
 
@@ -888,14 +1006,20 @@ export class AgentRuntime {
 
   /** On boot: pick up anything that was queued or in flight when the server stopped. */
   resume(): void {
+    if (this.shuttingDown) return;
     this.db.prepare("UPDATE deliveries SET state = 'failed', error = 'server restarted mid-turn' WHERE state = 'injected'").run();
     const rows = this.db.prepare("SELECT DISTINCT agent_id FROM deliveries WHERE state = 'queued'").all() as any[];
-    for (const r of rows) void this.worker(r.agent_id).pump();
+    for (const r of rows) {
+      void this.worker(r.agent_id)
+        .pump()
+        .catch(() => {});
+    }
   }
 
   /** Warm every agent in a chat (called when someone opens or starts typing in it). */
   warmChat(chatId: string): void {
-    for (const a of this.svc.chatAgents(chatId)) void this.worker(a.id).warm(chatId);
+    if (this.shuttingDown) return;
+    for (const a of this.svc.chatAgents(chatId)) void this.worker(a.id).warm(chatId).catch(() => {});
   }
 
   /**
@@ -903,6 +1027,7 @@ export class AgentRuntime {
    * message after a (re)start doesn't wait for an engine to boot. At most `max` agents.
    */
   async warmRecent(max = 4): Promise<void> {
+    if (this.shuttingDown) return;
     const rows = this.db
       .prepare(
         `SELECT cm.member_id AS agent_id, m.chat_id, MAX(m.ts) AS last
@@ -912,13 +1037,26 @@ export class AgentRuntime {
       )
       .all(max) as any[];
     for (const r of rows) {
+      if (this.shuttingDown) return;
       if (!this.svc.agent(r.agent_id)) continue;
       await this.worker(r.agent_id).warm(r.chat_id);
     }
   }
 
+  /** Stop accepting new deliveries and clear pending approval timers immediately. */
+  beginShutdown(): void {
+    this.shuttingDown = true;
+    this.offBus?.();
+    this.offBus = undefined;
+    for (const t of this.approvalTimers.values()) clearTimeout(t);
+    this.approvalTimers.clear();
+    for (const resolve of this.approvalWaiters.values()) resolve({ state: "cancelled" });
+    this.approvalWaiters.clear();
+  }
+
   async shutdown(): Promise<void> {
-    await Promise.all([...this.workers.values()].map((w) => w.stop()));
+    this.beginShutdown();
+    await Promise.all([...this.workers.values()].map((w) => w.stop("stopped")));
   }
 }
 

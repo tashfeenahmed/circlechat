@@ -283,10 +283,27 @@ export function Apps() {
   const [catErr, setCatErr] = useState("");
   const [catRefreshing, setCatRefreshing] = useState(false);
   const [catPanel, setCatPanel] = useState<{ kind: "app"; slug: string; summary?: ComposioCatalogApp; forceNew?: boolean } | { kind: "conn"; connId: string } | null>(null);
+  const [highlightBuiltinId, setHighlightBuiltinId] = useState("");
+  const highlightTimerRef = useRef<number | null>(null);
   const moreAppsSectionRef = useRef<HTMLElement | null>(null);
   const moreAppsHeadingRef = useRef<HTMLHeadingElement | null>(null);
   const catPageSize = isPhone ? 12 : 24;
   const skipSearchResetRef = useRef(true);
+
+  const jumpToBuiltIn = (appId: string) => {
+    setCatPanel(null);
+    if (q) setQ("");
+    setHighlightBuiltinId(appId);
+    if (highlightTimerRef.current) window.clearTimeout(highlightTimerRef.current);
+    highlightTimerRef.current = window.setTimeout(() => setHighlightBuiltinId(""), 2400);
+    requestAnimationFrame(() => {
+      const el = document.getElementById(`builtin-app-${appId}`);
+      if (!el) return;
+      el.scrollIntoView({ behavior: "smooth", block: "center" });
+      const btn = el.querySelector<HTMLButtonElement>("button");
+      (btn ?? el).focus({ preventScroll: true });
+    });
+  };
 
   useEffect(() => {
     api
@@ -672,7 +689,12 @@ export function Apps() {
               {apps.map((a) => {
                 const has = list.some((c) => (a.id === "github" ? c.app === "github" : c.config.preset === a.id));
                 return (
-                  <div key={a.id} className="app-tile">
+                  <div
+                    key={a.id}
+                    id={`builtin-app-${a.id}`}
+                    tabIndex={-1}
+                    className={"app-tile" + (highlightBuiltinId === a.id ? " highlight" : "")}
+                  >
                     <AppLogo app={a.id === "github" ? "github" : a.auth === "oauth" ? "oauth" : "http"} preset={a.id === "github" ? undefined : a.id} size={36} />
                     <div className="grow" style={{ minWidth: 0 }}>
                       <b>{a.name}</b>
@@ -894,8 +916,9 @@ export function Apps() {
               <div className="cat-grid">
                 {catApps.map((a) => {
                   const conn = composioConnBySlug.get(a.slug);
+                  const builtIns = a.builtIn ?? [];
                   return (
-                    <div key={a.slug} className="cat-card">
+                    <div key={a.slug} className={"cat-card" + (builtIns.length > 0 ? " has-builtin" : "")}>
                       <button
                         type="button"
                         className="cat-card-main"
@@ -936,6 +959,19 @@ export function Apps() {
                           </button>
                         )
                       )}
+                      {builtIns.length > 0 && (
+                        <div className="cat-builtin-hint">
+                          <span>You already have this built in:</span>
+                          {builtIns.map((b, idx) => (
+                            <span key={b.id}>
+                              {idx > 0 && ", "}
+                              <button type="button" className="cat-builtin-link" onClick={() => jumpToBuiltIn(b.id)}>
+                                {b.name}
+                              </button>
+                            </span>
+                          ))}
+                        </div>
+                      )}
                     </div>
                   );
                 })}
@@ -974,6 +1010,7 @@ export function Apps() {
           onStartAnother={(slug, summary) => setCatPanel({ kind: "app", slug, summary, forceNew: true })}
           onDisconnect={remove}
           onReconnect={reconnectComposio}
+          onJumpToBuiltIn={jumpToBuiltIn}
         />
       )}
 
@@ -1038,6 +1075,7 @@ function CatalogDetailPanel({
   onStartAnother,
   onDisconnect,
   onReconnect,
+  onJumpToBuiltIn,
 }: {
   panel: { kind: "app"; slug: string; summary?: ComposioCatalogApp; forceNew?: boolean } | { kind: "conn"; connId: string };
   connections: Connection[];
@@ -1052,6 +1090,7 @@ function CatalogDetailPanel({
   onStartAnother: (slug: string, summary?: ComposioCatalogApp) => void;
   onDisconnect: (c: Connection) => void;
   onReconnect: (c: Connection) => void;
+  onJumpToBuiltIn: (appId: string) => void;
 }) {
   const { fail, toast } = useStore();
   const isPhone = usePhone();
@@ -1282,6 +1321,19 @@ function CatalogDetailPanel({
         </div>
 
         <div className="cat-panel-b">
+          {((detail?.builtIn ?? (panel.kind === "app" ? panel.summary?.builtIn : undefined))?.length ?? 0) > 0 && (
+            <div className="cat-builtin-hint" style={{ marginBottom: 12 }}>
+              <span>You already have this built in:</span>
+              {(detail?.builtIn ?? (panel.kind === "app" ? panel.summary?.builtIn : undefined) ?? []).map((b, idx) => (
+                <span key={b.id}>
+                  {idx > 0 && ", "}
+                  <button type="button" className="cat-builtin-link" onClick={() => onJumpToBuiltIn(b.id)}>
+                    {b.name}
+                  </button>
+                </span>
+              ))}
+            </div>
+          )}
           {conn ? (
             <>
               <div className="row" style={{ gap: 10, flexWrap: "wrap" }}>

@@ -237,7 +237,7 @@ export function buildApi(app: App): Hono<Env> {
       setupNeeded: users === 0,
       workspace: getSetting(db, "workspace_name") ?? "",
       user: u ?? null,
-      version: "2.1.0",
+      version: "2.2.0",
       emailReset: mailConfigured(db, app.vault),
       // hosted installs: where to sign in (the control plane), never the secret
       hosted: h ? { signInUrl: `${h.consoleUrl}/login` } : null,
@@ -3769,9 +3769,19 @@ export function buildApi(app: App): Hono<Env> {
       browserReason: br.reason,
       browserEgressMode: br.egressMode,
       browserDockerAvailable: br.dockerAvailable,
+      browserImage: br.image,
       autoApprovalsEnabled: getAutoApprovalsEnabled(db),
       alwaysAskRules: getAlwaysAskRules(db),
     });
+  });
+  api.post("/api/browser/build", async (c) => {
+    requireRole(c.get("user"), "admin");
+    try {
+      const image = await app.browser.startBuildNow();
+      return c.json({ ok: true, image });
+    } catch (e) {
+      throw bad((e as Error).message);
+    }
   });
   api.put("/api/settings", async (c) => {
     requireRole(c.get("user"), "admin");

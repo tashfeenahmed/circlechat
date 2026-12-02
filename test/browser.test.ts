@@ -3,11 +3,13 @@
 // and website logins + TOTP (W3). Runs without Docker via FakeBrowserBackend.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdirSync, symlinkSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import WebSocket from "ws";
 import { startApp, setupOwner, Client, mockAgent, agentReply, waitFor } from "./helpers.ts";
 import { setHosting } from "../server/src/hosting.ts";
+import { DockerBrowserBackend, wrapLowPriority } from "../server/src/browser/docker.ts";
 import { FakeBrowserBackend } from "../server/src/browser/fake.ts";
 import {
   isBlockedIp,
@@ -478,7 +480,7 @@ test("browser_ask_person posts card, waits for person to give control back, then
   }
 });
 
-test("browser settings: admin-only toggle & limits; off by default in hosted mode", async () => {
+test("browser settings: admin-only toggle & limits; on by default in hosted mode", async () => {
   const fake = new FakeBrowserBackend();
   const h = await startApp({ browserBackend: fake });
   try {
@@ -487,14 +489,17 @@ test("browser settings: admin-only toggle & limits; off by default in hosted mod
     const mem = new Client(h.url);
     await mem.post("/api/login", { email: "m@lumen.test", password: "member password" });
 
-    // Self-host default: enabled = true
+    // Self-host default: enabled = true, max = 2, image ready
     let s = (await owner.get("/api/settings")).json;
     assert.equal(s.browserEnabled, true);
+    assert.equal(s.browserAvailable, true);
     assert.equal(s.browserIdleMin, 10);
     assert.equal(s.browserMax, 2);
+    assert.equal(s.browserImage.state, "ready");
 
-    // Member cannot change settings
+    // Member cannot change settings or trigger build
     assert.equal((await mem.put("/api/settings", { browserEnabled: false })).status, 403);
+    assert.equal((await mem.post("/api/browser/build")).status, 403);
 
     // Admin updates limits and turns off
     assert.equal((await owner.put("/api/settings", { browserEnabled: false, browserIdleMin: 15, browserMax: 4 })).status, 200);
@@ -503,20 +508,23 @@ test("browser settings: admin-only toggle & limits; off by default in hosted mod
     assert.equal(s.browserIdleMin, 15);
     assert.equal(s.browserMax, 4);
     assert.equal(s.browserAvailable, false);
+    assert.equal(s.browserReason, "Agent browser is turned off in Settings.");
 
-    // Hosted workspace defaults to OFF when no explicit browser_enabled setting exists
+    // Hosted workspace defaults to ON when no explicit browser_enabled setting exists
     h.app.db.prepare("DELETE FROM settings WHERE key = 'browser_enabled'").run();
+    h.app.db.prepare("DELETE FROM settings WHERE key = 'browser_max'").run();
     setHosting(h.app, { consoleUrl: "https://console.circlechat.test", instanceId: "inst_1", secret: "secret-key-for-hosted-test" });
-    s = (await owner.get("/api/settings")).json;
-    assert.equal(s.browserEnabled, false);
-    assert.equal(s.browserAvailable, false);
-    assert.match(s.browserReason, /hosted/i);
-
-    // Admin can turn it on in hosted mode
-    await owner.put("/api/settings", { browserEnabled: true });
     s = (await owner.get("/api/settings")).json;
     assert.equal(s.browserEnabled, true);
     assert.equal(s.browserAvailable, true);
+    assert.equal(s.browserMax, 2);
+
+    // Admin can still turn it off in hosted mode
+    await owner.put("/api/settings", { browserEnabled: false });
+    s = (await owner.get("/api/settings")).json;
+    assert.equal(s.browserEnabled, false);
+    assert.equal(s.browserAvailable, false);
+    assert.equal(s.browserReason, "Agent browser is turned off in Settings.");
   } finally {
     await h.close();
   }
@@ -951,4 +959,269 @@ test("browser preferences: auto-open defaults (desktop ON, phone OFF), width cla
   // URL helper
   assert.equal(chatUrlWithBrowser("c_1", "a_wren"), "/chats/c_1?browser=a_wren");
   assert.equal(chatUrlWithBrowser("c_1"), "/chats/c_1");
+});
+
+test("browser build-ahead: scheduled only when on, skipped when ready, retries with backoff, demand wait and timeout", async () => {
+  // 1. Skipped when images already exist
+  const fakeReady = new FakeBrowserBackend();
+  fakeReady.imagesReady = true;
+  const hReady = await startApp({ browserBackend: fakeReady, browserBuildDelayMs: 15 });
+  try {
+    await new Promise((r) => setTimeout(r, 80));
+    assert.equal(fakeReady.buildCalls.length, 0, "no build when images already exist");
+    assert.equal(hReady.app.browser.imageStatus().state, "ready");
+  } finally {
+    await hReady.close();
+  }
+
+  // 2. Not scheduled when feature is turned off (egress=none or disabled in settings)
+  const fakeOff = new FakeBrowserBackend();
+  fakeOff.imagesReady = false;
+  const hOff = await startApp({ browserBackend: fakeOff, egressMode: "none", browserBuildDelayMs: 15 });
+  try {
+    await new Promise((r) => setTimeout(r, 80));
+    assert.equal(fakeOff.buildCalls.length, 0, "no build when egress is none");
+  } finally {
+    await hOff.close();
+  }
+
+  // 3. Scheduled when on + missing, fails once -> backoff retry -> ready, lowPriority=true
+  const fakeRetry = new FakeBrowserBackend();
+  fakeRetry.imagesReady = false;
+  let attempts = 0;
+  fakeRetry.buildHandler = async ({ onStep }) => {
+    attempts++;
+    onStep?.("Building browser image");
+    if (attempts === 1) throw new Error("network blip");
+  };
+  const hRetry = await startApp({ browserBackend: fakeRetry, browserBuildDelayMs: 20, browserBuildRetryBaseMs: 30 });
+  const events: string[] = [];
+  hRetry.app.bus.onEvent((e) => {
+    if (e.type === "browser_image") events.push(e.image.state);
+  });
+  try {
+    await waitFor(() => hRetry.app.browser.imageStatus().state === "ready", "build succeeds after backoff retry", 5_000, 20);
+    assert.equal(attempts, 2);
+    assert.equal(fakeRetry.buildCalls[0].lowPriority, true);
+    assert.ok(events.includes("failed"), "failed state emitted before retry");
+    assert.ok(events.includes("ready"), "ready state emitted after retry");
+  } finally {
+    await hRetry.close();
+  }
+
+  // 4. Turning browser off before delay cancels scheduled build; turning it back on schedules build
+  const fakeToggle = new FakeBrowserBackend();
+  fakeToggle.imagesReady = false;
+  const hToggle = await startApp({ browserBackend: fakeToggle, browserBuildDelayMs: 60 });
+  try {
+    const owner = await setupOwner(hToggle);
+    await owner.put("/api/settings", { browserEnabled: false });
+    await new Promise((r) => setTimeout(r, 120));
+    assert.equal(fakeToggle.buildCalls.length, 0, "turning feature off cancels scheduled build");
+    await owner.put("/api/settings", { browserEnabled: true });
+    await waitFor(() => hToggle.app.browser.imageStatus().state === "ready", "turning feature on runs build", 5_000, 20);
+    assert.equal(fakeToggle.buildCalls.length, 1);
+  } finally {
+    await hToggle.close();
+  }
+
+  // 5. Agent's first browser_* call waits for in-flight build; times out cleanly if build takes too long
+  const fakeWait = new FakeBrowserBackend();
+  fakeWait.imagesReady = false;
+  const gate: { release: (() => void) | null } = { release: null };
+  fakeWait.buildHandler = async ({ signal }) => {
+    await new Promise<void>((resolve, reject) => {
+      gate.release = resolve;
+      signal?.addEventListener("abort", () => reject(new Error("Build cancelled.")), { once: true });
+    });
+  };
+  const hWait = await startApp({ browserBackend: fakeWait, browserBuildDelayMs: 60_000, browserBuildWaitMs: 90 });
+  try {
+    const owner = await setupOwner(hWait);
+    const pip = await mockAgent(owner, "pip");
+    const dm = (await owner.post("/api/chats", { dmAgent: pip.id })).json.chat;
+    // Start build now via admin route
+    const bRes = await owner.post("/api/browser/build");
+    assert.equal(bRes.status, 200);
+    assert.equal(bRes.json.image.state, "building");
+    await waitFor(() => !!gate.release, "build started");
+
+    // Agent calls browser_open while build is stuck -> times out with clear tool message
+    await assert.rejects(
+      () => hWait.app.browser.open(pip.id, dm.id, "https://example.com"),
+      /The agent browser is still getting ready\. Try again in a minute\./,
+    );
+
+    // Release build and verify next browser_open waits/succeeds immediately
+    gate.release!();
+    await waitFor(() => hWait.app.browser.imageStatus().state === "ready", "build completed");
+    const out = await hWait.app.browser.open(pip.id, dm.id, "https://example.com");
+    assert.match(out, /example\.com/);
+  } finally {
+    gate.release?.();
+    await hWait.close();
+  }
+});
+
+test("DockerBrowserBackend: low-priority wrap, hash change rebuild, old tag pruning keeping in-use, and shutdown abort", async () => {
+  // 1. Low-priority command wrapping
+  assert.deepEqual(wrapLowPriority("docker", ["build", "."], { nice: true, ionice: true }), {
+    cmd: "ionice",
+    args: ["-c3", "nice", "-n", "19", "docker", "build", "."],
+  });
+  assert.deepEqual(wrapLowPriority("docker", ["build", "."], { nice: true, ionice: false }), {
+    cmd: "nice",
+    args: ["-n", "19", "docker", "build", "."],
+  });
+  assert.deepEqual(wrapLowPriority("docker", ["build", "."], { nice: false, ionice: false }), {
+    cmd: "docker",
+    args: ["build", "."],
+  });
+
+  // 2. Fake Docker CLI seam against a real temporary browser/ folder
+  const tmpBrowserDir = mkdtempSync(join(tmpdir(), "cc-browser-dir-"));
+  try {
+    writeFileSync(join(tmpBrowserDir, "Dockerfile"), "FROM node:24\n");
+    writeFileSync(join(tmpBrowserDir, "package.json"), '{"name":"browser","version":"1.0.0"}\n');
+    writeFileSync(join(tmpBrowserDir, "ipfilter.mjs"), "export const ok = true;\n");
+    writeFileSync(join(tmpBrowserDir, "server.mjs"), "// v1\n");
+    writeFileSync(join(tmpBrowserDir, "proxy.Dockerfile"), "FROM node:24\n");
+    writeFileSync(join(tmpBrowserDir, "proxy.mjs"), "// proxy v1\n");
+
+    // Seed local image store with an old unused tag and an old in-use tag
+    const images = new Map<string, string>([
+      ["circlechat/browser:old_unused01", "sha256:oldunused01"],
+      ["circlechat/browser:old_inuse001", "sha256:oldinuse001"],
+      ["circlechat/browser-proxy:old_proxy01", "sha256:oldproxy01"],
+    ]);
+    const runningContainers = new Map<string, { ref: string; id: string }>([
+      ["ctr_running_1", { ref: "circlechat/browser:old_inuse001", id: "sha256:oldinuse001" }],
+    ]);
+    let inFlightBuilds = 0;
+    let maxConcurrentBuilds = 0;
+    const builtTags: { tag: string; lowPriority?: boolean }[] = [];
+    const removedTags: string[] = [];
+
+    const backend = new DockerBrowserBackend({
+      scope: "test-scope",
+      browserDir: tmpBrowserDir,
+      dockerExec: async (args) => {
+        if (args[0] === "info") return "29.10.0";
+        if (args[0] === "images" && args[1] === "-q") {
+          return images.get(args[2]) ?? "";
+        }
+        if (args[0] === "images" && args[1] === "--no-trunc") {
+          const repo = args[4];
+          return [...images.entries()]
+            .filter(([ref]) => ref.startsWith(`${repo}:`))
+            .map(([ref, id]) => `${ref} ${id}`)
+            .join("\n");
+        }
+        if (args[0] === "ps" && args[1] === "--no-trunc") {
+          return [...runningContainers.values()].map((c) => c.ref).join("\n");
+        }
+        if (args[0] === "ps" && args[1] === "-q") {
+          return [...runningContainers.keys()].join("\n");
+        }
+        if (args[0] === "inspect") {
+          return args
+            .slice(3)
+            .map((cid) => runningContainers.get(cid)?.id ?? "")
+            .filter(Boolean)
+            .join("\n");
+        }
+        if (args[0] === "rmi") {
+          const ref = args[1];
+          images.delete(ref);
+          removedTags.push(ref);
+          return ref;
+        }
+        return "";
+      },
+      dockerBuild: async (args, opts) => {
+        inFlightBuilds++;
+        maxConcurrentBuilds = Math.max(maxConcurrentBuilds, inFlightBuilds);
+        try {
+          const tIdx = args.indexOf("-t");
+          const tag = args[tIdx + 1];
+          await new Promise((r) => setTimeout(r, 10));
+          if (opts.signal?.aborted) throw new Error("Build cancelled.");
+          images.set(tag, `sha256:${tag.replace(/[^a-z0-9]/gi, "")}`);
+          builtTags.push({ tag, lowPriority: opts.lowPriority });
+        } finally {
+          inFlightBuilds--;
+        }
+      },
+    });
+
+    // Initial inspect: not built yet
+    const c1 = await backend.inspectImages();
+    assert.equal(c1.ready, false);
+
+    // First build: builds proxy + browser one at a time, prunes old unused tags, keeps current + in-use
+    const r1 = await backend.buildImages({ lowPriority: true });
+    assert.equal(maxConcurrentBuilds, 1, "builds run one at a time");
+    assert.equal(builtTags.length, 2);
+    assert.equal(builtTags[0].tag, c1.proxyImage);
+    assert.equal(builtTags[1].tag, c1.browserImage);
+    assert.equal(builtTags[0].lowPriority, true);
+    assert.equal(builtTags[1].lowPriority, true);
+    assert.ok(r1.pruned.includes("circlechat/browser:old_unused01"), "unused old browser tag pruned");
+    assert.ok(r1.pruned.includes("circlechat/browser-proxy:old_proxy01"), "unused old proxy tag pruned");
+    assert.ok(!r1.pruned.includes("circlechat/browser:old_inuse001"), "in-use browser tag kept");
+    assert.ok(images.has("circlechat/browser:old_inuse001"), "in-use tag remains in image store");
+    assert.ok(images.has(c1.browserImage), "current browser tag kept");
+    assert.ok(images.has(c1.proxyImage), "current proxy tag kept");
+
+    // Second build with unchanged folder: skipped completely
+    const prevCount = builtTags.length;
+    const r2 = await backend.buildImages({ lowPriority: true });
+    assert.equal(builtTags.length, prevCount, "unchanged images are skipped");
+    assert.deepEqual(r2.pruned, []);
+
+    // Upgrade changes browser/server.mjs -> new browser hash built, previous browser tag pruned, unchanged proxy skipped
+    writeFileSync(join(tmpBrowserDir, "server.mjs"), "// v2 upgraded\n");
+    const c2 = await backend.inspectImages();
+    assert.notEqual(c2.browserImage, c1.browserImage, "browser hash changed after file edit");
+    assert.equal(c2.proxyImage, c1.proxyImage, "proxy hash unchanged");
+    assert.equal(c2.ready, false);
+
+    const r3 = await backend.buildImages({ lowPriority: true });
+    assert.equal(builtTags.length, prevCount + 1, "only changed browser image rebuilt");
+    assert.equal(builtTags.at(-1)!.tag, c2.browserImage);
+    assert.ok(r3.pruned.includes(c1.browserImage), "previous browser tag pruned after upgrade");
+    assert.ok(!r3.pruned.includes("circlechat/browser:old_inuse001"), "in-use tag still kept");
+    assert.ok(images.has(c2.browserImage) && images.has(c2.proxyImage), "new current tags present");
+  } finally {
+    rmSync(tmpBrowserDir, { recursive: true, force: true });
+  }
+
+  // 3. Shutdown during an in-flight build aborts cleanly with zero late DB access or unhandled rejections
+  const fakeAbort = new FakeBrowserBackend();
+  fakeAbort.imagesReady = false;
+  let buildStarted = false;
+  let buildSignal: AbortSignal | undefined;
+  fakeAbort.buildHandler = async ({ signal }) => {
+    buildStarted = true;
+    buildSignal = signal;
+    await new Promise<void>((_, reject) => {
+      signal?.addEventListener("abort", () => reject(new Error("Build cancelled.")), { once: true });
+    });
+  };
+  const h = await startApp({ browserBackend: fakeAbort, browserBuildDelayMs: 10 });
+  const unhandled: unknown[] = [];
+  const onUnhandled = (e: unknown) => unhandled.push(e);
+  process.on("unhandledRejection", onUnhandled);
+  try {
+    await waitFor(() => buildStarted, "background build started");
+    const t0 = Date.now();
+    await h.close();
+    assert.ok(Date.now() - t0 < 1500, "shutdown aborts in-flight build promptly");
+    assert.equal(buildSignal?.aborted, true, "build abort signal fired on shutdown");
+    await new Promise((r) => setTimeout(r, 60));
+    assert.deepEqual(unhandled, [], "no unhandled rejections after shutdown during build");
+  } finally {
+    process.off("unhandledRejection", onUnhandled);
+    await h.close();
+  }
 });

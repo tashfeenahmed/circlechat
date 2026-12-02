@@ -79,6 +79,11 @@ export class AcpConnection extends EventEmitter {
     return this.closed;
   }
 
+  /** Immediately close the connection and reject all pending requests (used during shutdown). */
+  abort(reason = "agent stopped"): void {
+    this.close(new AcpError(reason));
+  }
+
   private close(err: Error): void {
     if (this.closed) return;
     this.closed = true;
@@ -182,7 +187,7 @@ export class AcpConnection extends EventEmitter {
       {
         protocolVersion: ACP_PROTOCOL_VERSION,
         clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false },
-        clientInfo: { name: "circlechat", version: "2.1.0" },
+        clientInfo: { name: "circlechat", version: "2.2.0" },
       },
       120_000,
     );

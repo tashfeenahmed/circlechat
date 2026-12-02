@@ -2,8 +2,8 @@
 // Settings: server (and, for the owner, data export and delete), engines, models and keys (with spend), Chat apps (Telegram and Slack),
 // and the integrations: apps, MCP servers, triggers and the tool log.
 import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from "react";
-import { api, type AlwaysAskRule, type ApiKey, type CatalogStatus, type MailSettings, type OAuthProviderConfig, type OAuthProviderId, type PushDevice } from "../api.ts";
-import { useStore } from "../store.tsx";
+import { api, type AlwaysAskRule, type ApiKey, type BrowserImageStatus, type CatalogStatus, type MailSettings, type OAuthProviderConfig, type OAuthProviderId, type PushDevice } from "../api.ts";
+import { useBus, useStore } from "../store.tsx";
 import { triggerInstall, usePwaInstall } from "../pwa.ts";
 import { AgentAv, COLOURS, EngIcon, Empty, GoogleMark, Icon, MicrosoftMark, Modal, Seg, Toggle, UserAv, ago, dollars, formatCallPrice, formatEur } from "../ui/ui.tsx";
 import {
@@ -97,15 +97,24 @@ function Server() {
   const [changingPw, setChangingPw] = useState(false);
   const [br, setBr] = useState({
     loaded: false,
-    enabled: !hosted,
+    enabled: true,
     idleMin: "10",
     maxBrowsers: "2",
     savedIdleMin: "10",
     savedMax: "2",
     available: true,
+    dockerAvailable: true,
     reason: "",
+    image: { state: "not_built", updatedAt: 0 } as BrowserImageStatus,
   });
+  const [buildingNow, setBuildingNow] = useState(false);
   const pwa = usePwaInstall();
+  useBus((e) => {
+    if (e.type === "browser_image" && e.image) {
+      const next = e.image as BrowserImageStatus;
+      setBr((cur) => (cur.image.updatedAt > next.updatedAt ? cur : { ...cur, image: next }));
+    }
+  });
   useEffect(() => {
     api
       .get("/api/settings")
@@ -121,7 +130,9 @@ function Server() {
           savedIdleMin: idle,
           savedMax: max,
           available: !!s.browserAvailable,
+          dockerAvailable: !!s.browserDockerAvailable,
           reason: String(s.browserReason ?? ""),
+          image: (s.browserImage as BrowserImageStatus | undefined) ?? { state: "not_built", updatedAt: 0 },
         });
       })
       .catch(() => {});
@@ -153,11 +164,27 @@ function Server() {
         ...cur,
         enabled: !!s.browserEnabled,
         available: !!s.browserAvailable,
+        dockerAvailable: !!s.browserDockerAvailable,
         reason: String(s.browserReason ?? ""),
+        image: (s.browserImage as BrowserImageStatus | undefined) ?? cur.image,
       }));
       toast(on ? "Agent browser turned on" : "Agent browser turned off");
     } catch (e) {
       fail(e);
+    }
+  };
+  const buildBrowserNow = async () => {
+    setBuildingNow(true);
+    try {
+      const r = await api.post<{ ok: boolean; image: BrowserImageStatus }>("/api/browser/build");
+      if (r.image) {
+        setBr((cur) => (cur.image.updatedAt > r.image.updatedAt ? cur : { ...cur, image: r.image }));
+        toast(r.image.state === "ready" ? "Browser image is already ready" : "Building browser image in the background");
+      }
+    } catch (e) {
+      fail(e);
+    } finally {
+      setBuildingNow(false);
     }
   };
   const saveBrowserLimits = async () => {
@@ -237,15 +264,62 @@ function Server() {
                     ? br.reason
                     : br.enabled
                       ? "Agents can open web pages in a sandboxed browser. People can watch live and take control."
-                      : hosted
-                        ? "Off by default on hosted workspaces. Turn on to let agents browse the web."
-                        : "Turned off for this workspace."}
+                      : "Turned off for this workspace."}
                 </div>
               </div>
               <Toggle on={br.enabled} onChange={toggleBrowser} disabled={!isAdmin} label="Agent browser" />
             </div>
             {br.enabled && (
               <>
+                {br.dockerAvailable && (
+                  <div className="it">
+                    <div className="grow" style={{ minWidth: 0 }}>
+                      Browser image
+                      <div className="small muted">
+                        {br.image.state === "ready"
+                          ? "Browser image is ready to use."
+                          : br.image.state === "building"
+                            ? br.image.step
+                              ? `${br.image.step}. This takes about two minutes the first time.`
+                              : "Getting the browser ready. This takes about two minutes the first time."
+                            : br.image.state === "failed"
+                              ? br.image.error || "Could not build the browser image."
+                              : "Will build in the background shortly, or build it now."}
+                      </div>
+                    </div>
+                    <span className="right browser-img-right" style={{ gap: 8 }}>
+                      <span
+                        className={`status ${
+                          br.image.state === "ready"
+                            ? "done"
+                            : br.image.state === "building"
+                              ? "working"
+                              : br.image.state === "failed"
+                                ? "blocked"
+                                : "off"
+                        }`}
+                      >
+                        {br.image.state === "ready"
+                          ? "Ready"
+                          : br.image.state === "building"
+                            ? "Building"
+                            : br.image.state === "failed"
+                              ? "Failed"
+                              : "Not built"}
+                      </span>
+                      {isAdmin && (
+                        <button
+                          type="button"
+                          className="btn sm"
+                          disabled={buildingNow || br.image.state === "building"}
+                          onClick={buildBrowserNow}
+                        >
+                          {buildingNow || br.image.state === "building" ? "Building..." : "Build now"}
+                        </button>
+                      )}
+                    </span>
+                  </div>
+                )}
                 <div className="it">
                   <div className="grow">
                     Stop after idle

@@ -57,6 +57,9 @@ export interface AppConfig {
   browserSlotWaitMs?: number;
   browserControlIdleMs?: number;
   browserAskTimeoutMs?: number;
+  browserBuildDelayMs?: number;
+  browserBuildRetryBaseMs?: number;
+  browserBuildWaitMs?: number;
   /** Test seams for the Composio app catalog. */
   composioBaseUrl?: string;
   composioManagedUrl?: string;
@@ -97,7 +100,12 @@ export class App {
   jwksCache = new JwksCache();
   oauthFetch: typeof fetch;
   private orphanTimer?: NodeJS.Timeout;
+  private bootPromise?: Promise<void>;
   private stopped = false;
+
+  get isStopped(): boolean {
+    return this.stopped;
+  }
 
   cfg: AppConfig;
 
@@ -155,6 +163,9 @@ export class App {
       slotWaitMs: cfg.browserSlotWaitMs,
       controlIdleMs: cfg.browserControlIdleMs,
       askPersonTimeoutMs: cfg.browserAskTimeoutMs,
+      buildDelayMs: cfg.browserBuildDelayMs,
+      buildRetryBaseMs: cfg.browserBuildRetryBaseMs,
+      buildWaitMs: cfg.browserBuildWaitMs,
     });
     this.gateway.browser = this.browser;
     this.logins = new LoginVault(this.db, this.vault);
@@ -179,18 +190,22 @@ export class App {
     const swept = this.cfg.warmOnBoot
       ? Promise.all([this.runtime.sweepContainers().catch(() => 0), this.browser.sweepOrphans().catch(() => 0)]).then(([a, b]) => a + b)
       : Promise.resolve(0);
-    void swept.then((n) => {
-      if (this.stopped) return;
-      if (n) console.log(`Removed ${n} agent container${n === 1 ? "" : "s"} left from the last run.`);
-      this.runtime.resume();
-      if (this.cfg.warmOnBoot && !this.stopped) void this.runtime.warmRecent().catch(() => undefined);
-    });
+    const bootSweep = swept
+      .then((n) => {
+        if (this.stopped) return;
+        if (n) console.log(`Removed ${n} agent container${n === 1 ? "" : "s"} left from the last run.`);
+        this.runtime.resume();
+        if (this.cfg.warmOnBoot && !this.stopped) return this.runtime.warmRecent().catch(() => undefined);
+      })
+      .catch(() => {});
     this.triggers.start();
     this.push.start();
-    void this.startBridges();
+    const bootBridges = this.startBridges().catch(() => {});
+    this.bootPromise = Promise.all([bootSweep, bootBridges]).then(() => undefined);
     this.telegram.startAll();
     this.mailboxes.startAll();
     this.composio.start();
+    this.browser.start();
     this.svc.cleanupOrphanFiles(this.cfg.dataDir);
     this.orphanTimer = setInterval(() => {
       if (!this.stopped) this.svc.cleanupOrphanFiles(this.cfg.dataDir);
@@ -198,19 +213,30 @@ export class App {
     this.orphanTimer.unref();
   }
   async stop(): Promise<void> {
+    // 1. Stop accepting new work and clear periodic timers first.
     this.stopped = true;
     clearInterval(this.orphanTimer);
-    this.composio.stop();
+    this.orphanTimer = undefined;
+    this.runtime.beginShutdown();
+    this.push.beginStop();
+    this.triggers.stop();
+    this.browser.beginShutdown();
     for (const b of this.bridges.values()) b.stop();
-    await Promise.all([
-      this.triggers.shutdown(),
-      this.push.stop(),
-      this.telegram.stopAll(),
-      this.mailboxes.stopAll(),
-    ]);
-    await this.browser.shutdown({ permanent: true });
+
+    // 2. Abort and await in-flight deliveries, gateway waiters, browser, push, pollers, watches and catalog tasks.
     await this.runtime.shutdown();
     await this.gateway.closeAll();
+    await this.browser.shutdown({ permanent: true });
+    await Promise.all([
+      this.push.stop(),
+      this.triggers.shutdown(),
+      this.telegram.stopAll(),
+      this.mailboxes.stopAll(),
+      this.composio.stop(),
+      this.bootPromise?.catch(() => {}),
+    ]);
+
+    // 3. Close the database only after every worker and timer has settled.
     try {
       this.db.close();
     } catch {}

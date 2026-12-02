@@ -75,7 +75,7 @@ Stripe and Twilio bodies are sent as form fields. The others are sent as JSON.
 
 ### More apps (Composio catalog)
 
-Underneath the 32 built-in apps, Settings, Apps offers a searchable catalog of about 2,000 more apps powered by [Composio](https://composio.dev) (REST API v3.1). Built-in apps always stay first and duplicates are hidden from the Composio list.
+Underneath the 32 built-in apps, Settings, Apps offers a searchable catalog of about 2,000 more apps powered by [Composio](https://composio.dev) (REST API v3.1). Built-in apps always stay first and catalog entries superseded by built-in apps (such as Outlook, Slackbot, OneDrive and Google Workspace apps) stay hidden while browsing; searching for their exact name surfaces them with a "You already have this built in" link to the built-in app.
 
 - **Hosted vs self-hosted setup:**
   - **Hosted workspaces (managed mode):** when CircleChat hosting configures `CIRCLECHAT_CATALOG_URL` and `CIRCLECHAT_CATALOG_TOKEN`, the catalog works out of the box with no separate API key. Per-call pricing is fetched from the hosting gateway (`GET <base>/_meta`) at startup and hourly, shown before connecting under **More apps** and next to **Connect**, and calculated in **Settings, App catalog** and **Settings, Credits** (chat never shows per-call prices). Browsing, searching and connecting apps are free; only successful tool runs debit workspace AI credits. If credits run out (`402 out_of_credits`), browsing and connecting keep working while a banner and a rate-limited owner/admin chat notice link to **Settings, Credits**. Any stored own key is ignored and key fields are hidden.

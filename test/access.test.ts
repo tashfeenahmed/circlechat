@@ -853,12 +853,17 @@ test("A4 push shutdown: closing app while slow push sends are in flight causes n
       assert.equal(r.status, 200);
     }
 
-    const grp = (await owner.post("/api/chats", { name: "Launch", users: [samUser.id] })).json.chat;
-    // Trigger fire-and-forget live push via bus event.
-    await owner.post(`/api/chats/${grp.id}/messages`, { body: "Hey @sam check this while shutting down" });
+    const pip = await mockAgent(owner, "pip");
+    const grp = (await owner.post("/api/chats", { name: "Launch", users: [samUser.id], agents: [pip.id] })).json.chat;
+    // Trigger both an in-flight slow mock agent delivery and fire-and-forget live pushes via bus event.
+    await owner.post(`/api/chats/${grp.id}/messages`, { body: "@pip !slow 5000\nHey @sam check this while shutting down" });
     await waitFor(() => started.length === 2, "both slow push sends started");
+    await waitFor(
+      () => ["starting", "working"].includes(h.app.runtime.statusOf(pip.id).state),
+      "mock agent delivery started",
+    );
 
-    // Close the app while both slow sends are still pending.
+    // Close the app while both slow push sends and the mock agent delivery are still in flight.
     const t0 = Date.now();
     await h.close();
     closed = true;

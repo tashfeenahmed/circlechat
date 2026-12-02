@@ -18,6 +18,7 @@ export interface SlackBridgeConfig {
 export class SlackBridge {
   private ws?: WebSocket;
   private off?: () => void;
+  private reconnectTimer?: NodeJS.Timeout;
   private closed = false;
   private names = new Map<string, string>();
   private botUserId = "";
@@ -74,7 +75,9 @@ export class SlackBridge {
   }
 
   private async connect(): Promise<void> {
+    if (this.closed) return;
     const open = await this.api("apps.connections.open", {}, "app");
+    if (this.closed) return;
     if (!open.ok) {
       this.status = "error";
       this.lastError = open.error;
@@ -82,17 +85,28 @@ export class SlackBridge {
     }
     const ws = new WebSocket(open.url);
     this.ws = ws;
-    ws.on("open", () => (this.status = "connected"));
+    ws.on("open", () => {
+      if (this.closed) {
+        ws.close();
+        return;
+      }
+      this.status = "connected";
+    });
     ws.on("message", (raw) => void this.onFrame(String(raw)));
     ws.on("close", () => {
       if (this.closed) return;
       this.status = "connecting";
-      setTimeout(() => void this.connect().catch((e) => (this.lastError = e.message)), 3000).unref();
+      this.reconnectTimer = setTimeout(() => {
+        this.reconnectTimer = undefined;
+        if (!this.closed) void this.connect().catch((e) => (this.lastError = e.message));
+      }, 3000);
+      this.reconnectTimer.unref();
     });
     ws.on("error", (e) => (this.lastError = e.message));
   }
 
   private async onFrame(raw: string): Promise<void> {
+    if (this.closed) return;
     let f: any;
     try {
       f = JSON.parse(raw);
@@ -105,6 +119,7 @@ export class SlackBridge {
     if (!ev || ev.type !== "message" || ev.subtype || ev.bot_id || ev.user === this.botUserId) return;
     if (ev.channel !== this.cfg.channel) return;
     const name = await this.userName(ev.user);
+    if (this.closed) return;
     // Slack writes mentions as plain @handle in our convention; also map "<@U..>" to nothing.
     const text = String(ev.text ?? "")
       .replace(/<@[A-Z0-9]+>/g, "")
@@ -128,6 +143,8 @@ export class SlackBridge {
 
   stop(): void {
     this.closed = true;
+    clearTimeout(this.reconnectTimer);
+    this.reconnectTimer = undefined;
     this.status = "stopped";
     this.off?.();
     this.ws?.close();

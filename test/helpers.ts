@@ -37,6 +37,9 @@ export async function startApp(
     browserSlotWaitMs?: number;
     browserControlIdleMs?: number;
     browserAskTimeoutMs?: number;
+    browserBuildDelayMs?: number;
+    browserBuildRetryBaseMs?: number;
+    browserBuildWaitMs?: number;
     composioBaseUrl?: string;
     composioManagedUrl?: string;
     composioManagedToken?: string;
@@ -68,6 +71,9 @@ export async function startApp(
     browserSlotWaitMs: opts.browserSlotWaitMs,
     browserControlIdleMs: opts.browserControlIdleMs,
     browserAskTimeoutMs: opts.browserAskTimeoutMs,
+    browserBuildDelayMs: opts.browserBuildDelayMs,
+    browserBuildRetryBaseMs: opts.browserBuildRetryBaseMs,
+    browserBuildWaitMs: opts.browserBuildWaitMs,
     composioBaseUrl: opts.composioBaseUrl,
     composioManagedUrl: opts.composioManagedUrl ?? "",
     composioManagedToken: opts.composioManagedToken ?? "",
@@ -82,15 +88,20 @@ export async function startApp(
   const port = (server.address() as AddressInfo).port;
   app.gateway.publicUrl = `http://127.0.0.1:${port}`;
   app.start();
+  let closing: Promise<void> | null = null;
   return {
     app,
     url: `http://127.0.0.1:${port}`,
     dir,
-    async close() {
-      server.closeAllConnections?.();
-      await new Promise<void>((r) => server.close(() => r()));
-      await app.stop();
-      rmSync(dir, { recursive: true, force: true });
+    close() {
+      if (closing) return closing;
+      closing = (async () => {
+        server.closeAllConnections?.();
+        await new Promise<void>((r) => server.close(() => r()));
+        await app.stop();
+        rmSync(dir, { recursive: true, force: true });
+      })();
+      return closing;
     },
   };
 }

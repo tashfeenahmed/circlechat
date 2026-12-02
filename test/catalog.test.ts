@@ -8,6 +8,8 @@ import { createServer, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
 import { startApp, setupOwner, Client, mockAgent, agentReply, waitFor } from "./helpers.ts";
 import {
+  BUILTIN_CATALOG_SLUGS,
+  builtinsForCatalogSlug,
   classifyCatalogTool,
   validateArgsAgainstSchema,
   formatCatalogResult,
@@ -16,6 +18,7 @@ import {
   validateManagedCatalogUrl,
   MAX_TOOL_RESULT_BYTES,
 } from "../server/src/composio.ts";
+import { APP_CATALOG } from "../server/src/apps.ts";
 
 const VALID_PNG = Buffer.from([
   0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52,
@@ -73,7 +76,7 @@ async function startFakeComposio(
   let baseUrl = "";
   const buildToolkits = (): FakeToolkit[] => {
     const list: FakeToolkit[] = [
-      // Built-in duplicate by name (should be hidden in search)
+      // Built-in duplicates (should be hidden in browse/partial search, reachable on exact search with hint)
       {
         slug: "gmail",
         name: "Gmail",
@@ -83,6 +86,39 @@ async function startFakeComposio(
         auth_schemes: ["OAUTH2"],
         composio_managed_auth_schemes: ["OAUTH2"],
         no_auth: false,
+        tools: [],
+      },
+      {
+        slug: "outlook",
+        name: "Outlook",
+        description: "Microsoft email and calendar",
+        categories: ["email"],
+        logo: `${baseUrl}/logos/pipedrive`,
+        auth_schemes: ["OAUTH2"],
+        composio_managed_auth_schemes: ["OAUTH2"],
+        no_auth: false,
+        tools: [],
+      },
+      {
+        slug: "slackbot",
+        name: "Slackbot",
+        description: "Slack workspace bot",
+        categories: ["communication"],
+        logo: `${baseUrl}/logos/pipedrive`,
+        auth_schemes: ["OAUTH2"],
+        composio_managed_auth_schemes: ["OAUTH2"],
+        no_auth: false,
+        tools: [],
+      },
+      {
+        slug: "composio",
+        name: "Composio",
+        description: "Internal meta router",
+        categories: ["developer"],
+        logo: `${baseUrl}/logos/pipedrive`,
+        auth_schemes: ["NO_AUTH"],
+        composio_managed_auth_schemes: [],
+        no_auth: true,
         tools: [],
       },
       // Deprecated entry (should be hidden)
@@ -675,10 +711,44 @@ test("pure helpers: read/write classification, schema validation and 60 KB untru
   assert.equal(formatCategoryLabel("  "), "");
   assert.equal(formatCategoryLabel("uncategorized"), "");
 
+  // Explicit built-in duplicate map covers all 32 built-in apps (GitHub + 31 APP_CATALOG entries)
+  const expectedBuiltinIds = ["github", ...APP_CATALOG.map((p) => p.id)].sort();
+  assert.deepEqual(Object.keys(BUILTIN_CATALOG_SLUGS).sort(), expectedBuiltinIds, "map covers every built-in app with no stale ids");
+  for (const [appId, slugs] of Object.entries(BUILTIN_CATALOG_SLUGS)) {
+    assert.ok(slugs.length > 0, `${appId} maps to at least one catalog slug`);
+    for (const s of slugs) assert.equal(s, s.trim().toLowerCase(), `${appId} slug ${s} is lowercase`);
+  }
+
   // Internal meta-toolkit and built-in duplicates are hidden
   assert.equal(isHiddenCatalogApp("composio", "Composio"), true);
   assert.equal(isHiddenCatalogApp("github", "GitHub"), true);
+  assert.equal(isHiddenCatalogApp("github_mcp", "GitHub MCP"), true);
+  assert.equal(isHiddenCatalogApp("outlook", "Outlook"), true);
+  assert.equal(isHiddenCatalogApp("slack", "Slack"), true);
+  assert.equal(isHiddenCatalogApp("slackbot", "Slackbot"), true);
+  assert.equal(isHiddenCatalogApp("discordbot", "Discord Bot"), true);
+  assert.equal(isHiddenCatalogApp("one_drive", "OneDrive"), true);
+  assert.equal(isHiddenCatalogApp("googlecalendar", "Google Calendar"), true);
+  assert.equal(isHiddenCatalogApp("googledrive", "Google Drive"), true);
+  assert.equal(isHiddenCatalogApp("googlesheets", "Google Sheets"), true);
+  assert.equal(isHiddenCatalogApp("googledocs", "Google Docs"), true);
+  assert.equal(isHiddenCatalogApp("microsoft_teams", "Microsoft Teams"), true);
   assert.equal(isHiddenCatalogApp("pipedrive", "Pipedrive"), false);
+  assert.equal(isHiddenCatalogApp("supabase", "Supabase"), false);
+
+  assert.deepEqual(
+    builtinsForCatalogSlug("outlook").map((b) => b.id),
+    ["outlook_mail", "outlook_calendar"],
+  );
+  assert.deepEqual(
+    builtinsForCatalogSlug("slackbot").map((b) => b.id),
+    ["slack"],
+  );
+  assert.deepEqual(
+    builtinsForCatalogSlug("one_drive").map((b) => b.id),
+    ["onedrive"],
+  );
+  assert.deepEqual(builtinsForCatalogSlug("pipedrive"), []);
 });
 
 test("Composio catalog end to end: key, caching, search, logos, Connect Link, no-auth, API-key, cap, search/run, policies, errors, roles, secret hygiene", async () => {
@@ -770,7 +840,33 @@ test("Composio catalog end to end: key, caching, search, logos, Connect Link, no
     assert.equal(page1.json.nextCursor, undefined, "legacy cursor field removed");
     assert.ok(page1.json.categories.length > 0 && page1.json.categories.length <= 10);
     assert.ok(!page1.json.apps.some((a: any) => a.slug === "gmail"), "built-in duplicate Gmail hidden");
+    assert.ok(!page1.json.apps.some((a: any) => a.slug === "outlook"), "built-in duplicate Outlook hidden");
+    assert.ok(!page1.json.apps.some((a: any) => a.slug === "slackbot"), "built-in duplicate Slackbot hidden");
+    assert.ok(!page1.json.apps.some((a: any) => a.slug === "composio"), "internal Composio toolkit hidden");
     assert.ok(!page1.json.apps.some((a: any) => a.slug === "old_crm"), "deprecated Old CRM hidden");
+
+    // Partial search keeps built-in duplicates hidden; exact search surfaces them with builtIn hint
+    const partialOut = await owner.get("/api/catalog?q=out");
+    assert.ok(!partialOut.json.apps.some((a: any) => a.slug === "outlook"), "partial search does not surface Outlook");
+    const partialSlack = await owner.get("/api/catalog?q=slack");
+    assert.ok(!partialSlack.json.apps.some((a: any) => a.slug === "slackbot"), "partial search does not surface Slackbot");
+
+    const exactOutlook = await owner.get("/api/catalog?q=Outlook");
+    assert.equal(exactOutlook.status, 200);
+    const outApp = exactOutlook.json.apps.find((a: any) => a.slug === "outlook");
+    assert.ok(outApp, "exact search surfaces Outlook");
+    assert.deepEqual(outApp.builtIn, [
+      { id: "outlook_mail", name: "Outlook mail" },
+      { id: "outlook_calendar", name: "Outlook calendar" },
+    ]);
+
+    const exactSlackbot = await owner.get("/api/catalog?q=slackbot");
+    const sbApp = exactSlackbot.json.apps.find((a: any) => a.slug === "slackbot");
+    assert.ok(sbApp, "exact search surfaces Slackbot");
+    assert.deepEqual(sbApp.builtIn, [{ id: "slack", name: "Slack" }]);
+
+    const exactComposio = await owner.get("/api/catalog?q=composio");
+    assert.ok(!exactComposio.json.apps.some((a: any) => a.slug === "composio"), "internal Composio stays hidden even on exact search");
 
     const page2 = await owner.get("/api/catalog?page=2&pageSize=24");
     assert.equal(page2.status, 200);

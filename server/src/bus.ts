@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // In-process event bus. The websocket layer forwards these to browsers.
 import { EventEmitter } from "node:events";
-import type { BrowserActionEvent, BrowserStatus } from "./browser/types.ts";
+import type { BrowserActionEvent, BrowserImageStatus, BrowserStatus } from "./browser/types.ts";
 
 export type BusEvent =
   | { type: "message"; chatId: string; message: unknown }
@@ -11,6 +11,7 @@ export type BusEvent =
   | { type: "agent_activity"; agentId: string; chatId: string; entry: ActivityEntry; append?: boolean }
   | { type: "browser_status"; agentId: string; chatId?: string; status: BrowserStatus }
   | { type: "browser_action"; agentId: string; chatId?: string; action: BrowserActionEvent }
+  | { type: "browser_image"; image: BrowserImageStatus }
   | { type: "typing"; chatId: string; agentId: string; on: boolean }
   | { type: "approval"; approval: unknown }
   | { type: "task"; chatId: string; task: unknown }

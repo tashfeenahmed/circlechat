@@ -293,8 +293,16 @@ async function generateImages(browser: Browser): Promise<{
 }
 
 const fakeBrowser = new FakeBrowserBackend();
-const h = await startApp({ approvalTtlMs: 10 * 60_000, browserBackend: fakeBrowser });
+const composioKey = (process.env.COMPOSIO_API_KEY || process.env.CIRCLECHAT_COMPOSIO_KEY || "").trim();
+const h = await startApp({
+  approvalTtlMs: 10 * 60_000,
+  browserBackend: fakeBrowser,
+  ...(composioKey ? { composioEnvKey: () => composioKey } : {}),
+});
 h.app.triggers.stop();
+if (composioKey) {
+  await h.app.composio.syncCatalog(true);
+}
 let browser: Browser | undefined;
 
 try {
@@ -747,7 +755,34 @@ try {
   await shot("/tasks", "tasks.png");
   await shot("/memory", "memory.png");
   await shot("/needs", "needs.png");
-  await shot("/settings/apps", "apps.png");
+  await shot("/settings/apps", "apps.png", {
+    prep: async (page) => {
+      if (!composioKey) return;
+      await page.waitForSelector(".cat-section .cat-card", { timeout: 10_000 });
+      await page.evaluate(() => {
+        const sec = document.querySelector(".cat-section");
+        if (sec) sec.scrollIntoView({ behavior: "instant", block: "start" });
+      });
+      // Wait for real app logos proxied from Composio to finish loading
+      await page.evaluate(async () => {
+        const imgs = [...document.querySelectorAll<HTMLImageElement>(".cat-section .cat-logo img")];
+        await Promise.all(
+          imgs.map(
+            (img) =>
+              img.complete
+                ? Promise.resolve()
+                : new Promise<void>((res) => {
+                    const done = () => res();
+                    img.addEventListener("load", done, { once: true });
+                    img.addEventListener("error", done, { once: true });
+                    setTimeout(done, 5000);
+                  }),
+          ),
+        );
+      });
+      await new Promise((r) => setTimeout(r, 250));
+    },
+  });
   await shot("/settings/engines", "engines.png");
   await shot("/agents/new", "add-agent.png", {
     prep: async (page) => {

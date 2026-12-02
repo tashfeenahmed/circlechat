@@ -50,27 +50,91 @@ export function validateManagedCatalogUrl(raw: string): string {
   return u.toString().replace(/\/+$/, "");
 }
 
-/** Normalized names of the 32 built-in apps (9 OAuth + GitHub + 22 token apps). */
-export const BUILTIN_APP_NAMES: ReadonlySet<string> = new Set([
-  normalizeAppName("GitHub"),
-  ...APP_CATALOG.map((p) => normalizeAppName(p.name)),
-]);
+/**
+ * Explicit map from each built-in app id (all 32: GitHub + 31 APP_CATALOG presets)
+ * to the Composio catalog slugs it supersedes. Verified against the live Composio v3.1 catalog.
+ * Superseded entries stay hidden from browse/category views and partial search, and appear only on
+ * an exact search for their name or slug with a hint pointing to the built-in app.
+ */
+export const BUILTIN_CATALOG_SLUGS: Readonly<Record<string, readonly string[]>> = {
+  // Google (OAuth)
+  gmail: ["gmail"],
+  google_calendar: ["googlecalendar"],
+  google_drive: ["googledrive"],
+  google_sheets: ["googlesheets"],
+  google_docs: ["googledocs"],
+  // Microsoft (OAuth)
+  outlook_mail: ["outlook"],
+  outlook_calendar: ["outlook"],
+  onedrive: ["one_drive"],
+  microsoft_teams: ["microsoft_teams"],
+  // Code
+  github: ["github", "github_mcp"],
+  gitlab: ["gitlab"],
+  vercel: ["vercel", "vercel_mcp"],
+  sentry: ["sentry", "sentry_mcp"],
+  cloudflare: ["cloudflare", "cloudflare_api_key", "cloudflare_mcp"],
+  // Chat
+  slack: ["slack", "slackbot"],
+  discord: ["discord", "discordbot"],
+  // Projects and docs
+  notion: ["notion", "notion_mcp"],
+  linear: ["linear", "linear_mcp"],
+  jira: ["jira"],
+  asana: ["asana"],
+  todoist: ["todoist", "todoist_mcp"],
+  clickup: ["clickup", "clickup_mcp"],
+  airtable: ["airtable", "airtable_mcp"],
+  // Sales and support
+  hubspot: ["hubspot"],
+  intercom: ["intercom", "intercom_mcp"],
+  zendesk: ["zendesk"],
+  calendly: ["calendly", "calendly_mcp"],
+  // Payments and shops
+  stripe: ["stripe", "stripe_mcp"],
+  shopify: ["shopify"],
+  // Email and texts
+  mailchimp: ["mailchimp"],
+  resend: ["resend", "resend_mcp"],
+  twilio: ["twilio"],
+};
 
-export function normalizeAppName(name: string): string {
-  return String(name ?? "")
-    .toLowerCase()
-    .replace(/[^a-z0-9]/g, "");
+export interface BuiltInAppRef {
+  id: string;
+  name: string;
 }
 
-export function isBuiltinDuplicate(name: string): boolean {
-  return BUILTIN_APP_NAMES.has(normalizeAppName(name));
+const BUILTIN_APP_NAME_BY_ID: ReadonlyMap<string, string> = new Map([
+  ["github", "GitHub"],
+  ...APP_CATALOG.map((p): [string, string] => [p.id, p.name]),
+]);
+
+const CATALOG_SLUG_TO_BUILTINS: ReadonlyMap<string, readonly BuiltInAppRef[]> = (() => {
+  const m = new Map<string, BuiltInAppRef[]>();
+  for (const [appId, slugs] of Object.entries(BUILTIN_CATALOG_SLUGS)) {
+    const ref: BuiltInAppRef = { id: appId, name: BUILTIN_APP_NAME_BY_ID.get(appId) ?? appId };
+    for (const rawSlug of slugs) {
+      const slug = rawSlug.trim().toLowerCase();
+      if (!slug) continue;
+      const list = m.get(slug) ?? [];
+      if (!list.some((x) => x.id === ref.id)) list.push(ref);
+      m.set(slug, list);
+    }
+  }
+  return m;
+})();
+
+/** Return the built-in app(s) that supersede this catalog slug, if any. */
+export function builtinsForCatalogSlug(slug: string): readonly BuiltInAppRef[] {
+  const s = String(slug ?? "").trim().toLowerCase();
+  return CATALOG_SLUG_TO_BUILTINS.get(s) ?? [];
 }
 
 /** Hide built-in duplicates and Composio's internal meta-router toolkit from the end-user catalog. */
-export function isHiddenCatalogApp(slug: string, name: string): boolean {
+export function isHiddenCatalogApp(slug: string, _name?: string): boolean {
   const s = String(slug ?? "").trim().toLowerCase();
   if (s === "composio") return true;
-  return isBuiltinDuplicate(name);
+  return CATALOG_SLUG_TO_BUILTINS.has(s);
 }
 
 /** Keep UI copy plain and free of em/en dashes even in third-party app descriptions. */
@@ -166,6 +230,7 @@ export interface CatalogAppSummary {
   authMode: "oauth" | "api_key" | "no_auth" | "unsupported";
   noAuth: boolean;
   managedAuth: boolean;
+  builtIn?: BuiltInAppRef[];
 }
 
 export interface CatalogAuthField {
@@ -527,6 +592,8 @@ export class ComposioService {
   private retryBaseMs: number;
   private getEnvKey: () => string;
   private syncPromise: Promise<{ count: number }> | null = null;
+  private stopped = false;
+  private stopCtrl = new AbortController();
   private detailCache = new Map<string, { detail: CatalogAppDetail; expiresAt: number }>();
 
   constructor(db: DB, vault: Vault, opts: ComposioOptions) {
@@ -629,15 +696,17 @@ export class ComposioService {
 
   /** Start background tasks: in managed mode fetch /_meta now and hourly, then sync the catalog. */
   start(): void {
+    this.stopped = false;
+    if (this.stopCtrl.signal.aborted) this.stopCtrl = new AbortController();
     if (this.managed) {
       void this.fetchMeta()
         .then((ok) => {
-          if (ok) this.maybeStartBackgroundSync();
+          if (ok && !this.stopped) this.maybeStartBackgroundSync();
         })
         .catch(() => {});
       if (this.metaRefreshIntervalMs > 0 && !this.metaTimer) {
         this.metaTimer = setInterval(() => {
-          void this.fetchMeta().catch(() => {});
+          if (!this.stopped) void this.fetchMeta().catch(() => {});
         }, this.metaRefreshIntervalMs);
         this.metaTimer.unref();
       }
@@ -646,10 +715,26 @@ export class ComposioService {
     this.maybeStartBackgroundSync();
   }
 
-  stop(): void {
+  /** Stop background catalog timers, abort in-flight requests and await background promises. */
+  async stop(waitMs = 2_000): Promise<void> {
+    this.stopped = true;
     if (this.metaTimer) {
       clearInterval(this.metaTimer);
       this.metaTimer = undefined;
+    }
+    if (!this.stopCtrl.signal.aborted) this.stopCtrl.abort(new Error("catalog service stopped"));
+    const pending = [this.metaPromise, this.syncPromise].filter(Boolean) as Promise<unknown>[];
+    if (pending.length === 0) return;
+    let timer: NodeJS.Timeout | undefined;
+    try {
+      const done = Promise.allSettled(pending).then(() => undefined);
+      const bounded = new Promise<void>((resolve) => {
+        timer = setTimeout(resolve, waitMs);
+        timer.unref();
+      });
+      await Promise.race([done, bounded]);
+    } finally {
+      clearTimeout(timer);
     }
   }
 
@@ -902,6 +987,7 @@ export class ComposioService {
 
     let lastErr: Error | null = null;
     for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+      if (this.stopped) throw new ComposioError("Catalog service stopped.", { status: 503 });
       let res: Response;
       try {
         res = await this.fetchImpl(url, {
@@ -914,9 +1000,10 @@ export class ComposioService {
           },
           body: opts.body !== undefined ? JSON.stringify(opts.body) : undefined,
           redirect: "manual",
-          signal: AbortSignal.timeout(timeoutMs),
+          signal: AbortSignal.any([AbortSignal.timeout(timeoutMs), this.stopCtrl.signal]),
         });
       } catch (e: any) {
+        if (this.stopped) throw new ComposioError("Catalog service stopped.", { status: 503 });
         const isTimeout = e?.name === "TimeoutError" || e?.name === "AbortError" || /timed out|abort/i.test(String(e?.message ?? ""));
         if (isTimeout) {
           lastErr = new ComposioError(`Catalog request timed out after ${Math.round(timeoutMs / 1000)} seconds. Try again later.`, { status: 504 });
@@ -1055,6 +1142,7 @@ export class ComposioService {
         cursor = next;
       }
 
+      if (this.stopped) return { count: 0 };
       this.db.exec("BEGIN");
       try {
         const up = this.db.prepare(
@@ -1100,11 +1188,13 @@ export class ComposioService {
         throw e;
       }
 
+      if (this.stopped) return { count: 0 };
       const prev = this.getConfig();
       const visibleCount = this.cachedAppCount();
       this.saveConfig({ ...prev, lastSyncAt: startedAt, lastSyncError: "", syncTotal: visibleCount });
       return { count: visibleCount };
     } catch (e) {
+      if (this.stopped) return { count: 0 };
       const prev = this.getConfig();
       const msg = e instanceof Error ? e.message : "Catalog sync failed.";
       this.saveConfig({ ...prev, lastSyncError: msg.slice(0, 300) });
@@ -1152,7 +1242,11 @@ export class ComposioService {
       return { configured, managed, unavailable, unavailableReason, syncing: false, apps: [], page: 1, pageCount: 0, categories: [] };
     }
 
-    const q = String(params.q ?? "").trim().slice(0, 100).toLowerCase();
+    const q = String(params.q ?? "")
+      .trim()
+      .replace(/\s+/g, " ")
+      .slice(0, 100)
+      .toLowerCase();
     const terms = q.split(/\s+/).filter(Boolean);
     const cat = String(params.category ?? "").trim().toLowerCase();
     const rawSize = Number(params.pageSize);
@@ -1165,12 +1259,19 @@ export class ComposioService {
 
     const rows = this.db.prepare("SELECT * FROM catalog_apps WHERE deprecated = 0 ORDER BY rank ASC, name ASC").all() as any[];
 
-    type Scored = { row: CatalogAppRow; score: number };
+    type Scored = { row: CatalogAppRow; score: number; builtIn?: readonly BuiltInAppRef[] };
     const matched: Scored[] = [];
     for (const r of rows) {
       const slug = String(r.slug ?? "");
       const name = String(r.name ?? "");
-      if (isHiddenCatalogApp(slug, name)) continue;
+      const slugLow = slug.trim().toLowerCase();
+      if (slugLow === "composio") continue;
+      const nameLow = name.trim().replace(/\s+/g, " ").toLowerCase();
+      const builtIns = builtinsForCatalogSlug(slugLow);
+      if (builtIns.length > 0) {
+        // Hidden from browse/category/partial search; reachable on an exact search for its name or slug.
+        if (!q || (nameLow !== q && slugLow !== q)) continue;
+      }
       const cats = json<string[]>(r.categories, []);
       if (
         cat &&
@@ -1182,8 +1283,6 @@ export class ComposioService {
       const desc = String(r.description ?? "");
       let score = 100;
       if (terms.length > 0) {
-        const nameLow = name.toLowerCase();
-        const slugLow = slug.toLowerCase();
         const hay = `${nameLow} ${slugLow} ${desc.toLowerCase()} ${cats.join(" ")}`;
         if (!terms.every((t) => hay.includes(t))) continue;
         if (nameLow === q || slugLow === q) score = 0;
@@ -1194,6 +1293,7 @@ export class ComposioService {
       }
       matched.push({
         score,
+        builtIn: builtIns.length > 0 ? builtIns : undefined,
         row: {
           slug,
           name,
@@ -1220,7 +1320,7 @@ export class ComposioService {
     const page = pageCount === 0 ? 1 : Math.min(pageCount, Math.max(1, requestedPage));
     const offset = (page - 1) * pageSize;
     const slice = matched.slice(offset, offset + pageSize);
-    const apps: CatalogAppSummary[] = slice.map(({ row }) => {
+    const apps: CatalogAppSummary[] = slice.map(({ row, builtIn }) => {
       const { authMode } = classifyAuthMode(row);
       return {
         slug: row.slug,
@@ -1231,6 +1331,7 @@ export class ComposioService {
         authMode,
         noAuth: row.noAuth,
         managedAuth: row.managedAuthSchemes.length > 0,
+        ...(builtIn && builtIn.length > 0 ? { builtIn: [...builtIn] } : {}),
       };
     });
 
@@ -1344,6 +1445,7 @@ export class ComposioService {
       }
     }
 
+    const builtIns = builtinsForCatalogSlug(clean);
     const detail: CatalogAppDetail = {
       slug: clean,
       name,
@@ -1358,6 +1460,7 @@ export class ComposioService {
       fields,
       authGuideUrl,
       docsUrl,
+      ...(builtIns.length > 0 ? { builtIn: [...builtIns] } : {}),
     };
 
     if (fetchLive) {

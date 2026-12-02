@@ -4,10 +4,43 @@ All notable changes to CircleChat are listed here. The format follows [Keep a Ch
 
 ## [Unreleased]
 
-- **Hosted managed app catalog gateway:** hosted workspaces configured with `CIRCLECHAT_CATALOG_URL` and `CIRCLECHAT_CATALOG_TOKEN` authenticate with `Authorization: Bearer` (no `x-api-key`, ignoring stored own keys), fetch per-call pricing from `GET <base>/_meta` at startup and hourly, send stable `Idempotency-Key` headers across execute retries, map `402 out_of_credits` (no retry, plain-English agent error, one owner/admin chat notice per chat per hour, calm Apps banner while browsing and Connect stay usable), `403 catalog_unavailable`, and ownership `404` (marking connections **Needs reconnecting**), and show pricing before connecting (**More apps** and next to **Connect**) with usage and EUR cost calculated in **Settings, App catalog** and **Settings, Credits**.
-- **App catalog through Composio:** browse paged results (24 apps per page on desktop, 12 on phones, URL-synced) and connect ~2,000 more apps alongside the 32 built-in apps using one workspace Composio API key (`Settings, App catalog` or `CIRCLECHAT_COMPOSIO_KEY`), with Connect Link OAuth, API-key and no-sign-in flows, per-app tool toggles and paged tool lists, `app_tool_search` / `app_tool_run` discovery tools, cached server-side logo proxying, daily/monthly call counters and provider `requestId` tracking in the tool log.
-- **Agent Approvals ("Work on its own"):** clear **Approvals** control on each agent profile (**Ask first** vs **Work on its own** with confirmation and audit logging), a **Works on its own** badge on status chips and profiles, quiet one-line chat notes with **Details** and **Ask first again**, **Stop asking for `<agent>`** on approval cards for builders, and admin **Settings, Approvals** controls for the workspace switch and editable **Always ask** guard-rail list.
-- **Composer `+` menu:** replaced the separate attach and `@` buttons in the chat composer with one `+` button that opens a keyboard-accessible popover (bottom sheet on phones) with **Attach a file** and **Mention someone**.
+## [2.2.0] - 2026-12-03
+
+CircleChat 2.2 adds a paged catalog of about 2,000 more apps alongside the 32 built-in apps, plus a clear **Work on its own** approvals mode with editable guard rails.
+It also tidies the chat composer into a single `+` menu, improves approval card layout on phones, and adds a managed catalog mode for hosted workspaces.
+
+### App catalog
+
+- **About 2,000 more apps:** browse paged results (24 per page on desktop, 12 on phones, URL-synced) with real app logos and connect via OAuth, API key or no-sign-in flows.
+- **Per-app tools and discovery:** toggle individual tools on or off per connection, load up to 80 tools directly per agent, and reach the rest through `app_tool_search` and `app_tool_run`.
+- **Built-in apps stay first:** catalog entries that duplicate the 32 built-in apps (including Outlook and Slackbot) stay hidden while browsing, and exact search shows a link to the built-in app.
+- **Usage and audit tracking:** daily and monthly catalog call counts live in **Settings, App catalog**, and every tool call records its provider `requestId` in the tool log.
+
+### Approvals
+
+- **Work on its own:** switch an agent between **Ask first** and **Work on its own** on its profile (with confirmation and an audit log entry), shown with a **Works on its own** badge.
+- **Quiet auto-action notes:** actions run without stopping post a one-line note in chat with **Details** and **Ask first again**; builders can also choose **Stop asking for `<agent>`** directly from an approval card.
+- **Always-ask guard rails:** admins control the workspace toggle and editable **Always ask** list in **Settings, Approvals** (`email_send`, website logins, uploads, destructive and payment actions stay protected by default).
+
+### Chat
+
+- **Single `+` composer menu:** replaced the separate attach and `@` buttons with one `+` button that opens a keyboard-accessible popover on desktop and a bottom sheet on phones.
+- **Approval cards on phones:** approval actions arrange into two even rows on narrow screens and beside the browser panel, keep one tidy row on desktop, place **Details** on the meta line, and truncate long agent names cleanly.
+
+### Hosting
+
+- **Agent browser:** now on by default for hosted workspaces (same as self-host, with `CIRCLECHAT_BROWSER_MAX` still defaulting to 2); the browser and proxy images build ahead of first use in the background at low priority, prune unused old tags after upgrades, and show live state with **Build now** in **Settings, Server**.
+- **Managed app catalog mode:** hosted workspaces configured with `CIRCLECHAT_CATALOG_URL` and `CIRCLECHAT_CATALOG_TOKEN` connect through the hosting gateway with Bearer auth, fetch per-call pricing from `/_meta`, and count usage and EUR cost in **Settings, App catalog** and **Settings, Credits** (never in chat or approval cards).
+- **Resilient billing and reconnect handling:** tool executions carry stable `Idempotency-Key` headers across retries, out-of-credits responses keep browsing and Connect working with a calm banner and rate-limited owner notice, and revoked connections mark **Needs reconnecting**.
+
+### Fixed
+
+- Server shutdown now stops accepting new work and aborts or drains in-flight agent deliveries, push sends, timers, WebSockets, catalog syncs and background pollers in a fixed order before closing SQLite.
+
+### Upgrade notes
+
+- **No manual migration:** new SQLite tables and columns apply automatically on startup. Pull, run `npm install`, run `npm run build`, and restart the server.
+- **New optional environment variables:** `CIRCLECHAT_COMPOSIO_KEY` (self-hosted catalog key fallback), `CIRCLECHAT_CATALOG_URL` and `CIRCLECHAT_CATALOG_TOKEN` (hosted managed catalog gateway). All are optional; see [docs/configuration.md](docs/configuration.md).
 
 ## [2.1.0] - 2026-12-02
 
