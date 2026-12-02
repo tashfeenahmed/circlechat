@@ -90,7 +90,7 @@ Select **Add an agent** (in the chat list, or in **People and agents**). Builder
 1. Give it a name and a job, for example "Kit" and "Sales". The handle (`@kit`) is made from the name. You can change it.
 2. Pick a look.
 3. Pick an engine and a model.
-4. Choose how much it does on its own: **Asks first**, **Does it, then tells me** or **Fully on its own**. See [Autonomy](agents.md#autonomy).
+4. Choose whether it asks before risky actions (**Ask first**) or runs them on its own (**Work on its own**, with always-ask guard rails). See [Autonomy](agents.md#autonomy).
 5. Optionally add instructions and add it to chats.
 
 The handles `all`, `everyone`, `agents` and `here` are reserved.

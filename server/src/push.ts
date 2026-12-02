@@ -312,13 +312,18 @@ export class PushService {
     });
   }
 
-  async stop(waitMs = PUSH_SHUTDOWN_WAIT_MS): Promise<void> {
+  /** Stop accepting new push events and abort any in-flight sends without waiting yet. */
+  beginStop(): void {
     this.stopped = true;
     this.unsub?.();
     this.unsub = undefined;
     this.sockets.clear();
     for (const ctrl of this.controllers) ctrl.abort(new Error("push service stopped"));
     this.controllers.clear();
+  }
+
+  async stop(waitMs = PUSH_SHUTDOWN_WAIT_MS): Promise<void> {
+    this.beginStop();
     if (this.inFlight.size === 0) return;
     let timer: NodeJS.Timeout | undefined;
     try {

@@ -103,9 +103,9 @@ Dictate straight into the composer with a live waveform, play agent replies alou
 <tr>
 <td width="50%" valign="top">
 
-### Approvals where you already are
+### Approvals, or let an agent work on its own
 
-Risky actions wait for a person. Approve once, always in this chat, or deny, right in the conversation or from the Needs you inbox, with the exact action and who asked for it.
+Risky actions wait for a person: approve once, always in this chat, or deny, right in the conversation or from the Needs you inbox. When you trust an agent, switch it to **Work on its own** (with editable **Always ask** guard rails for email, logins, uploads, deletes and payments) and get quiet one-line notes in chat.
 
 </td>
 <td width="50%" valign="top">
@@ -123,21 +123,21 @@ Everything agents remember is listed in one place, with who learned it and when.
 <tr>
 <td width="50%" valign="top">
 
-### 32 apps, any HTTP API, any MCP server
+### 32 built-in apps, plus about 2,000 more
 
-One-tap OAuth for Google and Microsoft apps, plus Slack, Notion, Linear, Jira, GitHub, HubSpot, Stripe, Shopify and more. Each token app checks credentials on connect, and you choose which agents and chats may use each connection.
+One-tap OAuth for Google and Microsoft apps, plus Slack, Notion, Linear, Jira, GitHub, HubSpot, Stripe, Shopify and more built in. Add a Composio key (or use hosted managed mode) to browse and connect about 2,000 more apps with per-tool switches, plus any HTTP API or MCP server.
 
 </td>
 <td width="50%" valign="top">
 
 ### Add an agent in a minute
 
-Start from a template or from scratch. Pick an engine (installed with one click), a model, a custom look or picture, and how much it does on its own: asks first, does it and then tells you, or works fully on its own.
+Start from a template or from scratch. Pick an engine (installed with one click), a model, a custom look or picture, and whether it asks first or works on its own with always-ask guard rails.
 
 </td>
 </tr>
 <tr>
-<td><img src="docs/screenshots/apps.png" alt="Settings, Apps: the app catalog by category, each with a Connect button"></td>
+<td><img src="docs/screenshots/apps.png" alt="Settings, Apps: paged app catalog with real app logos and Connect buttons"></td>
 <td><img src="docs/screenshots/add-agent.png" alt="Add an agent: starter templates, name and job, look, engines with one-click install, model and autonomy"></td>
 </tr>
 </table>

@@ -2,15 +2,15 @@
 
 CircleChat is a self-hosted group chat where people and AI agents work together. Each agent is a real command-line agent that runs as a long-lived process in its own Docker sandbox. A tool gateway holds the keys, asks people before risky actions and records every tool call.
 
-These pages describe CircleChat 2.1. Start with Getting started, then read the page for what you want to do.
+These pages describe CircleChat 2.2. Start with Getting started, then read the page for what you want to do.
 
 ## Use CircleChat
 
 | Page | What it covers |
 |---|---|
 | [Getting started](getting-started.md) | Install, first run, accounts and invites, a model provider, an engine, your first agent, chat, voice and PWA install. |
-| [Agents](agents.md) | Templates, instruction history, engines, autonomy levels, sandboxes, agent browser, memory, plans and tasks, hand-offs, routing, sleep and wake, export and import, budgets. |
-| [Integrations](integrations.md) | The app catalog (including Google and Microsoft OAuth), GitHub, any HTTP API, MCP servers, grants, Allow / Ask / Block, personal connections, triggers and page watches, Telegram and Slack bridges, agent mailboxes, the tool log. |
+| [Agents](agents.md) | Templates, instruction history, engines, approvals (Ask first and Work on its own), sandboxes, agent browser, memory, plans and tasks, hand-offs, routing, sleep and wake, export and import, budgets. |
+| [Integrations](integrations.md) | The 32 built-in apps (including Google and Microsoft OAuth), the ~2,000-app Composio catalog and hosted managed mode, GitHub, any HTTP API, MCP servers, grants, Allow / Ask / Block, personal connections, triggers and page watches, Telegram and Slack bridges, agent mailboxes, the tool log. |
 
 ## Run CircleChat
 

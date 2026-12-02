@@ -7,6 +7,7 @@ import type {
   BrowserBackend,
   BrowserFillCodeResult,
   BrowserFillLoginResult,
+  BrowserImageCheck,
   BrowserInputEvent,
   BrowserInstance,
   BrowserPageInfo,
@@ -438,6 +439,12 @@ export class FakeBrowserBackend implements BrowserBackend {
   defaultScreenshotPng?: Buffer;
   available = true;
   unavailableReason = "";
+  /** Image state seam for tests (defaults to ready so existing tests start immediately). */
+  imagesReady = true;
+  browserImage = "circlechat/browser:fake00000001";
+  proxyImage = "circlechat/browser-proxy:fake00000001";
+  buildCalls: { lowPriority?: boolean; browserImage: string; proxyImage: string }[] = [];
+  buildHandler?: (opts: { signal?: AbortSignal; lowPriority?: boolean; onStep?: (step: string) => void }) => Promise<{ pruned?: string[] } | void>;
   clearedAgents: string[] = [];
   recordedActions: any[] = [];
   recordedUploads: { agentId: string; ref: string; filename: string; size: number }[] = [];
@@ -451,6 +458,31 @@ export class FakeBrowserBackend implements BrowserBackend {
 
   async isAvailable(): Promise<{ ok: boolean; reason?: string }> {
     return this.available ? { ok: true } : { ok: false, reason: this.unavailableReason || "Docker is not available on this server." };
+  }
+
+  async inspectImages(): Promise<BrowserImageCheck> {
+    return {
+      ready: this.imagesReady,
+      browserReady: this.imagesReady,
+      proxyReady: this.imagesReady,
+      browserImage: this.browserImage,
+      proxyImage: this.proxyImage,
+    };
+  }
+
+  async buildImages(opts: { signal?: AbortSignal; lowPriority?: boolean; onStep?: (step: string) => void } = {}): Promise<{ pruned: string[] }> {
+    this.buildCalls.push({ lowPriority: opts.lowPriority, browserImage: this.browserImage, proxyImage: this.proxyImage });
+    if (opts.signal?.aborted) throw new Error("Build cancelled.");
+    if (this.buildHandler) {
+      const res = await this.buildHandler(opts);
+      if (opts.signal?.aborted) throw new Error("Build cancelled.");
+      this.imagesReady = true;
+      return { pruned: res?.pruned ?? [] };
+    }
+    opts.onStep?.("Building browser proxy image");
+    opts.onStep?.("Building browser image");
+    this.imagesReady = true;
+    return { pruned: [] };
   }
 
   async start(opts: BrowserStartOptions): Promise<BrowserInstance> {

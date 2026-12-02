@@ -16,10 +16,11 @@ import {
   type Agent,
   type BrowserActionEvent,
   type BrowserAvailability,
+  type BrowserImageStatus,
   type BrowserStatus,
   type WebsiteLogin,
 } from "../api.ts";
-import { usePhone, useStore } from "../store.tsx";
+import { useBus, usePhone, useStore } from "../store.tsx";
 import { chatUrlWithBrowser, hostDisplay } from "../ui/browserPrefs.ts";
 import { AgentAv, Icon, ago, hhmm } from "../ui/ui.tsx";
 
@@ -47,7 +48,12 @@ function mouseButtonName(b: number): "left" | "middle" | "right" | "none" {
   return "none";
 }
 
-export function browserStateLabel(status: BrowserStatus, meId: string, agentName: string): { text: string; cls: string } {
+export function browserStateLabel(
+  status: BrowserStatus,
+  meId: string,
+  agentName: string,
+  image?: BrowserImageStatus | null,
+): { text: string; cls: string } {
   if (status.state === "control") {
     if (status.controlBy?.userId === meId) return { text: "You are in control", cls: "working" };
     return { text: `${status.controlBy?.userName ?? "Someone"} is in control`, cls: "waiting" };
@@ -57,6 +63,7 @@ export function browserStateLabel(status: BrowserStatus, meId: string, agentName
   if (status.state === "starting") return { text: "Starting", cls: "working" };
   if (status.state === "idle") return { text: "Idle", cls: "done" };
   if (status.state === "error") return { text: "Error", cls: "blocked" };
+  if (image?.state === "building") return { text: "Getting ready", cls: "working" };
   return { text: "Stopped", cls: "off" };
 }
 
@@ -76,6 +83,7 @@ function useBrowserStream(opts: {
 }) {
   const { agentId, mode, enabled, onError } = opts;
   const [status, setStatus] = useState<BrowserStatus>(opts.initialStatus ?? EMPTY_STATUS);
+  const [image, setImage] = useState<BrowserImageStatus | null>(null);
   const [frameUrl, setFrameUrl] = useState("");
   const [actions, setActions] = useState<BrowserActionEvent[]>([]);
   const [activeEffect, setActiveEffect] = useState<BrowserActionEvent | null>(null);
@@ -137,6 +145,8 @@ function useBrowserStream(opts: {
               setFrameUrl("");
               setActiveEffect(null);
             }
+          } else if (msg.type === "image" && msg.image) {
+            setImage(msg.image as BrowserImageStatus);
           } else if (msg.type === "actions" && Array.isArray(msg.actions)) {
             setActions(msg.actions);
             const last = msg.actions[msg.actions.length - 1] as BrowserActionEvent | undefined;
@@ -182,7 +192,7 @@ function useBrowserStream(opts: {
     if (ws && ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify(payload));
   }, []);
 
-  return { status, setStatus, frameUrl, setFrameUrl, actions, setActions, activeEffect, sendWs };
+  return { status, setStatus, image, setImage, frameUrl, setFrameUrl, actions, setActions, activeEffect, sendWs };
 }
 
 // ================================================================ Action overlay (no DOM injection)
@@ -270,12 +280,19 @@ export function BrowserPanel({
   const onInfoLoadedRef = useRef(onInfoLoaded);
   onInfoLoadedRef.current = onInfoLoaded;
 
-  const { status, setStatus, frameUrl, setFrameUrl, actions, setActions, activeEffect, sendWs } = useBrowserStream({
+  const { status, setStatus, image: streamImage, setImage: setStreamImage, frameUrl, setFrameUrl, actions, setActions, activeEffect, sendWs } = useBrowserStream({
     agentId: agent.id,
     mode: "panel",
     enabled: !forbidden,
     initialStatus: agent.browser ?? EMPTY_STATUS,
     onError: (msg) => toast(msg, true),
+  });
+
+  useBus((e) => {
+    if (e.type === "browser_image" && e.image) {
+      setStreamImage(e.image as BrowserImageStatus);
+      setAvailability((cur) => (cur ? { ...cur, image: e.image as BrowserImageStatus } : cur));
+    }
   });
 
   const loadInfo = useCallback(async () => {
@@ -335,9 +352,11 @@ export function BrowserPanel({
   }, [fullscreen, onClose, pasteOpen, variant]);
 
   const running = status.state !== "stopped" && status.state !== "error";
+  const imageStatus = streamImage ?? availability?.image ?? null;
+  const buildingImage = !running && imageStatus?.state === "building";
   const inControl = status.state === "control" && status.controlBy?.userId === me.id;
   const otherControl = status.state === "control" && !!status.controlBy && status.controlBy.userId !== me.id;
-  const badge = browserStateLabel(status, me.id, agent.name);
+  const badge = browserStateLabel(status, me.id, agent.name, imageStatus);
   const isHttps = status.url.startsWith("https://");
 
   const startBrowser = async () => {
@@ -648,6 +667,12 @@ export function BrowserPanel({
             <div className="browser-empty">
               <Icon n="globe" />
               <p>{availability.reason}</p>
+            </div>
+          ) : buildingImage ? (
+            <div className="browser-empty browser-building" role="status" aria-live="polite">
+              <span className="browser-build-spin" aria-hidden="true" />
+              <p>Getting the browser ready. This takes about two minutes the first time.</p>
+              {imageStatus?.step && <div className="small muted">{imageStatus.step}</div>}
             </div>
           ) : !running ? (
             <div className="browser-empty">

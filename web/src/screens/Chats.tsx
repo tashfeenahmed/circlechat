@@ -2519,8 +2519,10 @@ function ApprovalCard({ m, ap }: { m: Message; ap?: Approval }) {
     }
   };
   const decided = { state, decision: m.meta.decision ?? ap?.decision ?? null, decidedBy: m.meta.decidedBy ?? ap?.decidedBy ?? null };
+  const alwaysLabel = ap?.source === "acp" ? "Always for this agent" : "Always in this chat";
+  const stopLabel = ag ? `Stop asking for ${ag.name}` : "";
   return (
-    <div className="card" style={{ borderColor: state === "pending" ? "#F3DDAA" : undefined }}>
+    <div className={`card ap-card${state === "pending" ? " pending" : ""}`}>
       <div className="card-h">
         <Icon n="shield" size="sm" style={{ color: state === "pending" ? "var(--waiting)" : "var(--ink-3)" }} />
         {m.body}
@@ -2542,7 +2544,7 @@ function ApprovalCard({ m, ap }: { m: Message; ap?: Approval }) {
             <div className="email-ap-body">{emailPreview.body}</div>
           </div>
         ) : d.tool || d.title ? (
-          <div style={{ background: "var(--bg)", borderRadius: 14, padding: "10px 12px" }}>
+          <div className="ap-code">
             <code className="tool" style={{ background: "none", padding: 0 }}>
               {d.tool ? `${d.tool}(${argsSummary(d.args)})` : d.title}
             </code>
@@ -2553,31 +2555,46 @@ function ApprovalCard({ m, ap }: { m: Message; ap?: Approval }) {
             Always asks: {alwaysAskReason}
           </div>
         )}
-        <div className="small muted" style={{ marginTop: 8 }}>
-          {d.identity ? `as ${d.identity}` : d.sandbox ? `inside its ${d.sandbox} sandbox` : ""}
-          {ap ? `${d.identity || d.sandbox ? " · " : ""}asked ${hhmm(ap.createdAt)}` : ""}
-        </div>
-      </div>
-      <div className="card-f" style={{ flexWrap: "wrap" }}>
-        {state === "pending" ? (
-          <>
-            <button className="btn primary sm" disabled={busy} onClick={() => act("allow_once")}>
-              Approve once
-            </button>
-            <button className="btn sm" disabled={busy} onClick={() => act("allow_always")}>
-              {ap?.source === "acp" ? "Always for this agent" : "Always in this chat"}
-            </button>
-            {showStopAsking && (
-              <button type="button" className="btn sm ghost" disabled={busy} onClick={() => setConfirmAuto(true)}>
-                Stop asking for {ag.name}
-              </button>
-            )}
-            <button className="btn sm ghost" disabled={busy} onClick={() => act("deny")}>
-              Deny
-            </button>
-            <button className="btn sm ghost" style={{ marginLeft: "auto" }} onClick={() => go(`/needs/${m.meta.approvalId}`)}>
+        <div className="ap-meta small muted">
+          <span className="ap-meta-text">
+            {d.identity ? `as ${d.identity}` : d.sandbox ? `inside its ${d.sandbox} sandbox` : ""}
+            {ap ? `${d.identity || d.sandbox ? " · " : ""}asked ${hhmm(ap.createdAt)}` : ""}
+          </span>
+          {state === "pending" && (
+            <button type="button" className="ap-details" onClick={() => go(`/needs/${m.meta.approvalId}`)}>
               Details
             </button>
+          )}
+        </div>
+      </div>
+      <div className="card-f ap-actions">
+        {state === "pending" ? (
+          <>
+            <div className="ap-primary">
+              <button type="button" className="btn primary sm" disabled={busy} onClick={() => act("allow_once")}>
+                <span className="ellip">Approve once</span>
+              </button>
+              <button type="button" className="btn sm ap-always" disabled={busy} title={alwaysLabel} onClick={() => act("allow_always")}>
+                <span className="ellip">{alwaysLabel}</span>
+              </button>
+            </div>
+            <div className="ap-secondary">
+              {showStopAsking && (
+                <button
+                  type="button"
+                  className="btn sm ghost ap-stop"
+                  disabled={busy}
+                  title={stopLabel}
+                  aria-label={stopLabel}
+                  onClick={() => setConfirmAuto(true)}
+                >
+                  <span className="ellip">{stopLabel}</span>
+                </button>
+              )}
+              <button type="button" className="btn sm ghost ap-deny" disabled={busy} onClick={() => act("deny")}>
+                <span className="ellip">Deny</span>
+              </button>
+            </div>
           </>
         ) : (
           <span className={`status ${state === "approved" ? "done" : state === "denied" ? "blocked" : "sleeping"}`}>

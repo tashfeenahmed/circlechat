@@ -92,6 +92,9 @@ export class Gateway {
   private tokens = new Map<string, TokenInfo>();
   private mcpClients = new Map<string, Client>();
   private waiters = new Map<string, (ap: any) => void>();
+  private waiterTimers = new Map<string, NodeJS.Timeout>();
+  private offBus?: () => void;
+  private closed = false;
   private oauthRefreshes = new Map<string, Promise<string>>();
   private outOfCreditsNoticeAt = new Map<string, number>();
   publicUrl = "http://127.0.0.1:0"; // set by the http server once it listens
@@ -122,10 +125,15 @@ export class Gateway {
 
     this.opts = opts;
     // resolve waiters when an approval is decided anywhere (UI, API, expiry)
-    svc.bus.onEvent((e) => {
-      if (e.type !== "approval") return;
+    this.offBus = svc.bus.onEvent((e) => {
+      if (this.closed || e.type !== "approval") return;
       const ap: any = e.approval;
       if (ap.state !== "pending") {
+        const t = this.waiterTimers.get(ap.id);
+        if (t) {
+          clearTimeout(t);
+          this.waiterTimers.delete(ap.id);
+        }
         this.waiters.get(ap.id)?.(ap);
         this.waiters.delete(ap.id);
       }
@@ -1627,16 +1635,29 @@ export class Gateway {
       this.svc.insertMessage({ chatId: ctx.chatId, authorType: "system", authorId: "", kind: "approval", body: ap.title, meta: { approvalId: ap.id } });
     }
     this.onWaiting(ctx.agent.id, true, toolName);
-    const decided: any = await new Promise((resolve) => {
-      this.waiters.set(ap.id, (v: any) => {
-        this.onWaiting(ctx.agent.id, false, toolName);
-        resolve(v);
-      });
-      const ms = Math.max(0, ap.expiresAt - Date.now());
-      setTimeout(() => {
-        if (this.waiters.has(ap.id)) resolve(this.svc.decideApproval(ap.id, "expired", "", "system"));
-      }, ms).unref();
-    });
+    const decided: any = this.closed
+      ? { state: "cancelled" }
+      : await new Promise((resolve) => {
+          this.waiters.set(ap.id, (v: any) => {
+            this.onWaiting(ctx.agent.id, false, toolName);
+            resolve(v);
+          });
+          const ms = Math.max(0, ap.expiresAt - Date.now());
+          const timer = setTimeout(() => {
+            this.waiterTimers.delete(ap.id);
+            if (this.closed) {
+              this.waiters.delete(ap.id);
+              resolve({ state: "cancelled" });
+              return;
+            }
+            if (this.waiters.has(ap.id)) {
+              this.waiters.delete(ap.id);
+              resolve(this.svc.decideApproval(ap.id, "expired", "", "system"));
+            }
+          }, ms);
+          timer.unref();
+          this.waiterTimers.set(ap.id, timer);
+        });
     if (decided.state !== "approved") {
       return {
         ok: false,
@@ -2181,15 +2202,27 @@ export class Gateway {
     });
     this.svc.insertMessage({ chatId: ctx.chatId, authorType: "system", authorId: "", kind: "approval", body: ap.title, meta: { approvalId: ap.id } });
     this.onWaiting(ctx.agent.id, true, t.name);
+    if (this.closed) return Promise.resolve({ state: "cancelled" });
     return new Promise((resolve) => {
       this.waiters.set(ap.id, (v: any) => {
         this.onWaiting(ctx.agent.id, false, t.name);
         resolve(v);
       });
       const ms = Math.max(0, ap.expiresAt - Date.now());
-      setTimeout(() => {
-        if (this.waiters.has(ap.id)) resolve(this.svc.decideApproval(ap.id, "expired", "", "system"));
-      }, ms).unref();
+      const timer = setTimeout(() => {
+        this.waiterTimers.delete(ap.id);
+        if (this.closed) {
+          this.waiters.delete(ap.id);
+          resolve({ state: "cancelled" });
+          return;
+        }
+        if (this.waiters.has(ap.id)) {
+          this.waiters.delete(ap.id);
+          resolve(this.svc.decideApproval(ap.id, "expired", "", "system"));
+        }
+      }, ms);
+      timer.unref();
+      this.waiterTimers.set(ap.id, timer);
     });
   }
 
@@ -2199,7 +2232,7 @@ export class Gateway {
     if (cached) return cached;
     const env: Record<string, string> = {};
     for (const [k, sid] of Object.entries(json<Record<string, string>>(s.env_secrets, {}))) env[k] = this.getSecret(sid);
-    const client = new Client({ name: "circlechat-gateway", version: "2.1.0" });
+    const client = new Client({ name: "circlechat-gateway", version: "2.2.0" });
     if (s.transport === "stdio") {
       const transport = new StdioClientTransport({
         command: s.command,
@@ -2217,6 +2250,13 @@ export class Gateway {
     return client;
   }
   async closeAll(): Promise<void> {
+    this.closed = true;
+    this.offBus?.();
+    this.offBus = undefined;
+    for (const t of this.waiterTimers.values()) clearTimeout(t);
+    this.waiterTimers.clear();
+    for (const resolve of this.waiters.values()) resolve({ state: "cancelled" });
+    this.waiters.clear();
     await Promise.all([...this.mcpClients.keys()].map((k) => this.closeMcp(k)));
     this.tokens.clear();
   }
@@ -2277,7 +2317,7 @@ export class Gateway {
     // Because each agent runs one turn at a time, prefer the live turn's chat and requester.
     const live = this.resolveContext(info.agentId);
     const ctx: CallContext = { agent, chatId: live?.chatId ?? info.chatId, requester: live?.requester ?? info.requester };
-    const server = new Server({ name: "circlechat", version: "2.1.0" }, { capabilities: { tools: {} } });
+    const server = new Server({ name: "circlechat", version: "2.2.0" }, { capabilities: { tools: {} } });
     server.setRequestHandler(ListToolsRequestSchema, async () => ({
       tools: (await this.toolsFor(ctx)).map((t) => ({ name: t.name, description: t.description, inputSchema: t.inputSchema })),
     }));

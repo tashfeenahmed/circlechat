@@ -22,6 +22,7 @@ import type {
   BrowserControlLock,
   BrowserFillCodeResult,
   BrowserFillLoginResult,
+  BrowserImageStatus,
   BrowserInputEvent,
   BrowserInstance,
   BrowserPageInfo,
@@ -34,6 +35,10 @@ import type {
 
 export const DEFAULT_BROWSER_IDLE_MIN = 10;
 export const DEFAULT_BROWSER_MAX = 2;
+export const DEFAULT_BUILD_DELAY_MS = 60_000;
+export const DEFAULT_BUILD_RETRY_BASE_MS = 60_000;
+export const DEFAULT_BUILD_RETRY_MAX_MS = 30 * 60_000;
+export const DEFAULT_BUILD_WAIT_MS = 180_000;
 export const SLOT_WAIT_MS = 30_000;
 export const CONTROL_IDLE_MS = 5 * 60_000;
 export const ASK_PERSON_TIMEOUT_MS = 10 * 60_000;
@@ -76,6 +81,9 @@ export interface BrowserManagerOptions {
   controlIdleMs?: number;
   askPersonTimeoutMs?: number;
   idleMsOverride?: number;
+  buildDelayMs?: number;
+  buildRetryBaseMs?: number;
+  buildWaitMs?: number;
 }
 
 export function wrapUntrustedPage(url: string, title: string, body: string): string {
@@ -128,6 +136,12 @@ export class BrowserManager {
   private starting = new Map<string, Promise<AgentBrowserSlot>>();
   private slotQueue: (() => void)[] = [];
   private actionTimes = new Map<string, number[]>(); // agentId -> timestamps in window
+  private image: BrowserImageStatus = { state: "not_built", updatedAt: 0 };
+  private buildTimer?: NodeJS.Timeout;
+  private buildPromise?: Promise<void>;
+  private buildCtrl?: AbortController;
+  private buildFailCount = 0;
+  private initPromise?: Promise<void>;
   private stopped = false;
   private closing = false;
 
@@ -143,6 +157,9 @@ export class BrowserManager {
         egressMode: opts.egressMode ?? "open",
         egressAllow: opts.egressAllow ?? [],
       });
+    if (!this.backend.buildImages) {
+      this.image = { state: "ready", updatedAt: now() };
+    }
   }
 
   // ---------------------------------------------------------------- settings & availability
@@ -150,8 +167,8 @@ export class BrowserManager {
     const raw = getSetting(this.db, "browser_enabled");
     if (raw === "1" || raw === "true") return true;
     if (raw === "0" || raw === "false") return false;
-    // Off by default in hosted mode until memory is measured; on by default for self-host
-    return !this.opts.isHosted();
+    // On by default for both self-hosted and hosted workspaces.
+    return true;
   }
 
   idleMinSetting(): number {
@@ -171,7 +188,20 @@ export class BrowserManager {
   }
 
   updateSettings(patch: { enabled?: boolean; idleMin?: number; maxBrowsers?: number }): void {
-    if (patch.enabled !== undefined) setSetting(this.db, "browser_enabled", patch.enabled ? "1" : "0");
+    if (patch.enabled !== undefined) {
+      setSetting(this.db, "browser_enabled", patch.enabled ? "1" : "0");
+      if (!patch.enabled) {
+        this.cancelScheduledBuild();
+        if (this.buildCtrl && !this.buildCtrl.signal.aborted) {
+          this.buildCtrl.abort(new Error("Agent browser turned off."));
+        }
+        if (this.image.state === "building") {
+          this.setImageStatus({ state: "not_built", updatedAt: now(), browserImage: this.image.browserImage, proxyImage: this.image.proxyImage });
+        }
+      } else if (!this.stopped && !this.closing) {
+        this.scheduleInitBuildAhead();
+      }
+    }
     if (patch.idleMin !== undefined) {
       const n = Math.min(120, Math.max(1, Math.round(Number(patch.idleMin) || DEFAULT_BROWSER_IDLE_MIN)));
       setSetting(this.db, "browser_idle_min", String(n));
@@ -190,6 +220,263 @@ export class BrowserManager {
     return this.opts.egressAllow ?? [];
   }
 
+  imageStatus(): BrowserImageStatus {
+    return { ...this.image };
+  }
+
+  private setImageStatus(next: BrowserImageStatus): void {
+    const stamped: BrowserImageStatus = {
+      ...next,
+      updatedAt: Math.max(next.updatedAt || now(), this.image.updatedAt + 1),
+    };
+    this.image = stamped;
+    if (!this.stopped && !this.closing) {
+      this.bus.emitEvent({ type: "browser_image", image: { ...stamped } });
+    }
+  }
+
+  private cancelScheduledBuild(): void {
+    if (this.buildTimer) {
+      clearTimeout(this.buildTimer);
+      this.buildTimer = undefined;
+    }
+  }
+
+  /** Start background image check and build-ahead timer without blocking startup. */
+  start(): void {
+    this.stopped = false;
+    if (!this.backend.buildImages) {
+      this.image = { state: "ready", updatedAt: now() };
+      return;
+    }
+    this.scheduleInitBuildAhead();
+  }
+
+  private scheduleInitBuildAhead(): void {
+    if (this.stopped || this.closing || !this.backend.buildImages) return;
+    const p = (async () => {
+      try {
+        if (this.stopped || this.closing) return;
+        if (!this.isEnabledSetting() || this.egressMode() === "none") return;
+        const avail = await this.backend.isAvailable();
+        if (!avail.ok || this.stopped || this.closing) return;
+        const check = await this.backend.inspectImages?.();
+        if (this.stopped || this.closing) return;
+        if (check?.ready) {
+          this.setImageStatus({
+            state: "ready",
+            updatedAt: now(),
+            browserImage: check.browserImage,
+            proxyImage: check.proxyImage,
+          });
+          return;
+        }
+        if (!this.buildPromise) {
+          this.setImageStatus({
+            state: "not_built",
+            updatedAt: now(),
+            browserImage: check?.browserImage,
+            proxyImage: check?.proxyImage,
+          });
+          this.scheduleBuild(this.opts.buildDelayMs ?? DEFAULT_BUILD_DELAY_MS);
+        }
+      } catch {
+        // Non-fatal during startup probe; Settings and demand starts can still probe/build.
+      }
+    })();
+    this.initPromise = p.finally(() => {
+      if (this.initPromise === p) this.initPromise = undefined;
+    });
+  }
+
+  private scheduleBuild(delayMs: number): void {
+    this.cancelScheduledBuild();
+    if (this.stopped || this.closing || this.buildPromise || !this.backend.buildImages) return;
+    if (!this.isEnabledSetting() || this.egressMode() === "none") return;
+    this.buildTimer = setTimeout(() => {
+      this.buildTimer = undefined;
+      if (this.stopped || this.closing) return;
+      void this.runBuild({ lowPriority: true, retryOnFail: true }).catch(() => {});
+    }, Math.max(0, delayMs));
+    this.buildTimer.unref();
+  }
+
+  private runBuild(opts: { lowPriority: boolean; retryOnFail: boolean }): Promise<void> {
+    if (this.buildPromise) return this.buildPromise;
+    if (!this.backend.buildImages) return Promise.resolve();
+    if (this.stopped || this.closing) return Promise.reject(new Error("Browser manager is shutting down"));
+    this.cancelScheduledBuild();
+
+    const ctrl = new AbortController();
+    this.buildCtrl = ctrl;
+    let retryDelay: number | null = null;
+    const p = (async () => {
+      if (this.stopped || this.closing) return;
+      if (!this.isEnabledSetting() || this.egressMode() === "none") return;
+      const avail = await this.backend.isAvailable();
+      if (!avail.ok) {
+        if (!this.stopped && !this.closing) {
+          throw new Error(avail.reason || "Docker is not available on this server.");
+        }
+        return;
+      }
+      if (this.stopped || this.closing || ctrl.signal.aborted) return;
+      const check = await this.backend.inspectImages?.();
+      if (this.stopped || this.closing || ctrl.signal.aborted) return;
+      if (check?.ready) {
+        this.buildFailCount = 0;
+        this.setImageStatus({
+          state: "ready",
+          updatedAt: now(),
+          browserImage: check.browserImage,
+          proxyImage: check.proxyImage,
+        });
+        return;
+      }
+
+      this.setImageStatus({
+        state: "building",
+        step: "Building browser image",
+        updatedAt: now(),
+        browserImage: check?.browserImage,
+        proxyImage: check?.proxyImage,
+      });
+
+      try {
+        await this.backend.buildImages!({
+          signal: ctrl.signal,
+          lowPriority: opts.lowPriority,
+          onStep: (step) => {
+            if (!this.stopped && !this.closing && !ctrl.signal.aborted && this.image.state === "building") {
+              this.setImageStatus({
+                ...this.image,
+                step: cleanActionLabel(step, 96) || "Building browser image",
+                updatedAt: now(),
+              });
+            }
+          },
+        });
+        if (this.stopped || this.closing || ctrl.signal.aborted) return;
+        const post = await this.backend.inspectImages?.().catch(() => check);
+        if (this.stopped || this.closing || ctrl.signal.aborted) return;
+        this.buildFailCount = 0;
+        this.setImageStatus({
+          state: "ready",
+          updatedAt: now(),
+          browserImage: post?.browserImage ?? check?.browserImage,
+          proxyImage: post?.proxyImage ?? check?.proxyImage,
+        });
+      } catch (e) {
+        if (this.stopped || this.closing || ctrl.signal.aborted) return;
+        this.buildFailCount++;
+        const rawMsg = e instanceof Error ? e.message : String(e ?? "Build failed.");
+        const errMsg = cleanActionLabel(rawMsg, 220) || "Build failed.";
+        this.setImageStatus({
+          state: "failed",
+          error: errMsg,
+          updatedAt: now(),
+          browserImage: check?.browserImage,
+          proxyImage: check?.proxyImage,
+        });
+        if (opts.retryOnFail && !this.stopped && !this.closing && this.isEnabledSetting() && this.egressMode() !== "none") {
+          const base = this.opts.buildRetryBaseMs ?? DEFAULT_BUILD_RETRY_BASE_MS;
+          retryDelay = Math.min(DEFAULT_BUILD_RETRY_MAX_MS, base * 2 ** Math.min(this.buildFailCount - 1, 5));
+        }
+        throw new Error(errMsg);
+      }
+    })().finally(() => {
+      if (this.buildPromise === p) this.buildPromise = undefined;
+      if (this.buildCtrl === ctrl) this.buildCtrl = undefined;
+      if (retryDelay !== null && !this.stopped && !this.closing) {
+        this.scheduleBuild(retryDelay);
+      }
+    });
+
+    this.buildPromise = p;
+    return p;
+  }
+
+  /** Admin action ("Build now"): start or check the browser image build immediately. */
+  async startBuildNow(): Promise<BrowserImageStatus> {
+    if (this.stopped || this.closing) throw new Error("Browser manager is shutting down");
+    const avail = await this.availability();
+    if (!avail.available) throw new Error(avail.reason);
+    if (!this.backend.buildImages) {
+      this.setImageStatus({ state: "ready", updatedAt: now() });
+      return this.imageStatus();
+    }
+    if (this.buildPromise) return this.imageStatus();
+
+    this.cancelScheduledBuild();
+    this.buildFailCount = 0;
+    const check = await this.backend.inspectImages?.();
+    if (check?.ready) {
+      this.setImageStatus({
+        state: "ready",
+        updatedAt: now(),
+        browserImage: check.browserImage,
+        proxyImage: check.proxyImage,
+      });
+      return this.imageStatus();
+    }
+    this.setImageStatus({
+      state: "building",
+      step: "Building browser image",
+      updatedAt: now(),
+      browserImage: check?.browserImage,
+      proxyImage: check?.proxyImage,
+    });
+    void this.runBuild({ lowPriority: true, retryOnFail: true }).catch(() => {});
+    return this.imageStatus();
+  }
+
+  private async waitForImagesBeforeStart(): Promise<void> {
+    if (!this.backend.buildImages) return;
+    if (this.stopped || this.closing) throw new Error("Browser manager is shutting down");
+
+    let pending = this.buildPromise;
+    if (!pending) {
+      const check = await this.backend.inspectImages?.();
+      if (check?.ready) {
+        if (this.image.state !== "ready") {
+          this.setImageStatus({
+            state: "ready",
+            updatedAt: now(),
+            browserImage: check.browserImage,
+            proxyImage: check.proxyImage,
+          });
+        }
+        return;
+      }
+      pending = this.runBuild({ lowPriority: false, retryOnFail: true });
+    }
+
+    const waitMs = this.opts.buildWaitMs ?? DEFAULT_BUILD_WAIT_MS;
+    let timer: NodeJS.Timeout | undefined;
+    try {
+      const outcome = await Promise.race([
+        pending.then(
+          () => "done" as const,
+          (e) => ({ err: e }),
+        ),
+        new Promise<"timeout">((resolve) => {
+          timer = setTimeout(() => resolve("timeout"), waitMs);
+          timer.unref();
+        }),
+      ]);
+      if (outcome === "timeout") {
+        throw new Error("The agent browser is still getting ready. Try again in a minute.");
+      }
+      if (outcome !== "done") {
+        const msg = outcome.err instanceof Error ? outcome.err.message : String(outcome.err ?? "Build failed.");
+        throw new Error(`The agent browser image could not be built: ${cleanActionLabel(msg, 200)}`);
+      }
+    } finally {
+      clearTimeout(timer);
+    }
+    if (this.stopped || this.closing) throw new Error("Browser manager is shutting down");
+  }
+
   async availability(): Promise<BrowserAvailability> {
     const enabled = this.isEnabledSetting();
     const idleMin = this.idleMinSetting();
@@ -199,11 +486,12 @@ export class BrowserManager {
       return {
         available: false,
         enabled: false,
-        reason: this.opts.isHosted() ? "Agent browser is off by default on hosted workspaces. An admin can turn it on in Settings." : "Agent browser is turned off in Settings.",
+        reason: "Agent browser is turned off in Settings.",
         idleMin,
         maxBrowsers,
         dockerAvailable: false,
         egressMode,
+        image: this.imageStatus(),
       };
     }
     if (egressMode === "none") {
@@ -215,6 +503,7 @@ export class BrowserManager {
         maxBrowsers,
         dockerAvailable: true,
         egressMode,
+        image: this.imageStatus(),
       };
     }
     const check = await this.backend.isAvailable();
@@ -227,9 +516,33 @@ export class BrowserManager {
         maxBrowsers,
         dockerAvailable: false,
         egressMode,
+        image: this.imageStatus(),
       };
     }
-    return { available: true, enabled: true, reason: "", idleMin, maxBrowsers, dockerAvailable: true, egressMode };
+    if (!this.buildPromise && this.backend.inspectImages && this.image.state !== "failed") {
+      const img = await this.backend.inspectImages().catch(() => undefined);
+      if (img && !this.buildPromise) {
+        const nextState = img.ready ? "ready" : "not_built";
+        if (this.image.state !== nextState || this.image.browserImage !== img.browserImage || this.image.proxyImage !== img.proxyImage) {
+          this.image = {
+            state: nextState,
+            updatedAt: now(),
+            browserImage: img.browserImage,
+            proxyImage: img.proxyImage,
+          };
+        }
+      }
+    }
+    return {
+      available: true,
+      enabled: true,
+      reason: "",
+      idleMin,
+      maxBrowsers,
+      dockerAvailable: true,
+      egressMode,
+      image: this.imageStatus(),
+    };
   }
 
   // ---------------------------------------------------------------- status & events
@@ -400,6 +713,11 @@ export class BrowserManager {
     const a = this.svc.agent(agentId);
     if (!a) throw new Error("agent not found");
 
+    // Wait for any in-flight (or needed) browser image build before acquiring a slot.
+    await this.waitForImagesBeforeStart();
+    if (this.stopped || this.closing) throw new Error("Browser manager is shutting down");
+    if (this.slots.has(agentId)) return this.slots.get(agentId)!;
+
     await this.waitForSlot(agentId);
     if (this.stopped || this.closing) throw new Error("Browser manager is shutting down");
     if (this.slots.has(agentId)) return this.slots.get(agentId)!;
@@ -503,15 +821,33 @@ export class BrowserManager {
     return this.backend.sweepOrphans(ours);
   }
 
+  /** Cancel scheduled/in-flight image builds immediately as part of phase-1 shutdown. */
+  beginShutdown(): void {
+    this.stopped = true;
+    this.cancelScheduledBuild();
+    if (this.buildCtrl && !this.buildCtrl.signal.aborted) {
+      this.buildCtrl.abort(new Error("Browser manager is shutting down"));
+    }
+  }
+
   async shutdown(opts?: { permanent?: boolean; waitMs?: number }): Promise<void> {
-    if (opts?.permanent) this.stopped = true;
+    if (opts?.permanent) this.beginShutdown();
+    else {
+      this.cancelScheduledBuild();
+      if (this.buildCtrl && !this.buildCtrl.signal.aborted) {
+        this.buildCtrl.abort(new Error("Browser manager is shutting down"));
+      }
+    }
     this.closing = true;
     try {
       while (this.slotQueue.length) this.slotQueue.shift()?.();
-      if (this.starting.size > 0) {
+      const pendingWork: Promise<unknown>[] = [...this.starting.values()];
+      if (this.buildPromise) pendingWork.push(this.buildPromise);
+      if (this.initPromise) pendingWork.push(this.initPromise);
+      if (pendingWork.length > 0) {
         let timer: NodeJS.Timeout | undefined;
         try {
-          const pending = Promise.allSettled([...this.starting.values()]).then(() => undefined);
+          const pending = Promise.allSettled(pendingWork).then(() => undefined);
           const bounded = new Promise<void>((resolve) => {
             timer = setTimeout(resolve, opts?.waitMs ?? 2_000);
             timer.unref();

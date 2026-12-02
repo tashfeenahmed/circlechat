@@ -205,9 +205,13 @@ export function createHttpServer(app: App): HttpServer {
       return r?.role === "owner" || r?.role === "admin";
     };
     const off = app.bus.onEvent((e) => {
-      if (ws.readyState !== WebSocket.OPEN) return;
+      if (app.isStopped || ws.readyState !== WebSocket.OPEN) return;
       if (e.type === "page" || e.type === "page_comment") {
         if (e.scope !== "workspace" && !isAdminUser() && (!e.chatId || !visible(e.chatId))) return;
+        ws.send(JSON.stringify(e));
+        return;
+      }
+      if (e.type === "browser_image") {
         ws.send(JSON.stringify(e));
         return;
       }
@@ -236,6 +240,7 @@ export function createHttpServer(app: App): HttpServer {
       } catch {}
     });
     const ping = setInterval(() => ws.readyState === WebSocket.OPEN && ws.ping(), 25_000);
+    ping.unref();
     ws.on("close", () => {
       app.push.removeSocket(connId);
       off();
@@ -275,7 +280,11 @@ export function createHttpServer(app: App): HttpServer {
 
     ensureSub();
     const offBus = app.bus.onEvent((e) => {
-      if (ws.readyState !== WebSocket.OPEN) return;
+      if (app.isStopped || ws.readyState !== WebSocket.OPEN) return;
+      if (e.type === "browser_image") {
+        ws.send(JSON.stringify({ type: "image", image: e.image }));
+        return;
+      }
       if (e.type === "browser_action" && e.agentId === agentId) {
         if (user.role === "member" && !canViewAgentBrowser(app, user, agentId)) return;
         ws.send(JSON.stringify({ type: "action", action: e.action }));
@@ -322,6 +331,7 @@ export function createHttpServer(app: App): HttpServer {
     });
 
     const ping = setInterval(() => ws.readyState === WebSocket.OPEN && ws.ping(), 25_000);
+    ping.unref();
     ws.on("close", () => {
       viewerSub?.unsubscribe();
       viewerSub = null;
@@ -343,8 +353,13 @@ export function createHttpServer(app: App): HttpServer {
     });
 
     ws.send(JSON.stringify({ type: "status", status: app.browser.statusOf(agentId) }));
+    ws.send(JSON.stringify({ type: "image", image: app.browser.imageStatus() }));
     ws.send(JSON.stringify({ type: "actions", actions: app.browser.recentActionsOf(agentId) }));
   };
+  server.on("close", () => {
+    for (const ws of wss.clients) ws.terminate();
+    wss.close();
+  });
   return server;
 }
 

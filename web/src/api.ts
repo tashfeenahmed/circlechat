@@ -272,6 +272,13 @@ export interface BrowserStatus {
   lastActiveAt: number;
   error?: string;
 }
+export type BrowserImageState = "ready" | "building" | "not_built" | "failed";
+export interface BrowserImageStatus {
+  state: BrowserImageState;
+  step?: string;
+  error?: string;
+  updatedAt: number;
+}
 export interface BrowserAvailability {
   available: boolean;
   enabled: boolean;
@@ -280,6 +287,7 @@ export interface BrowserAvailability {
   maxBrowsers: number;
   dockerAvailable: boolean;
   egressMode: "open" | "none" | "allowlist";
+  image?: BrowserImageStatus;
 }
 export interface WebsiteLogin {
   id: string;
@@ -332,6 +340,7 @@ export interface ComposioCatalogApp {
   authMode: "oauth" | "api_key" | "no_auth" | "unsupported";
   noAuth: boolean;
   managedAuth: boolean;
+  builtIn?: { id: string; name: string }[];
 }
 export interface ComposioCatalogField {
   name: string;
@@ -714,6 +723,7 @@ export type BusEvent =
   | { type: "agent_activity"; agentId: string; chatId: string; entry: ActivityEntry; append?: boolean }
   | { type: "browser_status"; agentId: string; chatId?: string; status: BrowserStatus }
   | { type: "browser_action"; agentId: string; chatId?: string; action: BrowserActionEvent }
+  | { type: "browser_image"; image: BrowserImageStatus }
   | { type: "typing"; chatId: string; agentId: string; on: boolean }
   | { type: "approval"; approval: Approval }
   | { type: "task"; chatId: string; task: Task }

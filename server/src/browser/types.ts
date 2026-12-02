@@ -70,6 +70,25 @@ export interface BrowserStatus {
   sandbox?: boolean;
 }
 
+export type BrowserImageState = "ready" | "building" | "not_built" | "failed";
+
+export interface BrowserImageStatus {
+  state: BrowserImageState;
+  step?: string;
+  error?: string;
+  updatedAt: number;
+  browserImage?: string;
+  proxyImage?: string;
+}
+
+export interface BrowserImageCheck {
+  ready: boolean;
+  browserReady: boolean;
+  proxyReady: boolean;
+  browserImage: string;
+  proxyImage: string;
+}
+
 export interface BrowserAvailability {
   available: boolean;
   enabled: boolean;
@@ -78,6 +97,7 @@ export interface BrowserAvailability {
   maxBrowsers: number;
   dockerAvailable: boolean;
   egressMode: "open" | "none" | "allowlist";
+  image: BrowserImageStatus;
 }
 
 export interface BrowserPageInfo {
@@ -173,4 +193,11 @@ export interface BrowserBackend {
   clearData(agentId: string): Promise<void>;
   sweepOrphans?(knownAgentIds: Set<string>): Promise<number>;
   shutdown?(): Promise<void>;
+  /** Check whether the current hashed browser + proxy images exist locally. */
+  inspectImages?(): Promise<BrowserImageCheck>;
+  /**
+   * Build any missing browser + proxy images one at a time at low priority,
+   * honouring abort signals, and prune unused old tags afterwards.
+   */
+  buildImages?(opts?: { signal?: AbortSignal; lowPriority?: boolean; onStep?: (step: string) => void }): Promise<{ pruned: string[] }>;
 }

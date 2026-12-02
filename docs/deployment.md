@@ -238,7 +238,9 @@ Rules:
 
 ## Agent browsers
 
-Agent browsers build automatically from `browser/Dockerfile` and `browser/proxy.Dockerfile` the first time an agent or person starts one. Each running browser container is capped at 1 GB memory (`--memory 1g --memory-swap 1g --shm-size 512m`) and 1 CPU, and uses roughly 160 to 180 MB of memory when idle or with a simple page open. The browser image runs Chromium with its own sandbox enabled using `browser/seccomp.json` (no `--privileged`, no `--no-sandbox`). On hosted installs, agent browsers default to off until an admin turns them on in **Settings, Server**.
+Agent browsers are on by default on both self-hosted and hosted workspaces when Docker is available (admins can turn them off in **Settings, Server**). About 60 seconds after startup, CircleChat checks the hashed `circlechat/browser:<hash>` and `circlechat/browser-proxy:<hash>` images (`browser/Dockerfile` and `browser/proxy.Dockerfile`) and builds missing ones sequentially at lowest CPU/I/O priority (`ionice -c3` and `nice -n 19` where available) so the first browser use does not wait two minutes. When an upgrade changes the `browser/` folder hash, the new image builds the same way and unused older tags are removed (keeping the current tag and any image used by a running container). Admins can also watch the image state or click **Build now** in **Settings, Server**.
+
+Each running browser container is capped at 1 GB memory (`--memory 1g --memory-swap 1g --shm-size 512m`) and 1 CPU, and uses roughly 160 MiB idle and 170 MiB with a page open. The default concurrency cap (`CIRCLECHAT_BROWSER_MAX`) is 2 browsers at once. The browser image runs Chromium with its own sandbox enabled using `browser/seccomp.json` (no `--privileged`, no `--no-sandbox`), verified on Ubuntu 24.04.5 (kernel 6.8, Docker 29.10, `kernel.apparmor_restrict_unprivileged_userns = 1`, `circlechat` service user under hardened systemd `NoNewPrivileges`, `PrivateTmp`, `ProtectSystem=strict`, `ProtectHome`, `ReadWritePaths=/var/lib/circlechat`).
 
 ## Health checks
 

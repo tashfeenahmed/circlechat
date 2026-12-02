@@ -2820,6 +2820,22 @@ test("app catalog UI: no-key panel, save key, search catalog, connect no-auth ap
       }));
       const items = [
         {
+          slug: "outlook",
+          name: "Outlook",
+          auth_schemes: ["OAUTH2"],
+          composio_managed_auth_schemes: ["OAUTH2"],
+          no_auth: false,
+          meta: { description: "Microsoft email and calendar", logo: `${baseUrl}/logos/pipedrive`, tools_count: 15, triggers_count: 0, categories: [{ id: "email", name: "email" }] },
+        },
+        {
+          slug: "slackbot",
+          name: "Slackbot",
+          auth_schemes: ["OAUTH2"],
+          composio_managed_auth_schemes: ["OAUTH2"],
+          no_auth: false,
+          meta: { description: "Slack workspace bot", logo: `${baseUrl}/logos/pipedrive`, tools_count: 12, triggers_count: 0, categories: [{ id: "communication", name: "communication" }] },
+        },
+        {
           slug: "hackernews",
           name: "Hacker News",
           auth_schemes: ["NO_AUTH"],
@@ -2899,6 +2915,30 @@ test("app catalog UI: no-key panel, save key, search catalog, connect no-auth ap
     await p.waitForSelector('nav[aria-label="More apps pages"]', { timeout: 10_000 });
     const page1Cards = await p.$$("section[aria-label='More apps'] .cat-card");
     assert.equal(page1Cards.length, 24, "24 apps per page on desktop");
+    const page1Text = await p.$eval("section[aria-label='More apps'] .cat-grid", (el) => el.textContent ?? "");
+    assert.ok(!page1Text.includes("Outlook"), "Outlook duplicate hidden from page 1");
+    assert.ok(!page1Text.includes("Slackbot"), "Slackbot duplicate hidden from page 1");
+
+    // Exact search reveals hidden built-in duplicates with "You already have this built in" link
+    const dupSearch = (await p.waitForSelector('input[aria-label="Search more apps"]', { timeout: 10_000 }))!;
+    await dupSearch.type("Outlook");
+    await waitText(p, /Outlook[\s\S]*You already have this built in:[\s\S]*Outlook mail[\s\S]*Outlook calendar/, "exact search hint for Outlook");
+    const [outLink] = await p.$$("xpath/.//section[@aria-label='More apps']//button[contains(@class,'cat-builtin-link') and normalize-space(.)='Outlook mail']");
+    assert.ok(outLink, "built-in link for Outlook mail");
+    await outLink.click();
+    await waitFor(
+      async () =>
+        p.$eval("#builtin-app-outlook_mail", (el) => el.classList.contains("highlight") && el.contains(document.activeElement)),
+      "clicking hint links to, highlights and focuses built-in Outlook mail",
+    );
+    await dupSearch.evaluate((el) => {
+      const inp = el as HTMLInputElement;
+      inp.focus();
+      inp.select();
+    });
+    await p.keyboard.press("Backspace");
+    await waitFor(async () => (await p.$$("section[aria-label='More apps'] .cat-card")).length === 24, "clearing search restores page 1");
+
     const page2Btn = await p.waitForSelector('nav[aria-label="More apps pages"] button[aria-label="Page 2"]');
     await page2Btn!.click();
     await waitFor(async () => p.url().includes("apps=2"), "URL updates to ?apps=2");
@@ -2962,6 +3002,14 @@ test("app catalog UI: no-key panel, save key, search catalog, connect no-auth ap
       return btn ? Math.round(btn.getBoundingClientRect().height) : 0;
     });
     assert.ok(phoneTargetH >= 44, `phone pagination button height >= 44px (got ${phoneTargetH})`);
+    const phoneSearch = (await p.waitForSelector('input[aria-label="Search more apps"]', { timeout: 5000 }))!;
+    await phoneSearch.type("Slackbot");
+    await waitText(p, /Slackbot[\s\S]*You already have this built in:[\s\S]*Slack/, "390px search hint for Slackbot");
+    const phoneHintOk = await p.evaluate(() => {
+      const card = document.querySelector("section[aria-label='More apps'] .cat-card.has-builtin") as HTMLElement | null;
+      return !!card && card.scrollWidth <= card.clientWidth + 1;
+    });
+    assert.equal(phoneHintOk, true, "390px built-in hint fits without horizontal overflow");
 
     // No em dashes or en dashes in UI
     const html = await p.content();
@@ -3142,6 +3190,22 @@ test("managed app catalog UI: price line, no key panel, detail price, settings m
     if (req.method === "GET" && u.pathname === "/apps/v1/toolkits") {
       const items = [
         {
+          slug: "outlook",
+          name: "Outlook",
+          auth_schemes: ["OAUTH2"],
+          composio_managed_auth_schemes: ["OAUTH2"],
+          no_auth: false,
+          meta: { description: "Microsoft email and calendar", logo: `${baseUrl}/logos/pipedrive`, tools_count: 15, triggers_count: 0, categories: [{ id: "email", name: "email" }] },
+        },
+        {
+          slug: "slackbot",
+          name: "Slackbot",
+          auth_schemes: ["OAUTH2"],
+          composio_managed_auth_schemes: ["OAUTH2"],
+          no_auth: false,
+          meta: { description: "Slack workspace bot", logo: `${baseUrl}/logos/pipedrive`, tools_count: 12, triggers_count: 0, categories: [{ id: "communication", name: "communication" }] },
+        },
+        {
           slug: "hackernews",
           name: "Hacker News",
           auth_schemes: ["NO_AUTH"],
@@ -3299,5 +3363,299 @@ test("managed app catalog UI: price line, no key panel, detail price, settings m
       fakeGw.closeAllConnections?.();
       fakeGw.close(() => r());
     });
+  }
+});
+
+test("approval card actions: tidy two-row layout at 360/390/430 px and beside browser panel, one row on desktop, truncated long agent name", async () => {
+  const { id } = await import("../server/src/crypto.ts");
+  const longName = "Alexandria Bartholomew-Montgomery";
+  const longAg = await mockAgent(api, "alexandria", { name: longName });
+  const dm = (await api.post("/api/chats", { dmAgent: longAg.id })).json.chat;
+
+  const apWithStop = h.app.svc.createApproval({
+    agentId: longAg.id,
+    chatId: dm.id,
+    source: "gateway",
+    title: `${longName} wants to use pipedrive_create_deal`,
+    detail: { tool: "pipedrive_create_deal", args: { title: "Acme" }, identity: "Pipedrive", category: "write" },
+    options: [
+      { id: "allow_once", label: "Approve once" },
+      { id: "allow_always", label: "Always in this chat" },
+      { id: "deny", label: "Deny" },
+    ],
+  });
+  const apNoStop = h.app.svc.createApproval({
+    agentId: longAg.id,
+    chatId: dm.id,
+    source: "gateway",
+    title: `${longName} wants to use email_send`,
+    detail: {
+      tool: "email_send",
+      args: { to: "alex@acme.test" },
+      identity: "Gmail",
+      category: "write",
+      alwaysAskReason: "Sending email always asks",
+    },
+    options: [
+      { id: "allow_once", label: "Approve once" },
+      { id: "allow_always", label: "Always in this chat" },
+      { id: "deny", label: "Deny" },
+    ],
+  });
+  const tsBase = Date.now() + 1000;
+  h.app.db
+    .prepare("INSERT INTO messages(id, chat_id, author_type, author_id, kind, body, meta, ts) VALUES(?,?,?,?,?,?,?,?)")
+    .run(id("m_"), dm.id, "system", "", "approval", apWithStop.title, JSON.stringify({ approvalId: apWithStop.id }), tsBase);
+  h.app.db
+    .prepare("INSERT INTO messages(id, chat_id, author_type, author_id, kind, body, meta, ts) VALUES(?,?,?,?,?,?,?,?)")
+    .run(id("m_"), dm.id, "system", "", "approval", apNoStop.title, JSON.stringify({ approvalId: apNoStop.id }), tsBase + 10);
+
+  const inspectCards = async (p: Page) =>
+    p.evaluate(() => {
+      const cards = [...document.querySelectorAll(".ap-card.pending")];
+      return cards.map((card) => {
+        const cr = card.getBoundingClientRect();
+        const metaText = card.querySelector(".ap-meta-text")?.getBoundingClientRect() ?? null;
+        const details = card.querySelector(".ap-details")?.getBoundingClientRect() ?? null;
+        const primary = [...card.querySelectorAll(".ap-primary button")].map((b) => {
+          const r = b.getBoundingClientRect();
+          return { text: b.textContent?.trim() ?? "", top: r.top, bottom: r.bottom, left: r.left, right: r.right, width: r.width, height: r.height };
+        });
+        const secondary = [...card.querySelectorAll(".ap-secondary button")].map((b) => {
+          const r = b.getBoundingClientRect();
+          const span = b.querySelector(".ellip") as HTMLElement | null;
+          return {
+            text: b.textContent?.trim() ?? "",
+            title: b.getAttribute("title"),
+            ariaLabel: b.getAttribute("aria-label"),
+            truncated: span ? span.scrollWidth > span.clientWidth : false,
+            top: r.top,
+            bottom: r.bottom,
+            left: r.left,
+            right: r.right,
+            width: r.width,
+            height: r.height,
+          };
+        });
+        return {
+          card: { left: cr.left, right: cr.right, width: cr.width, scrollWidth: card.scrollWidth, clientWidth: card.clientWidth },
+          metaText: metaText ? { top: metaText.top, bottom: metaText.bottom, left: metaText.left, right: metaText.right } : null,
+          details: details ? { top: details.top, bottom: details.bottom, left: details.left, right: details.right } : null,
+          primary,
+          secondary,
+        };
+      });
+    });
+
+  const assertTwoRow = (c: Awaited<ReturnType<typeof inspectCards>>[number], expectStop: boolean, label: string) => {
+    assert.ok(c.card.scrollWidth <= c.card.clientWidth + 1, `${label}: no horizontal overflow inside card`);
+    assert.equal(c.primary.length, 2, `${label}: two primary buttons`);
+    const [p1, p2] = c.primary;
+    assert.ok(Math.abs(p1.top - p2.top) <= 2, `${label}: primary buttons share row 1 (${p1.top} vs ${p2.top})`);
+    assert.ok(Math.abs(p1.width - p2.width) <= 2, `${label}: primary buttons share width evenly (${p1.width} vs ${p2.width})`);
+    assert.ok(p2.right <= c.card.right + 1, `${label}: primary buttons stay inside card`);
+
+    assert.ok(c.details && c.metaText, `${label}: meta line and Details link present`);
+    assert.ok(Math.abs(c.details.top - c.metaText.top) <= 10, `${label}: Details stays on the meta line`);
+    assert.ok(c.details.bottom <= p1.top + 4, `${label}: Details sits above primary actions (never alone below)`);
+    assert.ok(c.details.right >= c.card.right - 24, `${label}: Details aligned right on meta line`);
+
+    if (expectStop) {
+      assert.equal(c.secondary.length, 2, `${label}: two secondary buttons`);
+      const [s1, s2] = c.secondary;
+      assert.ok(s1.top >= p1.bottom - 1, `${label}: secondary row sits below primary row`);
+      assert.ok(Math.abs(s1.top - s2.top) <= 2, `${label}: secondary buttons share row 2 (${s1.top} vs ${s2.top})`);
+      assert.ok(Math.abs(s1.width - s2.width) <= 2, `${label}: secondary buttons have equal width (${s1.width} vs ${s2.width})`);
+      assert.equal(s1.title, `Stop asking for ${longName}`, `${label}: tooltip carries full name`);
+      assert.equal(s1.ariaLabel, `Stop asking for ${longName}`, `${label}: aria-label carries full name`);
+      assert.equal(s1.truncated, true, `${label}: long agent name truncates with ellipsis`);
+    } else {
+      assert.equal(c.secondary.length, 1, `${label}: single Deny button when Stop asking hidden`);
+      const [s1] = c.secondary;
+      assert.ok(s1.top >= p1.bottom - 1, `${label}: Deny sits on row 2 below primary row`);
+      const rowWidth = p2.right - p1.left;
+      assert.ok(Math.abs(s1.width - rowWidth) <= 2, `${label}: Deny fills row 2 cleanly (${s1.width} vs ${rowWidth})`);
+    }
+  };
+
+  const assertOneRow = (c: Awaited<ReturnType<typeof inspectCards>>[number], expectStop: boolean, label: string) => {
+    assert.ok(c.card.scrollWidth <= c.card.clientWidth + 1, `${label}: no horizontal overflow inside card`);
+    const all = [...c.primary, ...c.secondary];
+    assert.equal(all.length, expectStop ? 4 : 3, `${label}: expected button count`);
+    for (const b of all.slice(1)) {
+      assert.ok(Math.abs(b.top - all[0].top) <= 2, `${label}: all actions stay on one tidy row (${b.text} top=${b.top} vs ${all[0].top})`);
+      assert.ok(b.right <= c.card.right + 1, `${label}: button stays inside card`);
+    }
+    assert.ok(c.details && c.metaText, `${label}: Details on meta line`);
+    assert.ok(c.details.bottom <= all[0].top + 4, `${label}: Details sits on meta line above row`);
+    if (expectStop) {
+      assert.equal(c.secondary[0].title, `Stop asking for ${longName}`, `${label}: tooltip carries full name`);
+      assert.equal(c.secondary[0].truncated, true, `${label}: long name truncates on desktop row`);
+    }
+  };
+
+  try {
+    await page.goto(`${h.url}/chats/${dm.id}`, { waitUntil: "networkidle0" });
+    await waitText(page, /pipedrive_create_deal/, "approval cards rendered");
+
+    // 1. Narrow phone widths: 360, 390, 430 px
+    for (const width of [360, 390, 430]) {
+      await page.setViewport({ width, height: 844 });
+      await new Promise((r) => setTimeout(r, 80));
+      const cards = await inspectCards(page);
+      assert.equal(cards.length, 2, `${width}px: two pending approval cards`);
+      assertTwoRow(cards[0], true, `${width}px with Stop asking`);
+      assertTwoRow(cards[1], false, `${width}px without Stop asking`);
+    }
+
+    // 2. 760 px and desktop 1280 px: one tidy row
+    for (const width of [760, 1280]) {
+      await page.setViewport({ width, height: 860 });
+      await new Promise((r) => setTimeout(r, 80));
+      const cards = await inspectCards(page);
+      assert.equal(cards.length, 2, `${width}px: two pending approval cards`);
+      assertOneRow(cards[0], true, `${width}px with Stop asking`);
+      assertOneRow(cards[1], false, `${width}px without Stop asking`);
+    }
+
+    // 3. Narrow chat column beside browser panel on desktop (1280px)
+    fakeBrowser.setPage("https://example.test/check", { url: "https://example.test/check", title: "Check", text: "Check", elements: [] });
+    await h.app.browser.open(longAg.id, dm.id, "https://example.test/check");
+    await page.setViewport({ width: 1280, height: 860 });
+    await page.goto(`${h.url}/chats/${dm.id}?browser=${longAg.id}`, { waitUntil: "domcontentloaded" });
+    await page.waitForSelector(".browser-panel-col .browser-shell.in-chat", { timeout: 5000 });
+    await waitText(page, /pipedrive_create_deal/, "approval cards beside browser panel");
+    const besideCards = await inspectCards(page);
+    assert.equal(besideCards.length, 2, "beside browser panel: two pending approval cards");
+    assertTwoRow(besideCards[0], true, "beside browser panel with Stop asking");
+    assertTwoRow(besideCards[1], false, "beside browser panel without Stop asking");
+    await h.app.browser.stop(longAg.id);
+
+    // 4. Member view at 390 px: member does not see Stop asking on either card
+    const grp = (await api.post("/api/chats", { name: "Member approval check", agents: [longAg.id] })).json.chat;
+    const invRes = await api.post("/api/invites", { role: "member", name: "Riley Member", email: "riley-ap@example.test" });
+    const invPath = new URL(invRes.json.link).pathname;
+    const memCtx = await browser.createBrowserContext();
+    const memPage = await memCtx.newPage();
+    try {
+      await memPage.setViewport({ width: 390, height: 844 });
+      await memPage.goto(`${h.url}${invPath}`, { waitUntil: "networkidle0" });
+      await memPage.waitForSelector("#inv-pw");
+      await memPage.type("#inv-pw", "member-pass-123");
+      await memPage.click("button.btn.primary.lg");
+      await waitText(memPage, /Chats/, "member joined workspace");
+      const users = (await api.get("/api/users")).json.users;
+      const riley = users.find((u: any) => u.email === "riley-ap@example.test" || u.name === "Riley Member");
+      assert.ok(riley, "member user created");
+      await api.post(`/api/chats/${grp.id}/members`, { type: "user", id: riley.id });
+      const memAp = h.app.svc.createApproval({
+        agentId: longAg.id,
+        chatId: grp.id,
+        source: "gateway",
+        title: `${longName} wants to use pipedrive_create_deal`,
+        detail: { tool: "pipedrive_create_deal", args: { title: "Member" }, identity: "Pipedrive", category: "write" },
+        options: [
+          { id: "allow_once", label: "Approve once" },
+          { id: "allow_always", label: "Always in this chat" },
+          { id: "deny", label: "Deny" },
+        ],
+      });
+      h.app.db
+        .prepare("INSERT INTO messages(id, chat_id, author_type, author_id, kind, body, meta, ts) VALUES(?,?,?,?,?,?,?,?)")
+        .run(id("m_"), grp.id, "system", "", "approval", memAp.title, JSON.stringify({ approvalId: memAp.id }), Date.now() + 2000);
+      await memPage.goto(`${h.url}/chats/${grp.id}`, { waitUntil: "networkidle0" });
+      await waitText(memPage, /pipedrive_create_deal/, "member approval card rendered");
+      const memCards = await inspectCards(memPage);
+      assert.equal(memCards.length, 1, "member sees pending approval card");
+      assertTwoRow(memCards[0], false, "390px member without Stop asking");
+    } finally {
+      await memCtx.close();
+    }
+  } finally {
+    await page.setViewport({ width: 1280, height: 860 });
+  }
+});
+
+test("Agent browser image UI: Not built, Build now, Building progress on Browser tab, Failed reason, and Ready (desktop and 390 px)", async () => {
+  const bFake = new FakeBrowserBackend();
+  bFake.imagesReady = false;
+  const gate: { settle: ((err?: Error) => void) | null } = { settle: null };
+  bFake.buildHandler = async ({ signal, onStep }) => {
+    onStep?.("Building browser image");
+    await new Promise<void>((resolve, reject) => {
+      gate.settle = (err) => {
+        gate.settle = null;
+        if (err) reject(err);
+        else resolve();
+      };
+      signal?.addEventListener("abort", () => reject(new Error("Build cancelled.")), { once: true });
+    });
+  };
+  const bh = await startApp({ browserBackend: bFake, browserBuildDelayMs: 60_000, browserBuildRetryBaseMs: 60_000 });
+  const ctx = await browser.createBrowserContext();
+  const p = await ctx.newPage();
+  await p.setViewport({ width: 1280, height: 860 });
+  try {
+    const bc = new Client(bh.url);
+    assert.equal((await bc.post("/api/setup", { workspace: "Lumen", name: "Maya", email: "maya@lumen.test", password: "correct horse battery" })).status, 200);
+    const pip = await mockAgent(bc, "pip");
+    await p.setCookie({ name: "cc_session", value: bc.cookie.split("=")[1], url: bh.url });
+
+    // 1. Settings > Server shows Browser image: Not built + Build now button
+    await p.goto(`${bh.url}/settings/server`, { waitUntil: "networkidle0" });
+    await waitText(p, /Browser image[\s\S]*Not built[\s\S]*Build now/, "Settings shows Not built and Build now");
+
+    // 2. Click Build now -> live transition to Building
+    const [buildBtn] = await p.$$("xpath/.//button[normalize-space(.)='Build now']");
+    assert.ok(buildBtn, "Build now button present for admin");
+    await buildBtn.click();
+    await waitFor(() => !!gate.settle, "build started");
+    await waitText(p, /Browser image[\s\S]*Building/, "Settings shows Building state");
+
+    // 3. Open agent Browser tab while building -> quiet progress message, no Start button (check desktop + 390px)
+    await p.goto(`${bh.url}/agents/${pip.id}`, { waitUntil: "networkidle0" });
+    const [browserTab] = await p.$$("xpath/.//button[normalize-space(.)='Browser']");
+    assert.ok(browserTab, "Browser tab present");
+    await browserTab.click();
+    await waitText(p, /Getting the browser ready\. This takes about two minutes the first time\./, "Browser tab shows building progress");
+    assert.ok(await p.$(".browser-build-spin"), "quiet spinner shown while building");
+    const startBtns = await p.$$("xpath/.//div[contains(@class,'browser-stage')]//button[contains(., 'Start')]");
+    assert.equal(startBtns.length, 0, "no stalled Start button while building");
+
+    await p.setViewport({ width: 390, height: 844 });
+    const phoneOk = await p.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth + 1);
+    assert.equal(phoneOk, true, "Browser tab building state fits at 390 px");
+
+    // 4. Fail the build -> Settings shows Failed with failure reason and re-enables Build now
+    await p.setViewport({ width: 1280, height: 860 });
+    await p.goto(`${bh.url}/settings/server`, { waitUntil: "networkidle0" });
+    await waitText(p, /Browser image[\s\S]*Building/, "Settings shows Building before failure");
+    gate.settle!(new Error("registry unreachable"));
+    await waitText(p, /Browser image[\s\S]*registry unreachable[\s\S]*Failed[\s\S]*Build now/, "Settings shows Failed with reason");
+
+    // 5. Click Build now again and succeed -> Ready in Settings and Start button returns on Browser tab
+    const [retryBtn] = await p.$$("xpath/.//button[normalize-space(.)='Build now']");
+    await retryBtn.click();
+    await waitFor(() => !!gate.settle, "second build started");
+    gate.settle!();
+    await waitText(p, /Browser image[\s\S]*Ready/, "Settings updates live to Ready");
+
+    await p.setViewport({ width: 390, height: 844 });
+    const settingsPhoneOk = await p.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth + 1);
+    assert.equal(settingsPhoneOk, true, "Settings Agent browser fits at 390 px");
+
+    await p.setViewport({ width: 1280, height: 860 });
+    await p.goto(`${bh.url}/agents/${pip.id}`, { waitUntil: "networkidle0" });
+    const [browserTab2] = await p.$$("xpath/.//button[normalize-space(.)='Browser']");
+    await browserTab2.click();
+    await waitText(p, /Start the browser to watch live/, "Browser tab returns to normal Start state once ready");
+
+    // No em dashes or en dashes
+    const html = await p.content();
+    assert.ok(!html.includes("—") && !html.includes("–"), "no em or en dashes in browser build UI");
+  } finally {
+    gate.settle?.(new Error("cleanup"));
+    await ctx.close();
+    await bh.close();
   }
 });
