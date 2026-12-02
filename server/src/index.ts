@@ -39,7 +39,19 @@ if (!masterKey) {
 const port = Number(process.env.CIRCLECHAT_PORT ?? 3100);
 const host = process.env.CIRCLECHAT_HOST ?? "127.0.0.1";
 const maxUploadMb = process.env.CIRCLECHAT_MAX_UPLOAD_MB ? Number(process.env.CIRCLECHAT_MAX_UPLOAD_MB) : undefined;
-const app = new App({ dataDir, masterKey, trustProxy: process.env.CIRCLECHAT_TRUST_PROXY === "1", warmOnBoot: process.env.CIRCLECHAT_WARM_ON_BOOT !== "0", maxUploadMb });
+let egressCfg: { mode: "open" | "none" | "allowlist"; allow: string[] } = { mode: "open", allow: [] };
+try {
+  egressCfg = egressConfigFromEnv();
+} catch {}
+const app = new App({
+  dataDir,
+  masterKey,
+  trustProxy: process.env.CIRCLECHAT_TRUST_PROXY === "1",
+  warmOnBoot: process.env.CIRCLECHAT_WARM_ON_BOOT !== "0",
+  maxUploadMb,
+  egressMode: egressCfg.mode,
+  egressAllow: egressCfg.allow,
+});
 
 if (process.env.CIRCLECHAT_SEED) {
   try {

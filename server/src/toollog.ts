@@ -75,6 +75,10 @@ export function redact(s: string): string {
     .replace(/(gh[pousr]_[A-Za-z0-9]{20,})/g, "[redacted]")
     .replace(/(sk-[A-Za-z0-9_-]{16,})/g, "[redacted]")
     .replace(/(xox[abpr]-[A-Za-z0-9-]{10,})/g, "[redacted]")
-    .replace(/("?(authorization|password|token|secret|api[_-]?key)"?\s*[:=]\s*)"[^"]*"/gi, '$1"[redacted]"')
+    .replace(/(ya29\.[A-Za-z0-9._-]{20,})/g, "[redacted]")
+    .replace(/(1\/\/[A-Za-z0-9._-]{20,})/g, "[redacted]")
+    .replace(/(\/bot)\d+:[A-Za-z0-9_-]{10,}/g, "$1[redacted]")
+    .replace(/\b\d{6,12}:[A-Za-z0-9_-]{30,}\b/g, "[redacted]")
+    .replace(/("?(authorization|password|token|secret|api[_-]?key|access[_-]?token|refresh[_-]?token|id[_-]?token|client[_-]?secret)"?\s*[:=]\s*)"[^"]*"/gi, '$1"[redacted]"')
     .replace(/(Bearer\s+)[A-Za-z0-9._-]{12,}/g, "$1[redacted]");
 }

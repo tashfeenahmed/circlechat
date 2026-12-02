@@ -28,7 +28,28 @@ export function PeopleScreen() {
   const [templates, setTemplates] = useState<AgentTemplate[]>([]);
   const [showOther, setShowOther] = useState(false);
   const [invites, setInvites] = useState<Invite[]>([]);
+  const [mailReady, setMailReady] = useState(false);
   const [keysFor, setKeysFor] = useState<User | null>(null);
+  const [resetFor, setResetFor] = useState<User | null>(null);
+  const [menu, setMenu] = useState<{ user: User; top: number; right: number } | null>(null);
+
+  useEffect(() => {
+    if (!menu) return;
+    const close = () => setMenu(null);
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") close();
+    };
+    window.addEventListener("click", close);
+    window.addEventListener("keydown", onKey);
+    window.addEventListener("resize", close);
+    return () => {
+      window.removeEventListener("click", close);
+      window.removeEventListener("keydown", onKey);
+      window.removeEventListener("resize", close);
+    };
+  }, [menu]);
+
+  const canResetUser = (u: User) => isAdmin && (me.role === "owner" || u.role !== "owner");
 
   useEffect(() => {
     if (agents.length === 0 && isBuilder) loadTemplates().then(setTemplates);
@@ -45,6 +66,13 @@ export function PeopleScreen() {
   useEffect(() => {
     loadInvites();
   }, [loadInvites]);
+  useEffect(() => {
+    if (!isAdmin) return;
+    api
+      .get<{ configured: boolean }>("/api/mail")
+      .then((r) => setMailReady(!!r.configured))
+      .catch(() => setMailReady(false));
+  }, [isAdmin]);
   const setRole = async (id: string, role: Role) => {
     try {
       await api.patch(`/api/users/${id}`, { role });
@@ -147,9 +175,25 @@ export function PeopleScreen() {
                     </span>
                   )}
                   {isAdmin && (
-                    <button className="btn sm ghost" onClick={() => setKeysFor(u)} aria-label={`API keys for ${u.name}`}>
-                      <Icon n="key" size="sm" />
-                      Keys
+                    <button
+                      type="button"
+                      className="btn sm icon ghost"
+                      aria-label={`Actions for ${u.name}`}
+                      aria-haspopup="menu"
+                      aria-expanded={menu?.user.id === u.id}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        if (menu?.user.id === u.id) {
+                          setMenu(null);
+                          return;
+                        }
+                        const rect = e.currentTarget.getBoundingClientRect();
+                        const top = Math.min(rect.bottom + 6, window.innerHeight - 110);
+                        const right = Math.max(10, window.innerWidth - rect.right);
+                        setMenu({ user: u, top, right });
+                      }}
+                    >
+                      <Icon n="more" size="sm" />
                     </button>
                   )}
                 </div>
@@ -172,7 +216,10 @@ export function PeopleScreen() {
                         <Icon n="link" size="sm" />
                       </span>
                       <div className="grow" style={{ minWidth: 0 }}>
-                        <b style={{ fontWeight: 600, overflowWrap: "anywhere" }}>{who}</b>
+                        <div className="row" style={{ gap: 8, flexWrap: "wrap" }}>
+                          <b style={{ fontWeight: 600, overflowWrap: "anywhere" }}>{who}</b>
+                          {inv.emailedAt && <span className="emailed-mark">Emailed</span>}
+                        </div>
                         <div className="small muted">
                           {ROLE_NAMES[inv.role]} · {endsIn(inv.expiresAt)}
                         </div>
@@ -180,6 +227,7 @@ export function PeopleScreen() {
                       <div className="it-actions">
                         <button
                           className="btn sm"
+                          title="Previous links are not stored. Create a fresh link to send again."
                           onClick={() => setInviting({ role: inv.role, name: inv.name, email: inv.email, chats: inv.chats })}
                         >
                           New link
@@ -221,13 +269,127 @@ export function PeopleScreen() {
       {inviting && (
         <InviteModal
           seed={inviting}
+          mailReady={mailReady}
           onClose={() => setInviting(null)}
           onCreated={loadInvites}
         />
       )}
       {adding && <AddPersonModal onClose={() => setAdding(false)} />}
       {keysFor && <UserKeysModal user={keysFor} onClose={() => setKeysFor(null)} />}
+      {resetFor && <ResetLinkModal user={resetFor} onClose={() => setResetFor(null)} />}
+      {menu && (
+        <div
+          className="row-menu"
+          role="menu"
+          style={{ top: menu.top, right: menu.right }}
+          onClick={(e) => e.stopPropagation()}
+        >
+          <button
+            type="button"
+            className="row-menu-item"
+            role="menuitem"
+            onClick={() => {
+              const target = menu.user;
+              setMenu(null);
+              setKeysFor(target);
+            }}
+          >
+            <Icon n="key" size="sm" />
+            API keys
+          </button>
+          {canResetUser(menu.user) && (
+            <button
+              type="button"
+              className="row-menu-item"
+              role="menuitem"
+              onClick={() => {
+                const target = menu.user;
+                setMenu(null);
+                setResetFor(target);
+              }}
+            >
+              <Icon n="lock" size="sm" />
+              Create reset link
+            </button>
+          )}
+        </div>
+      )}
     </div>
+  );
+}
+
+function ResetLinkModal({ user, onClose }: { user: User; onClose: () => void }) {
+  const { fail, toast } = useStore();
+  const [link, setLink] = useState("");
+  const [busy, setBusy] = useState(true);
+  const [copied, setCopied] = useState(false);
+
+  useEffect(() => {
+    let alive = true;
+    setBusy(true);
+    api
+      .post<{ link: string }>(`/api/users/${user.id}/reset-link`)
+      .then((r) => {
+        if (alive) setLink(r.link);
+      })
+      .catch((e) => {
+        if (alive) {
+          fail(e);
+          onClose();
+        }
+      })
+      .finally(() => {
+        if (alive) setBusy(false);
+      });
+    return () => {
+      alive = false;
+    };
+  }, [user.id, fail, onClose]);
+
+  const copy = async () => {
+    try {
+      await navigator.clipboard.writeText(link);
+      setCopied(true);
+      toast("Link copied");
+      setTimeout(() => setCopied(false), 2000);
+    } catch {
+      toast("Select the link and copy it", true);
+    }
+  };
+
+  return (
+    <Modal
+      title={`Reset password for ${user.name}`}
+      sub={user.email}
+      onClose={onClose}
+      width={500}
+      footer={
+        <button className="btn primary" style={{ marginLeft: "auto" }} onClick={onClose}>
+          Done
+        </button>
+      }
+    >
+      {busy ? (
+        <div className="muted">Creating link…</div>
+      ) : (
+        <div className="form">
+          <div>Send this link to {user.name} so they can choose a new password.</div>
+          <div className="copy-row">
+            <input
+              className="input sm mono"
+              readOnly
+              value={link}
+              aria-label="Password reset link"
+              onFocus={(e) => e.currentTarget.select()}
+            />
+            <button type="button" className="btn primary sm" onClick={copy}>
+              {copied ? "Copied" : "Copy"}
+            </button>
+          </div>
+          <div className="small muted">Works once, ends in 24 hours.</div>
+        </div>
+      )}
+    </Modal>
   );
 }
 
@@ -307,15 +469,22 @@ function endsIn(expiresAt: number): string {
   return days === 1 ? "Ends in 1 day" : `Ends in ${days} days`;
 }
 
-function InviteModal({ seed, onClose, onCreated }: { seed: InviteSeed; onClose: () => void; onCreated: () => void }) {
+function InviteModal({ seed, mailReady, onClose, onCreated }: { seed: InviteSeed; mailReady: boolean; onClose: () => void; onCreated: () => void }) {
   const { chats, fail, toast } = useStore();
   const [role, setRole] = useState<Role>(seed.role);
   const [name, setName] = useState(seed.name);
   const [email, setEmail] = useState(seed.email);
+  const [sendEmail, setSendEmail] = useState(false);
   const [picked, setPicked] = useState<string[]>(seed.chats);
   const [link, setLink] = useState("");
+  const [sentTo, setSentTo] = useState("");
   const [copied, setCopied] = useState(false);
   const [busy, setBusy] = useState(false);
+
+  const canSendEmail = mailReady && email.trim().length > 0;
+  useEffect(() => {
+    if (!canSendEmail) setSendEmail(false);
+  }, [canSendEmail]);
 
   const groupChats = chats.filter((c) => c.kind === "group");
   const toggleChat = (cid: string) => setPicked((l) => (l.includes(cid) ? l.filter((x) => x !== cid) : [...l, cid]));
@@ -325,13 +494,17 @@ function InviteModal({ seed, onClose, onCreated }: { seed: InviteSeed; onClose: 
     if (busy) return;
     setBusy(true);
     try {
-      const r = await api.post<{ link: string }>("/api/invites", {
+      const cleanEmail = email.trim();
+      const willSend = canSendEmail && sendEmail;
+      const r = await api.post<{ link: string; invite?: Invite }>("/api/invites", {
         role,
         name: name.trim() || undefined,
-        email: email.trim() || undefined,
+        email: cleanEmail || undefined,
         chats: picked,
+        ...(willSend ? { send: true } : {}),
       });
       setLink(r.link);
+      setSentTo(willSend && cleanEmail ? cleanEmail : "");
       onCreated();
     } catch (err) {
       fail(err);
@@ -367,7 +540,7 @@ function InviteModal({ seed, onClose, onCreated }: { seed: InviteSeed; onClose: 
               Cancel
             </button>
             <button className="btn primary" disabled={busy} onClick={() => create()}>
-              Create link
+              {canSendEmail && sendEmail ? "Create and send" : "Create link"}
             </button>
           </>
         )
@@ -375,6 +548,11 @@ function InviteModal({ seed, onClose, onCreated }: { seed: InviteSeed; onClose: 
     >
       {link ? (
         <div className="form">
+          {sentTo && (
+            <div className="ok-msg" role="status">
+              Sent to {sentTo}.
+            </div>
+          )}
           <div>Send this link any way you like. They pick their own name and password.</div>
           <div className="copy-row">
             <input
@@ -409,6 +587,17 @@ function InviteModal({ seed, onClose, onCreated }: { seed: InviteSeed; onClose: 
             <input id="inv-email" className="input sm" type="email" value={email} onChange={(e) => setEmail(e.target.value)} placeholder="sam@company.com" />
             <div className="hint">If set, they must join with this email.</div>
           </div>
+          {canSendEmail && (
+            <label className="check-row">
+              <input
+                id="inv-send"
+                type="checkbox"
+                checked={sendEmail}
+                onChange={(e) => setSendEmail(e.target.checked)}
+              />
+              Email this invite
+            </label>
+          )}
           {groupChats.length > 0 && (
             <div>
               <label className="label">Chats to join (optional)</label>

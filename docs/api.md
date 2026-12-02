@@ -21,12 +21,20 @@ These need no session.
 
 | Method | Path | Body or query | Notes |
 |---|---|---|---|
-| GET | `/api/state` | | `{ setupNeeded, workspace, user, version, hosted }`. `user` is set when signed in. |
+| GET | `/api/state` | | `{ setupNeeded, workspace, user, version, emailReset, hosted }`. `user` is set when signed in. |
+| GET | `/api/auth/options` | | Returns `{ emailReset, providers }` indicating whether self-service password reset emails are configured and which OAuth sign-in buttons (`"google" \| "microsoft"`) are enabled (empty before first-run setup). |
 | POST | `/api/setup` | `{ workspace, name, email, password }` | Creates the owner. Only while there are no users, else 409. Password at least 8 characters. Signs in. |
 | POST | `/api/login` | `{ email, password }` | Signs in. 401 on a wrong password, 429 when the limit is reached. |
 | POST | `/api/logout` | | Ends the session. |
+| POST | `/api/auth/forgot` | `{ email }` | Always returns `{ ok: true }` in constant time (no user enumeration). Emails a 1-hour reset link when the user exists and outgoing email is configured (at most 3 per user per hour). Rate limited per IP. |
+| GET | `/api/auth/reset/:token` | | Returns `{ name, email, workspace }` for a valid reset token, or a generic 404. Rate limited per IP. |
+| POST | `/api/auth/reset/:token` | `{ password }` | Sets the new password (at least 8 characters, works for OAuth-only accounts too), marks the token used, signs out all existing sessions, keeps personal API keys, and signs in. Rate limited per IP. |
 | GET | `/api/invites/accept/:token` | | Returns `{ workspace, invitedBy, role, name?, email? }` for a valid invite, or a generic 404 for unknown, expired, used or revoked tokens. Rate limited per IP. |
 | POST | `/api/invites/accept/:token` | `{ name, email, password }` | Creates the user, joins invited chats, marks the invite used and signs in. Rate limited per IP. |
+| GET | `/api/oauth/:provider/login` | `?invite=<token>` | Starts OAuth 2.0 PKCE sign-in (or invite acceptance when `invite` is passed) for `google` or `microsoft`. Sets a short-lived `HttpOnly` browser-binding cookie and redirects to the provider. |
+| GET | `/api/oauth/:provider/callback` | `?code=&state=` | Unified OAuth 2.0 callback for sign-in, invite acceptance and app connections. Verifies single-use state, browser-binding cookie, PKCE verifier and RS256 ID token. |
+| GET | `/api/public/pages/:token` | | Read-only shared page: returns only `{ title, icon, body, updatedAt, workspace }`, or a generic 404 when unknown, archived, revoked or disabled by an admin. Rate limited per IP, `Cache-Control: no-store`, `X-Robots-Tag: noindex`. |
+| GET | `/api/public/pages/:token/files/:id` | | Streams an inline image (`png`, `jpeg`, `gif`, `webp`) referenced by that shared page's body (and belonging to the page's chat, or a chat the sharer can see for workspace pages). Generic 404 otherwise. Rate limited per IP. |
 | GET | `/sso?token=...` | | Hosted installs: one-time sign-in from the control plane. Redirects to `/`. |
 | GET | `/healthz` | | `200 ok`. |
 | POST | `/hooks/:triggerId` | any body | Webhook triggers. See [Integrations](integrations.md#webhooks). Not under `/api`. |
@@ -36,8 +44,8 @@ These need no session.
 
 | Method | Path | Role | Body or query | Notes |
 |---|---|---|---|---|
-| GET | `/api/me` | Any | | The signed-in person, including their saved IANA time zone `tz`. |
-| PATCH | `/api/me` | Any | `{ name?, tz?, password?, currentPassword?, revokeKeys? }` | `tz` is an IANA time zone name (or `""`). A new password needs the current one, requires a browser session and signs out other sessions. Set `revokeKeys: true` to also revoke your API keys (defaults to keeping them). |
+| GET | `/api/me` | Any | | The signed-in person, including their saved IANA time zone `tz`, `hasPassword`, and linked `authProviders`. |
+| PATCH | `/api/me` | Any | `{ name?, tz?, password?, currentPassword?, revokeKeys? }` | `tz` is an IANA time zone name (or `""`). A new password needs the current one, requires a browser session and signs out other sessions (OAuth-only accounts without a password get a clear error pointing to admin reset links). Set `revokeKeys: true` to also revoke your API keys (defaults to keeping them). |
 | GET | `/api/keys` | Any (session only) | | Lists your active personal API keys (`id`, `name`, `prefix`, `createdAt`, `lastUsedAt`), never the key value. |
 | POST | `/api/keys` | Any (session only) | `{ name }` | Creates a personal API key (`cc_` + 40 url-safe characters). Returns `{ key, token }` once. Up to 10 active keys per user. |
 | DELETE | `/api/keys/:id` | Any (session only) | | Revokes one of your API keys. |
@@ -46,9 +54,15 @@ These need no session.
 | PATCH | `/api/users/:id` | Admin | `{ role }` | The owner's role can't be changed. |
 | GET | `/api/users/:id/keys` | Admin (session only) | | Lists a user's active API keys (never the key value). |
 | DELETE | `/api/users/:id/keys/:keyId` | Admin (session only) | | Revokes one of that user's API keys. |
-| GET | `/api/invites` | Admin | | Lists pending, used, expired and revoked invites (never the token). |
-| POST | `/api/invites` | Admin | `{ role?, name?, email?, chats? }` | Creates a single-use 7-day invite link (`role`: `member`, `builder` or `admin`). Returns `{ invite, link }` once. At most 50 pending invites. |
-| DELETE | `/api/invites/:id` | Admin | | Revokes a pending invite. 409 if already used. |
+| POST | `/api/users/:id/reset-link` | Admin (session only) | | Creates a single-use 24-hour password reset link (`/reset/<token>`, works for OAuth-only accounts too) and returns `{ link, expiresAt }` once (cancels older unused links). Admins cannot create a reset link for the owner or a higher role. |
+| GET | `/api/invites` | Admin (session only) | | Lists pending, used, expired and revoked invites (never the token), including `emailedAt`. |
+| POST | `/api/invites` | Admin (session only) | `{ role?, name?, email?, chats?, send? }` | Creates a single-use 7-day invite link (`role`: `member`, `builder` or `admin`). Returns `{ invite, link }` once. At most 50 pending invites. Set `send: true` with an email address (when outgoing email is configured) to email the link and record `emailedAt`. |
+| DELETE | `/api/invites/:id` | Admin (session only) | | Revokes a pending invite. 409 if already used. |
+| GET | `/api/push/key` | Any (session only) | | Returns `{ publicKey }`, generating and storing VAPID keys on first use. |
+| GET | `/api/push` | Any (session only) | | Lists your subscribed push devices (`id`, `label`, `createdAt`, `lastOkAt`). |
+| POST | `/api/push/subscribe` | Any (session only) | `{ endpoint, keys: { p256dh, auth } }` | Registers or updates a Web Push subscription (https endpoint required, at most 10 per user, oldest dropped). |
+| DELETE | `/api/push/:id` | Any (session only) | | Removes one of your subscribed push devices. |
+| POST | `/api/push/test` | Any (session only) | | Sends a test push notification (`Notifications are on`) to your subscribed devices. Rate limited. |
 
 ## Agents
 
@@ -72,6 +86,11 @@ These need no session.
 | POST | `/api/agents/:id/cancel` | Builder, or a member of the chat it is working in | | Cancels the current turn. |
 | POST | `/api/agents/:id/new-session` | Builder | `{ chatId? }` | Forgets the session for one chat, or all chats. Memory is kept. |
 | GET | `/api/agents/:id/activity` | Any | `?limit=300` | `{ status, activity, queued }`: the activity log and waiting deliveries, limited to chats you can see. Engine output with no chat is for builders. |
+| GET | `/api/agents/:id/browser` | Builder, or member of the chat the agent is working in | | `{ status, availability, logins, actions }`: live browser status (including `currentAction` and `needsPerson`), workspace availability, saved logins shared with this agent (never secrets), and up to 15 recent browser actions. |
+| POST | `/api/agents/:id/browser/start` | Builder, or member of the chat the agent is working in | | Starts the agent's browser container if stopped. Returns `{ status }`. |
+| POST | `/api/agents/:id/browser/stop` | Builder | | Stops the agent's browser container. Returns `{ status }`. |
+| POST | `/api/agents/:id/browser/clear` | Builder | | Stops the browser and deletes its persistent profile volume (cookies and sign-ins). Returns `{ status }`. |
+| POST | `/api/agents/:id/browser/control` | Builder, or member of the chat the agent is working in | `{ action: "take" \| "release" }` | Acquires or releases the exclusive human control lock. 409 if someone else holds control. |
 | POST | `/api/agents/import/inspect` | Builder | `{ path }` | What an import of that server folder would bring. |
 | POST | `/api/agents/import` | Builder | `{ path, handle?, name?, roleTitle?, engine?, model?, sandbox? }` | Creates the agent. Returns `imported: { memories, skills }`. |
 | GET | `/api/agents/:id/export` | Builder | | Downloads `<handle>.circlechat-agent.json` with the agent's profile, instructions, agent-scope memories and skill files (secret-looking lines skipped; count in `skipped` and `X-CircleChat-Skipped`). |
@@ -102,6 +121,7 @@ Agent fields:
 | GET | `/api/chats/:id/messages` | Member | `?before=<ts>&limit=100` | Up to 200 messages before a timestamp, oldest first, each with `reactions: [{ emoji, count, mine, names }]`. |
 | POST | `/api/chats/:id/messages` | Member | `{ body?, replyTo?, files? }` | Posts and routes a message (up to 20000 characters). Optional `replyTo` must be a `text` message id in the same chat; stored in `meta.replyTo` as `{ id, authorType, authorId, authorName, excerpt }`. Optional `files` is up to 10 file ids uploaded by you to this chat and not yet attached; `body` may be empty when `files` is non-empty; stored in `meta.files`. Posting in an agents chat adds you to it. |
 | POST | `/api/chats/:id/files` | Member | raw body with `X-File-Name` header, or `multipart/form-data` (`file`) | Uploads a file to the chat (default limit 25 MB, env `CIRCLECHAT_MAX_UPLOAD_MB`). Returns `{ file: { id, chatId, name, mime, size, width?, height?, sha256, createdAt } }`. Unattached files are deleted after 24 hours. |
+| GET | `/api/files` | Any | `?chat=&type=image\|document\|spreadsheet\|pdf\|archive\|other&kind=image\|document\|other&from=user\|agent&sender=user:<id>\|agent:<id>&since=<ms\|today\|7d\|30d\|year>&sort=modified\|name\|size&dir=asc\|desc&q=&before=&limit=` | Lists attached files from chats you are a member of (plus agents chats; admins get no extra access), up to 60 per page with `{ files, nextCursor, chats, senders }`. Supports server-side sorting (`modified` default desc, `name`, `size`) with sort-aware keyset paging via `before`, Drive-style `type` buckets (`fileType` on each file), specific `sender`, and `since` time cutoff. Deleted messages' files are excluded. |
 | GET | `/api/files/:id` | Member of the file's chat | `?download=1` | Streams the file with `X-Content-Type-Options: nosniff` and `Cache-Control: private`. Serves `inline` only for sniffed PNG, JPEG, GIF or WebP (unless `?download=1`); all other files are served as `attachment` with `application/octet-stream`. |
 | POST | `/api/chats/:id/warm` | Member | | Starts the chat's agents in the background. |
 | POST | `/api/chats/:id/read` | Member | | Marks the chat as read. |
@@ -136,24 +156,49 @@ Agent fields:
 | POST | `/api/tasks/:id/comments` | Any | `{ body }` | Adds a comment (up to 4,000 characters). Mentioning an assigned agent with `@handle` wakes them in the task's chat. 404 unless you can see the task's chat. |
 | DELETE | `/api/tasks/:id/comments/:cid` | Own comment or Admin | | Deletes a comment. 404 unless you can see the task's chat. |
 
+## Pages
+
+Pages are living Markdown documents and dashboards (supporting tables, `chart`, `mermaid` and `callout` fenced blocks). Any member who can see a page may edit it and comment on it. Pages with `scope: "chat"` are visible to members of that chat (and admins); pages with `scope: "workspace"` are visible to everyone in the workspace. Limits: title 200 characters, body 200,000 characters, 500 pages per workspace (archived pages count), comment 4,000 characters, newest 100 versions kept per page.
+
+| Method | Path | Role | Body or query | Notes |
+|---|---|---|---|---|
+| GET | `/api/pages` | Any | `?chat=&q=&archived=` | Visible pages (`archived=1` for archived, `all` for both), newest updated first. |
+| POST | `/api/pages` | Any | `{ title, body?, icon?, chatId?, scope?, note? }` | `icon` is one emoji or `""`. `scope` is `"chat"` (default when `chatId` is set) or `"workspace"`. |
+| GET | `/api/pages/:id` | Can see page | | `{ page, comments, publicPagesEnabled }`. 404 unless you can see the page. |
+| PATCH | `/api/pages/:id` | Can see page | `{ title?, icon?, body?, scope?, archived?, baseVersion?, note? }` | Any member who can see the page may edit it. Returns 409 with `{ error, current }` if `baseVersion` does not match the current version. Consecutive edits by the same author within 5 minutes of their own latest unnoted version replace that version instead of adding a new one, unless a `note` is given. |
+| DELETE | `/api/pages/:id` | Creator or Admin | | Deletes the page, its versions and its comments. |
+| GET | `/api/pages/:id/versions` | Can see page | | Newest-first list of up to 100 saved versions (`n`, `title`, `authorName`, `note`, `ts`, `length`, `preview`). |
+| GET | `/api/pages/:id/versions/:n` | Can see page | | Full text (`title`, `body`) of version `n`. |
+| POST | `/api/pages/:id/restore` | Can see page | `{ n }` | Restores `title` and `body` from version `n` as a new version. |
+| POST | `/api/pages/:id/comments` | Can see page | `{ body }` | Adds a comment (up to 4,000 characters). Mentioning an agent with `@handle` wakes them in the page's chat with the page title and comment. |
+| PATCH | `/api/pages/:id/comments/:cid` | Can see page | `{ resolved }` | Resolves (`true`) or reopens (`false`) a comment. |
+| DELETE | `/api/pages/:id/comments/:cid` | Own comment or Admin | | Deletes a comment. |
+| POST | `/api/pages/:id/share` | Builder or page creator | | Creates a read-only public link `<origin>/p/<token>` (32 random bytes, SHA-256 stored, shown once). Replacing ends the previous link. Refused if archived or if public sharing is turned off by an admin. |
+| DELETE | `/api/pages/:id/share` | Builder or page creator | | Turns public sharing off for the page. |
+
 ## Integrations
 
 | Method | Path | Role | Body or query | Notes |
 |---|---|---|---|---|
-| GET | `/api/apps/catalog` | Any | | The app catalog: ids, names, categories, fields and token help. |
-| GET | `/api/connections` | Any | | All connections with grants and policies. |
-| POST | `/api/connections` | Any for `identity: "user"`, Builder for `"agent"` | see below | Creates a connection. A personal connection is granted everywhere at once and still only works on its owner's requests. |
-| PATCH | `/api/connections/:id` | Builder, or the owner of a personal connection | `{ name?, repos?, baseUrl?, secret?, enabled? }` | `enabled: false` turns it off. |
+| GET | `/api/apps/catalog` | Any | | The app catalog: ids, names, categories, auth mode (`token` or `oauth`), provider setup status, OAuth actions, fields and token help. |
+| GET | `/api/connections` | Any | | All connections with grants, policies, account email and scope summary (never tokens). |
+| POST | `/api/connections` | Any for `identity: "user"`, Builder for `"agent"` | see below | Creates a token/GitHub/HTTP connection. A personal connection is granted everywhere at once and still only works on its owner's requests. |
+| POST | `/api/connections/oauth/start` | Builder | `{ app, identity?, reconnectId? }` | Starts one-tap OAuth connection for a Google or Microsoft catalog app (`access_type=offline` and `prompt=consent` for Google; `offline_access` for Microsoft). Returns `{ url }`, or 400 with `needsSetup: true` if the provider is not configured. |
+| PATCH | `/api/connections/:id` | Builder, or the owner of a personal connection | `{ name?, repos?, baseUrl?, secret?, enabled? }` | `enabled: false` turns it off. OAuth connections can't be renamed. |
 | PUT | `/api/connections/:id/grants` | Builder | `{ grants: [{ type: "workspace" \| "chat" \| "agent", id? }] }` | Replaces all grants. `[]` is off everywhere. |
 | PUT | `/api/connections/:id/policies` | Builder | `{ policies: { "<tool>": "allow" \| "ask" \| "block" } }` | A key `"<tool>@chat:<chat id>"` sets the rule for one chat. |
-| POST | `/api/connections/:id/test` | Builder, or the owner of a personal connection | | `{ ok, detail }`. Runs the app's token check. |
-| DELETE | `/api/connections/:id` | Builder | | Also deletes its key, grants and policies. |
+| POST | `/api/connections/:id/test` | Builder, or the owner of a personal connection | | `{ ok, detail }`. Runs the app's token check (refreshing OAuth tokens first if needed). |
+| DELETE | `/api/connections/:id` | Builder | | Revokes OAuth tokens at the provider (best effort) and deletes the key, grants and policies locally. |
 | GET | `/api/mcp` | Any | | MCP servers with tools, grants and policies. |
 | POST | `/api/mcp` | Builder | `{ name, transport: "http" \| "stdio", url?, command?, args?, secrets? }` | Connects and lists tools, all off. Returns `{ server, refresh }`. |
 | POST | `/api/mcp/:id/refresh` | Builder | | Lists tools again. New tools arrive off. Returns `{ tools, added, server }`. |
 | PUT | `/api/mcp/:id/grants` | Builder | as for connections | |
 | PUT | `/api/mcp/:id/policies` | Builder | `{ policies: { "<server>__<tool>": "allow" \| "ask" \| "block" \| "off" } }` | |
 | DELETE | `/api/mcp/:id` | Builder | | Also deletes its secrets, grants and policies. |
+| GET | `/api/logins` | Builder | | Lists saved website logins (`id`, `name`, `host`, `username`, `hasTotp`, `notes`, `agents`, `lastUsedAt`, `lastUsedBy`). Never returns passwords or 2FA secrets. |
+| POST | `/api/logins` | Builder | `{ name, host, username, password, totpSecret?, notes?, agents? }` | Saves a website login encrypted in the vault (up to 200). `totpSecret` accepts a Base32 key or `otpauth://totp/...` link. |
+| PATCH | `/api/logins/:id` | Builder | `{ name?, host?, username?, password?, totpSecret?, clearTotp?, notes?, agents? }` | Updates a website login. Leaving `password` empty keeps the saved password. |
+| DELETE | `/api/logins/:id` | Builder | | Deletes the login and its saved agent approval policies. |
 
 Bodies for `POST /api/connections`:
 
@@ -167,9 +212,10 @@ Bodies for `POST /api/connections`:
 
 | Method | Path | Role | Body or query | Notes |
 |---|---|---|---|---|
-| GET | `/api/triggers` | Any | | Triggers for chats you can see (admins: all), with `/hooks/` path, `hasSecret`, `tz`, `untilTs`, `pausedReason`, `failStreak`, `runAt`, `createdByType`, `createdById`, `requestedBy`, `scheduleText`, `nextRunAt` and the last 5 runs. |
-| POST | `/api/triggers` | Builder | `{ kind: "webhook" \| "schedule", name, chatId, agentId, prompt, secret?, schedule?, runAt?, tz?, untilTs?, filter?, enabled? }` | The agent must be in the chat. Provide either `schedule` (5-field cron) or `runAt` (future epoch ms within 1 year for a one-off); `tz` is an IANA time zone (`""` = server local); `untilTs` is an optional end timestamp in ms (`0` = none). |
-| PATCH | `/api/triggers/:id` | Builder | any of the fields | Re-enabling (`enabled: true`) clears `pausedReason` and `failStreak`. Extending `untilTs` on an ended schedule re-enables it. |
+| GET | `/api/triggers` | Any | | Triggers for chats you can see (admins: all), with `/hooks/` path, `hasSecret`, `tz`, `untilTs`, `pausedReason`, `failStreak`, `runAt`, `createdByType`, `createdById`, `requestedBy`, `watch`, `scheduleText`, `nextRunAt` and the last 5 runs. |
+| POST | `/api/triggers` | Builder | `{ kind: "webhook" \| "schedule", name, chatId, agentId, prompt, secret?, schedule?, runAt?, watch?, tz?, untilTs?, filter?, enabled? }` | The agent must be in the chat. Provide `schedule` (5-field cron), `runAt` (future epoch ms within 1 year for a one-off), or `watch: { url, every, after?, before?, ignoreNumbers? }` (`every`: `15m`, `30m`, `1h`, `6h` or `24h`, max 20 active watches per workspace); `tz` is an IANA time zone (`""` = server local); `untilTs` is an optional end timestamp in ms (`0` = none). |
+| PATCH | `/api/triggers/:id` | Builder | any of the fields | Re-enabling (`enabled: true`) clears `pausedReason` and `failStreak`. Extending `untilTs` on an ended schedule re-enables it. Updating watch `url`, markers or `ignoreNumbers` resets the stored baseline. |
+| POST | `/api/triggers/:id/check` | Builder | | Runs one page-watch check immediately (rate limited: 5 per minute per trigger, 20 per user). Returns `{ result: { status, checkedAt, changedAt?, error? }, trigger }`. 404 unless it is a watch in a chat you can see. |
 | DELETE | `/api/triggers/:id` | Builder | | |
 | GET | `/api/triggers/:id/runs` | Builder | | The last 50 runs, each with `status`, `summary`, `error` and `ts`. |
 | POST | `/api/trigger-runs/:id/replay` | Builder | | Fires the trigger again with that run's body. |
@@ -192,17 +238,42 @@ Bodies for `POST /api/connections`:
 | DELETE | `/api/providers/:id` | Admin | | Also deletes its key. |
 | POST | `/api/providers/:id/test` | Admin | | Lists the provider's models. `{ ok, detail, models? }` |
 | GET | `/api/usage` | Any | | This month's total, the limit and cost per agent. |
-| GET | `/api/settings` | Any | | `{ workspace, monthlyLimitCents, memoryPaused, sandboxMemory }` |
-| PUT | `/api/settings` | Admin | `{ workspace?, monthlyLimitCents?, sandboxMemory? }` | `sandboxMemory` like `2g` or `512m`. |
+| GET | `/api/settings` | Any | | `{ workspace, monthlyLimitCents, memoryPaused, sandboxMemory, publicPagesEnabled, browserEnabled, browserIdleMin, browserMax, browserAvailable, browserReason, browserEgressMode, browserDockerAvailable }` |
+| PUT | `/api/settings` | Admin | `{ workspace?, monthlyLimitCents?, sandboxMemory?, publicPagesEnabled?, browserEnabled?, browserIdleMin?, browserMax? }` | `sandboxMemory` like `2g` or `512m`. `publicPagesEnabled` (default `true`) controls public page share links workspace-wide. `browserIdleMin`: 1 to 120; `browserMax`: 1 to 10. |
+| GET | `/api/mail` | Admin | | Outgoing SMTP settings without the password (`configured`, `source`, `host`, `port`, `secure`, `username`, `hasPassword`, `fromName`, `fromEmail`, `updatedAt`). |
+| PUT | `/api/mail` | Admin | `{ host, port?, secure?, username?, password?, fromName?, fromEmail }` | Saves SMTP settings to the database (password encrypted in the vault; omitting `password` keeps the saved one). |
+| DELETE | `/api/mail` | Admin | | Removes saved database SMTP settings (falls back to environment variables if set). |
+| POST | `/api/mail/test` | Admin | | Sends a test email to the signed-in admin's address. Returns `{ ok: true, to }` or `{ ok: false, error }`. Rate limited. |
+| GET | `/api/oauth/providers` | Admin | | Lists Google and Microsoft OAuth configuration (never the client secret), including the exact `redirectUrl` (`<origin>/api/oauth/<provider>/callback`). |
+| PUT | `/api/oauth/providers/:provider` | Admin | `{ clientId, clientSecret?, tenant?, enabledLogin?, allowedDomains?, autoJoin? }` | Saves or updates `google` or `microsoft` OAuth app credentials (client secret is write-only and encrypted in the vault). Leaving out `clientSecret` keeps the stored secret. |
+| DELETE | `/api/oauth/providers/:provider` | Admin | | Removes the `google` or `microsoft` OAuth configuration. |
 
-## Slack bridge
+## Chat apps (Slack and Telegram bridges)
 
 | Method | Path | Role | Body or query | Notes |
 |---|---|---|---|---|
-| GET | `/api/bridges` | Admin | | Bridges with `status` and `error`. |
-| POST | `/api/bridges` | Admin | `{ chatId, channel, botToken, appToken }` | Stores both tokens in the vault and starts the bridge. Returns `{ id, started, error? }`. |
+| GET | `/api/bridges` | Admin | | Slack bridges with `status` and `error`. |
+| POST | `/api/bridges` | Admin | `{ chatId, channel, botToken, appToken }` | Stores both tokens in the vault and starts the Slack bridge. Returns `{ id, started, error? }`. |
 | PATCH | `/api/bridges/:id` | Admin | `{ enabled }` | |
 | DELETE | `/api/bridges/:id` | Admin | | |
+| GET | `/api/telegram/bots` | Any | | Connected Telegram bots with live `status` (`connecting`, `connected`, `rejected`, `unreachable`, `stopped`), `error`, and `links` filtered to chats you can see. Never returns bot tokens. |
+| POST | `/api/telegram/bots` | Builder | `{ token }` | Validates the BotFather token with `getMe`, stores it encrypted in the vault, and starts long polling. At most 3 bots per workspace. |
+| DELETE | `/api/telegram/bots/:id` | Builder | | Stops polling, removes all linked chats for this bot and deletes its token from the vault. |
+| POST | `/api/telegram/bots/:id/link-code` | Builder (chat member) | `{ chatId }` | Generates a single-use 15-minute `/link <code>` command to link a Telegram chat to `chatId`. At most 20 linked chats per bot. |
+| GET | `/api/telegram/link-codes/:code` | Builder (chat member) | | Returns `{ code, botId, chatId, used, expired, bridgeId, expiresAt }`. |
+| DELETE | `/api/telegram/links/:id` | Builder (chat member) | | Unlinks a linked Telegram chat. |
+
+## Agent mailbox
+
+| Method | Path | Role | Body or query | Notes |
+|---|---|---|---|---|
+| GET | `/api/agents/:id/mailbox` | Chat member or Builder | | Returns `{ mailbox, policies }` for that agent (`mailbox` is `null` if none or if a member cannot see the delivery chat). Includes `receivedToday`, `sentToday` and `lastErrorAdvice` (plain-language summary and fix when `lastError` is set). Never returns the password, only `hasPassword`. |
+| PUT | `/api/agents/:id/mailbox` | Builder (chat member) | `{ chatId, address, username?, password?, imapHost, imapPort, imapSecure?, smtpHost, smtpPort, smtpSecure?, folder?, mode?, allowFrom?, markRead?, allowNewEmail?, allowPrivateNet?, allowInsecure?, instruction?, filterFrom?, filterSubject? }` | Connects or updates the agent's mailbox (max 5 per workspace; agent must be in `chatId`). Refuses loopback, private and link-local hosts unless self-hosted with `allowPrivateNet: true`. |
+| POST | `/api/agents/:id/mailbox/test` | Builder | same connection fields plus optional `provider` (`"gmail" \| "outlook" \| "fastmail" \| "icloud" \| "yahoo" \| "other"`), or empty to test saved mailbox | Checks IMAP login and SMTP login and returns `{ ok, imap: { ok, detail, advice? }, smtp: { ok, detail, advice? } }`. When either check fails, `advice` gives a provider-specific `{ code, summary, fix }`. |
+| POST | `/api/agents/:id/mailbox/pause` | Builder (chat member) | | Pauses mailbox polling/IDLE. |
+| POST | `/api/agents/:id/mailbox/resume` | Builder (chat member) | | Resumes mailbox polling/IDLE, resets failure streak and marks chat pause notices resumed. |
+| PUT | `/api/agents/:id/mailbox/policies` | Builder (chat member) | `{ policies: { "<tool>": "allow" \| "ask" \| "block" } }` | Sets sending/reading policies for `email_reply`, `email_send`, `email_list` and `email_get`. |
+| DELETE | `/api/agents/:id/mailbox` | Builder (chat member) | | Stops the mailbox and removes its config, messages and policies. |
 
 ## Workspace data and hosting
 
@@ -222,27 +293,59 @@ Every agent session receives these built-in CircleChat tools over `/mcp/:token` 
 | `chat_history` | `{ limit?, around? }` | Up to 100 recent messages in the current chat, or messages around a message id in a chat the agent is a member of. |
 | `chat_search` | `{ query, scope?: "this" \| "mine", from?, to?, author?, limit? }` | Multi-word case-insensitive search (up to 20 hits, default 8) over text, plan and hand-off summaries in the current chat or all chats the agent belongs to. Never returns messages from chats the agent is not in. |
 | `chat_post` | `{ text }` | Posts an interim progress update to the chat. |
+| `chat_attach` | `{ path, caption? }` | Sends a regular file or image from inside the agent's home or work folder (including `~/...`) to this chat as an interim attachment message. |
 | `list_agents` | `{}` | Lists agents in the current chat. |
 | `handoff` | `{ agent, message }` | Hands work to another agent (up to 5 hops). |
 | `remember` | `{ text, scope? }` | Saves a team, chat or agent memory. |
 | `recall` | `{ query? }` | Searches memories visible to the agent in this chat. |
 | `propose_plan` | `{ title, steps }` | Posts a plan checklist and creates tasks. |
-| `task_create` | `{ title, assignee? }` | Creates a task in the current chat. |
-| `task_update` | `{ id, status }` | Updates a task's status. |
+| `task_create` | `{ title, assignee?, description?, priority? }` | Creates a task in the current chat. |
+| `task_get` | `{ taskId }` | Reads a task's details, description, priority and comments (in chats the agent belongs to). |
+| `task_update` | `{ id, status?, title?, description?, priority? }` | Updates a task's status, title, description or priority. |
+| `task_comment` | `{ taskId, body }` | Adds a Markdown comment to a task in a chat the agent belongs to. |
+| `schedule_create` | `{ name, prompt, cron?, at?, watch?, tz?, until? }` | Creates a repeating schedule (`cron`, 5 numeric fields, weekday/month names or macros; min 5 min), one-off reminder (`at`, ISO date-time or natural forms like `"tomorrow 15:30"`, `"15:30"`, `"9am"`, `"in 30 minutes"`), or page change watch (`watch`). Defaults to the requester's time zone and normalizes common zone aliases. Follows autonomy (`ask` asks first). |
+| `schedule_list` | `{}` | Lists schedules and page watches in the current chat with their id, schedule, next run and state. |
+| `schedule_update` | `{ id, name?, prompt?, cron?, at?, watch?, tz?, until?, enabled? }` | Updates, pauses or resumes a schedule or page watch this agent created in the current chat. Follows autonomy (`ask` asks first). |
+| `schedule_delete` | `{ id }` | Deletes a schedule or page watch this agent created in the current chat. Follows autonomy (`ask` asks first). |
+| `page_create` | `{ title, body, icon?, scope? }` | Creates a living page, posts a page card in the current chat, and returns the page id and `/pages/<id>` link. |
+| `page_update` | `{ pageId, body?, title?, note? }` | Replaces a page's body and/or title, saves a new version and posts an update card. |
+| `page_append` | `{ pageId, text }` | Appends Markdown text to a page the agent can see. |
+| `page_replace_section` | `{ pageId, heading, text }` | Replaces a section from that Markdown heading to the next heading of the same or higher level. Errors if missing or duplicated. |
+| `page_get` | `{ pageId }` | Reads a page's full body, metadata and comments (chats the agent is in plus workspace pages). |
+| `page_list` | `{ query? }` | Lists active pages visible to the agent. |
+| `page_comment` | `{ pageId, body }` | Adds a comment to a page the agent can see. |
+| `email_list` | `{ query?, limit? }` | Agent mailbox tool (in the mailbox's delivery chat, default Allow): lists delivered emails. |
+| `email_get` | `{ emailId }` | Agent mailbox tool (default Allow): reads a delivered email (wrapped as untrusted data). |
+| `email_reply` | `{ emailId, body, attach? }` | Agent mailbox tool (default Ask): replies in-thread strictly to the original sender with `In-Reply-To`/`References`. |
+| `email_send` | `{ to, subject, body, attach? }` | Agent mailbox tool (default Ask): sends a new email (up to 5 recipients) only when "Allow new emails" is enabled on the mailbox. |
+| `browser_open` | `{ url, newTab? }` | Opens a public `http:` or `https:` URL in the agent's browser. |
+| `browser_back`, `browser_reload`, `browser_tabs`, `browser_switch_tab`, `browser_close_tab` | `{ tab? }` | Navigation and tab management (up to 10 tabs). |
+| `browser_read` | `{ mode?: "outline" \| "text" }` | Reads the page as numbered refs (`e1`, `e2`, ...) or plain text, wrapped as untrusted data. Password and vault-filled values are never returned. |
+| `browser_click`, `browser_type`, `browser_select`, `browser_press`, `browser_scroll`, `browser_hover`, `browser_wait` | `{ ref?, text?, value?, key?, direction?, amount?, for?, seconds?, submit? }` | Page interaction tools. Clicking/typing/selecting/pressing follow autonomy (`ask` asks first; `act`/`auto` run freely). Password text is never logged. |
+| `browser_upload` | `{ ref, path }` | Uploads a file from the agent's own home folder (no symlinks, max 50 MB). Asks a person by default. |
+| `browser_screenshot` | `{ fullPage?, toChat? }` | Saves a PNG to the agent's home and optionally attaches it to the chat. Refuses if a vault-filled password is revealed as plain text. |
+| `browser_ask_person` | `{ reason }` | Posts a card in chat with an Open browser button and waits until a person gives control back (up to 10 minutes). |
+| `login_list` | `{}` | Lists saved website logins shared with this agent (names, hosts, usernames, `hasTotp`; never secrets). |
+| `browser_fill_login` | `{ loginId, submit? }` | Fills username and password straight from the vault on matching `https:` host or subdomain (handles two-step forms). Asks a person on first use per agent and login. |
+| `browser_fill_code` | `{ loginId }` | Fills the current RFC 6238 2FA code straight into the focused or detected OTP field on matching `https:` host or subdomain. Never returns the code. |
 
 ## Websocket
 
-Connect to `/ws` with the session cookie, `?token=<session token or API key>`, or `Authorization: Bearer <token>`. The server sends `{ "type": "hello" }` and then JSON events, only for chats you can see. It pings every 25 seconds.
+Connect to `/ws` with the session cookie, `?token=<session token or API key>`, or `Authorization: Bearer <token>`. The server sends `{ "type": "hello" }` and then JSON events, only for chats you can see. It pings every 25 seconds. Browser clients may send `{ "type": "presence", "visible": true | false }` so Web Push alerts pause while a CircleChat tab is visible.
+
+For live browser viewing and human control, connect to `/ws/browser/:agentId` (optional `?mode=panel|thumb`, default `panel`) using the same authentication (allowed for builders and up, or members of the chat the agent is currently working in). The server sends JSON `{ "type": "status", "status": ... }`, `{ "type": "actions", "actions": [...] }`, `{ "type": "action", "action": ... }` (plain-English tool action events with viewport coordinates; typed text is strictly omitted for password and vault-filled fields) and raw binary JPEG screencast frames (~15 fps adaptive JPEG in `panel` mode, ~2 fps compact in `thumb` mode, dropping frames for slow viewers), and accepts `{ "type": "mode", "mode": "panel" | "thumb" }`, `{ "type": "take_control" }`, `{ "type": "release_control" }` and `{ "type": "input", "event": ... }`.
 
 | Event `type` | Fields |
 |---|---|
 | `message` | `chatId`, `message` |
-| `message_updated` | `chatId`, `message` (for example an approval card or a plan card that changed) |
+| `message_updated` | `chatId`, `message` (for example an approval card, plan card or browser help card that changed) |
 | `reaction` | `chatId`, `messageId`, `emoji`, `userId`, `added`, `reactions` (`[{ emoji, count, names }]`) |
 | `chat` | `chat` (created, renamed or members changed) |
 | `typing` | `chatId`, `agentId`, `on` |
 | `agent_status` | `agentId`, `status` |
 | `agent_activity` | `agentId`, `chatId`, `entry`, `append?` |
+| `browser_status` | `agentId`, `chatId?`, `status` (includes `currentAction` and `needsPerson`) |
+| `browser_action` | `agentId`, `chatId?`, `action` (`id`, `ts`, `kind`, `text`, `label?`, `rect?`, `preview?`, `masked?`, `host?`; never includes typed text for masked fields) |
 | `approval` | `approval` |
 | `task` | `chatId`, `task` |
 | `task_comment` | `chatId`, `taskId`, `comment?`, `commentId?`, `deleted?` |
@@ -250,3 +353,7 @@ Connect to `/ws` with the session cookie, `?token=<session token or API key>`, o
 | `delivery` | `delivery` |
 | `trigger` | `chatId`, `trigger` (created, updated, paused, resumed or ended) |
 | `trigger_deleted` | `chatId`, `triggerId` |
+| `page` | `chatId`, `scope`, `page?`, `pageId?`, `deleted?` |
+| `page_comment` | `chatId`, `scope`, `pageId`, `comment?`, `commentId?`, `deleted?` |
+| `telegram_link` | `chatId`, `botId`, `code?`, `link?`, `removedBridgeId?` |
+| `mailbox` | `chatId`, `agentId`, `mailbox` (connected, updated, paused, resumed or removed) |

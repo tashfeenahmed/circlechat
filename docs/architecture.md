@@ -62,6 +62,7 @@ flowchart LR
 | HTTP server | `server/src/server.ts` | Routes `/mcp/*` to the gateway, `/hooks/*` to triggers, `/api/*` and `/sso` to the API, `/ws` to the websocket, everything else to the built web app. Also the narrow agent listener. |
 | API | `server/src/api.ts` | The JSON API used by the web and desktop apps. Auth, roles, validation. See [HTTP API](api.md). |
 | Services | `server/src/services.ts` | Chats, messages, routing, deliveries, approvals, memory, tasks, usage and budgets. Pure data and events. |
+| Pages | `server/src/pages.ts` | Living Markdown documents and dashboards, version history, comments, section replacement and sharing. |
 | Event bus | `server/src/bus.ts` | In-process events. The websocket forwards them to browsers, filtered per user. |
 | Agent runtime | `server/src/agents/runtime.ts` | One supervisor per agent: process lifecycle, sessions, the turn loop, permission requests. |
 | ACP client | `server/src/agents/acp.ts` | A minimal Agent Client Protocol v1 client: newline-delimited JSON-RPC 2.0 over the process's stdio. |
@@ -169,6 +170,9 @@ SQLite through `node:sqlite`, one file in WAL mode with foreign keys on and a 5-
 | `tool_calls` | The tool log, with `prev_hash` and `hash`. |
 | `memories` | Long-term notes with scope `team`, `chat` or `agent`. Forgotten notes keep a timestamp. |
 | `tasks` | Tasks, with their plan id and status. |
+| `pages` | Living Markdown pages and dashboards, scope (`chat` or `workspace`), version counter, archive and share token hash. |
+| `page_versions` | Up to 100 saved versions per page, with author, note and timestamp. |
+| `page_comments` | Comments on pages, with optional resolved timestamp. |
 | `secrets` | Vault entries: name, IV, auth tag, ciphertext. |
 | `connections` | Connected apps: kind (`github` or `http`), identity, owner, config, secret id. |
 | `mcp_servers` | MCP servers: transport, URL or command, secret ids, the reviewed tool list. |

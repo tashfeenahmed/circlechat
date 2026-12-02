@@ -7,15 +7,19 @@ import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 import puppeteer, { type Browser, type Page } from "puppeteer-core";
 import { startApp, Client, waitFor, type Harness } from "../test/helpers.ts";
+import { setMailTransportForTests, type SentMail } from "../server/src/mail.ts";
+import { setPushSenderForTests } from "../server/src/push.ts";
+import { FakeBrowserBackend } from "../server/src/browser/fake.ts";
 
 const CHROME = process.env.CHROME_PATH ?? "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome";
+const fakeBrowser = new FakeBrowserBackend();
 let h: Harness, browser: Browser, page: Page, api: Client;
 
 const text = (p: Page) => p.evaluate(() => document.body.innerText);
 const waitText = (p: Page, re: RegExp, what: string, ms = 20_000) => waitFor(async () => re.test(await text(p)), what, ms, 150);
 
 before(async () => {
-  h = await startApp({ approvalTtlMs: 60_000 });
+  h = await startApp({ approvalTtlMs: 60_000, browserBackend: fakeBrowser });
   browser = await puppeteer.launch({ executablePath: CHROME, headless: true, args: ["--no-sandbox", "--window-size=1440,960"] });
   page = await browser.newPage();
   await page.setViewport({ width: 1440, height: 960 });
@@ -419,6 +423,156 @@ test("reactions toggle from the message actions row and update chips live", asyn
   await waitFor(async () => (await page.$$(".m:not(.me) .rx-chip")).length === 0, "reaction removed");
 });
 
+test("floating message actions pill never shifts layout on hover and flips cleanly near edges", async () => {
+  const pip = (await api.get("/api/agents")).json.agents.find((a: any) => a.handle === "pip");
+  const chat = (await api.post("/api/chats", { name: "Dense Actions Room", agents: [pip.id] })).json.chat;
+  const me = (await api.get("/api/me")).json.user;
+  const { id } = await import("../server/src/crypto.ts");
+  const baseTs = Date.now() - 12 * 60_000;
+  // Seed a dense thread of 14 alternating messages so the thread scrolls and tests top, middle and bottom bubbles.
+  for (let i = 0; i < 14; i++) {
+    const isMe = i % 2 === 1;
+    h.app.db
+      .prepare("INSERT INTO messages(id, chat_id, author_type, author_id, kind, body, meta, ts) VALUES(?,?,?,?, 'text', ?, '{}', ?)")
+      .run(
+        id("m_"),
+        chat.id,
+        isMe ? "user" : "agent",
+        isMe ? me.id : pip.id,
+        isMe
+          ? `Own message number ${i + 1} with enough width for the left-aligned floating pill.`
+          : `Agent reply number ${i + 1} with detailed notes for Tuesday's launch checklist and review.`,
+        baseTs + i * 30_000,
+      );
+  }
+
+  const ctx = await browser.createBrowserContext();
+  const p = await ctx.newPage();
+  await p.setViewport({ width: 1440, height: 760 });
+  await p.setCookie({ name: "cc_session", value: api.cookie.split("=")[1], url: h.url });
+  try {
+    await p.goto(`${h.url}/chats/${chat.id}`, { waitUntil: "networkidle0" });
+    await waitText(p, /Agent reply number 14|Own message number 14/, "dense thread rendered");
+
+    const rectOf = (idx: number) =>
+      p.evaluate((i) => {
+        const el = document.querySelectorAll(".thread .m")[i];
+        const r = el.getBoundingClientRect();
+        return { top: r.top, bottom: r.bottom, left: r.left, right: r.right, width: r.width, height: r.height };
+      }, idx);
+
+    // 1. Hover a middle agent message: bounding rect of hovered message and next message do not move at all.
+    const midIdx = 10;
+    const beforeMid = await rectOf(midIdx);
+    const beforeNext = await rectOf(midIdx + 1);
+    const midBub = (await p.$$(".thread .m .bub"))[midIdx];
+    await midBub.hover();
+    await waitFor(
+      () =>
+        p.evaluate((i) => {
+          const pill = document.querySelectorAll(".thread .m")[i].querySelector(".msg-actions") as HTMLElement;
+          return getComputedStyle(pill).opacity === "1";
+        }, midIdx),
+      "pill visible on hover",
+    );
+    const afterMid = await rectOf(midIdx);
+    const afterNext = await rectOf(midIdx + 1);
+    assert.deepEqual(afterMid, beforeMid, "hovered message bounding rect unchanged");
+    assert.deepEqual(afterNext, beforeNext, "next message bounding rect unchanged");
+
+    // Verify pill sits at top-right corner overlapping bubble top edge by ~half its height, with no border line
+    const midGeom = await p.evaluate((i) => {
+      const m = document.querySelectorAll(".thread .m")[i];
+      const bub = m.querySelector(".bub")!.getBoundingClientRect();
+      const pill = m.querySelector(".msg-actions")!.getBoundingClientRect();
+      const cs = getComputedStyle(m.querySelector(".msg-actions")!);
+      return { bubTop: bub.top, bubRight: bub.right, pillTop: pill.top, pillBottom: pill.bottom, pillRight: pill.right, pillH: pill.height, borderW: cs.borderTopWidth };
+    }, midIdx);
+    assert.equal(midGeom.borderW, "0px", "floating pill has no border line");
+    assert.ok(midGeom.pillTop < midGeom.bubTop && midGeom.pillBottom > midGeom.bubTop, "pill straddles bubble top edge");
+    assert.ok(Math.abs(midGeom.pillRight - (midGeom.bubRight - 8)) <= 4, "pill sits at top-right of agent bubble");
+
+    // 2. Hover the last message at the bottom of the scroll area (own right-aligned message): zero shift + flips left.
+    const lastIdx = 13;
+    const beforeLast = await rectOf(lastIdx);
+    const lastBub = (await p.$$(".thread .m .bub"))[lastIdx];
+    await lastBub.hover();
+    await waitFor(
+      () =>
+        p.evaluate((i) => {
+          const pill = document.querySelectorAll(".thread .m")[i].querySelector(".msg-actions") as HTMLElement;
+          return getComputedStyle(pill).opacity === "1";
+        }, lastIdx),
+      "last message pill visible",
+    );
+    const afterLast = await rectOf(lastIdx);
+    assert.deepEqual(afterLast, beforeLast, "last message bounding rect unchanged on hover");
+    const lastGeom = await p.evaluate((i) => {
+      const m = document.querySelectorAll(".thread .m")[i];
+      const bub = m.querySelector(".bub")!.getBoundingClientRect();
+      const pill = m.querySelector(".msg-actions")!.getBoundingClientRect();
+      const hasReadAloud = Boolean(m.querySelector('button[aria-label="Read aloud"]'));
+      return { bubLeft: bub.left, pillLeft: pill.left, hasReadAloud };
+    }, lastIdx);
+    assert.ok(Math.abs(lastGeom.pillLeft - (lastGeom.bubLeft + 8)) <= 4, "own message pill flips to top-left corner");
+    assert.equal(lastGeom.hasReadAloud, false, "Read aloud absent on user's own message");
+
+    // 3. Scroll a message right under the header -> pill flips below so it is never clipped.
+    await p.evaluate(() => {
+      const thread = document.querySelector(".thread") as HTMLElement;
+      const firstBub = document.querySelectorAll(".thread .m .bub")[0] as HTMLElement;
+      const delta = firstBub.getBoundingClientRect().top - thread.getBoundingClientRect().top - 4;
+      thread.scrollTop = Math.max(0, thread.scrollTop + delta);
+    });
+    const firstBub = (await p.$$(".thread .m .bub"))[0];
+    await firstBub.hover();
+    await waitFor(
+      () =>
+        p.evaluate(() => {
+          const pill = document.querySelectorAll(".thread .m")[0].querySelector(".msg-actions")!;
+          return pill.classList.contains("flip-below");
+        }),
+      "pill flips below when bubble is right under header",
+    );
+    const clippedTop = await p.evaluate(() => {
+      const t = document.querySelector(".thread")!.getBoundingClientRect();
+      const pill = document.querySelectorAll(".thread .m")[0].querySelector(".msg-actions")!.getBoundingClientRect();
+      return pill.top < t.top;
+    });
+    assert.equal(clippedTop, false, "flipped pill is not clipped by thread header");
+
+    // 4. Phone layout: compact 3 emojis + smiley, 40px touch targets, backdrop tap & scroll close it.
+    const pPhone = await ctx.newPage();
+    await pPhone.setViewport({ width: 390, height: 844, isMobile: true, hasTouch: true });
+    await pPhone.goto(`${h.url}/chats/${chat.id}`, { waitUntil: "networkidle0" });
+    await waitText(pPhone, /Agent reply number 14|Own message number 14/, "phone dense thread rendered");
+    await pPhone.evaluate(() => {
+      const thread = document.querySelector(".thread") as HTMLElement;
+      thread.scrollTop = thread.scrollHeight;
+    });
+    const moreBtns = await pPhone.$$(".thread .m:not(.me) .msg-more");
+    await moreBtns[moreBtns.length - 1].click();
+    await pPhone.waitForSelector(".msg-actions-backdrop");
+    const phoneActions = await pPhone.evaluate(() => {
+      const open = document.querySelector(".m.actions-open .msg-actions")!;
+      const smile = open.querySelector('button[aria-label="More reactions"]');
+      const act = open.querySelector(".msg-act")!.getBoundingClientRect();
+      return { hasSmile: Boolean(smile), w: Math.round(act.width), h: Math.round(act.height) };
+    });
+    assert.equal(phoneActions.hasSmile, true, "compact emojis collapse to 3 + smiley on phone");
+    assert.ok(phoneActions.w >= 40 && phoneActions.h >= 40, "phone action buttons are >= 40px");
+    // Scrolling closes the floating pill on phone
+    await pPhone.evaluate(() => {
+      const thread = document.querySelector(".thread") as HTMLElement;
+      thread.scrollTop = Math.max(0, thread.scrollTop - 120);
+      thread.dispatchEvent(new Event("scroll"));
+    });
+    await waitFor(async () => !(await pPhone.$(".msg-actions-backdrop")), "scrolling closes open actions pill");
+  } finally {
+    await ctx.close();
+  }
+});
+
 test("pin chats and mark as unread from the chat row menu", async () => {
   const c1 = (await api.post("/api/chats", { name: "Pin Target", agents: [] })).json.chat;
   const c2 = (await api.post("/api/chats", { name: "Other Active", agents: [] })).json.chat;
@@ -713,4 +867,1914 @@ test("Tasks board and task detail panel: priority, description and comments", as
   await page.keyboard.press("Enter");
   await waitText(page, /Starting on this now\./, "new task comment");
   await waitText(page, /Open chat/, "Open chat link");
+});
+
+test("outgoing email settings, email invites, password reset and forgot password flow", async () => {
+  const sent: SentMail[] = [];
+  setMailTransportForTests((m) => {
+    sent.push(m);
+  });
+  try {
+    // 1. Configure SMTP in Settings > Email and send a test email
+    await page.goto(`${h.url}/settings/email`, { waitUntil: "networkidle0" });
+    await waitText(page, /Used to send password reset links and team invites/, "email settings screen");
+    await page.type("#mail-host", "smtp.lumen.test");
+    await page.type("#mail-user", "mailer");
+    await page.type("#mail-pass", "smtp-e2e-secret");
+    await page.type("#mail-from-name", "Lumen");
+    await page.type("#mail-from-email", "noreply@lumen.test");
+    const [saveBtn] = await page.$$("xpath/.//button[normalize-space(.)='Save']");
+    await saveBtn.click();
+    await waitText(page, /Connected[\s\S]*Saved/, "saved email settings");
+    const [testBtn] = await page.$$("xpath/.//button[contains(., 'Send a test email')]");
+    await testBtn.click();
+    await waitText(page, /Test email sent to tash@lumen\.test\./, "test email sent message");
+    assert.equal(sent.length, 1);
+
+    // 2. Email invite from People
+    await page.goto(`${h.url}/people`, { waitUntil: "networkidle0" });
+    const [invBtn] = await page.$$("xpath/.//button[normalize-space(.)='Invite']");
+    await invBtn.click();
+    await page.waitForSelector("#inv-email");
+    assert.equal(await page.$("#inv-send"), null, "checkbox hidden until email is typed");
+    await page.type("#inv-name", "Nora");
+    await page.type("#inv-email", "nora@lumen.test");
+    const sendCheck = await page.waitForSelector("#inv-send");
+    await sendCheck!.click();
+    const [sendCreate] = await page.$$("xpath/.//button[contains(., 'Create and send')]");
+    await sendCreate.click();
+    await waitText(page, /Sent to nora@lumen\.test\./, "sent notice in invite modal");
+    const [doneBtn] = await page.$$("xpath/.//button[normalize-space(.)='Done']");
+    await doneBtn.click();
+    await waitText(page, /Nora \(nora@lumen\.test\)[\s\S]*Emailed/, "emailed mark in pending invites");
+
+    // 3. Create reset link for Sam from People menu and use it in a signed-out context
+    const samMenu = await page.waitForSelector('button[aria-label="Actions for Sam"]');
+    await samMenu!.click();
+    const [resetItem] = await page.$$("xpath/.//div[@role='menu']//button[contains(., 'Create reset link')]");
+    assert.ok(resetItem, "Create reset link menu item");
+    await resetItem.click();
+    const resetLinkInput = await page.waitForSelector('input[aria-label="Password reset link"]');
+    const resetUrl = await page.evaluate((el) => (el as HTMLInputElement).value, resetLinkInput);
+    assert.ok(resetUrl.includes("/reset/"), resetUrl);
+    await waitText(page, /Works once, ends in 24 hours\./, "reset link expiry note");
+
+    // 4. Use reset link + forgot password + dead link in fresh signed-out browser context
+    const ctx = await browser.createBrowserContext();
+    const guest = await ctx.newPage();
+    try {
+      // Forgot password on sign-in page
+      await guest.goto(h.url, { waitUntil: "networkidle0" });
+      const [forgotBtn] = await guest.$$("xpath/.//button[contains(., 'Forgot password?')]");
+      assert.ok(forgotBtn, "Forgot password button");
+      await forgotBtn.click();
+      await guest.waitForSelector("#forgot-em");
+      await guest.type("#forgot-em", "nobody@lumen.test");
+      const [sendResetBtn] = await guest.$$("xpath/.//button[contains(., 'Send reset link')]");
+      await sendResetBtn.click();
+      await waitText(guest, /If that email has an account, a reset link is on its way\./, "forgot password confirmation");
+
+      // Dead reset link
+      await guest.goto(`${h.url}/reset/not-a-valid-token`, { waitUntil: "networkidle0" });
+      await waitText(guest, /This reset link can't be used\./, "dead reset link screen");
+
+      // Valid reset link sets new password and signs Sam in
+      await guest.goto(resetUrl, { waitUntil: "networkidle0" });
+      await waitText(guest, /Set a new password for Sam/, "reset page heading");
+      await guest.type("#rst-pw", "sam-brand-new-pass");
+      const [rstSave] = await guest.$$("xpath/.//button[normalize-space(.)='Save']");
+      await rstSave.click();
+      await waitText(guest, /Chats/, "signed in after reset");
+    } finally {
+      await ctx.close();
+    }
+
+    const html = await page.content();
+    assert.ok(!html.includes("—") && !html.includes("–"), "no em or en dashes in access UI");
+  } finally {
+    setMailTransportForTests(null);
+  }
+});
+
+test("push notifications settings row renders and turning it on subscribes the device", async () => {
+  setPushSenderForTests(async () => {});
+  try {
+    await browser.defaultBrowserContext().overridePermissions(h.url, ["notifications"]);
+    await page.goto(`${h.url}/settings/server`, { waitUntil: "networkidle0" });
+    await waitText(page, /Phone and desktop alerts/, "push alerts row in Settings");
+
+    // Headless Chrome cannot talk to FCM/push service, so stub PushManager.subscribe in the page.
+    await page.evaluate(() => {
+      const fakeSub = {
+        endpoint: "https://push.lumen.test/e2e-sub-1",
+        toJSON: () => ({
+          endpoint: "https://push.lumen.test/e2e-sub-1",
+          keys: {
+            p256dh: "BEl62iUYgUivxIkv69yViEuiBIa-Ib9-SkvMeAtA3LFgDzkrxZJjSgSnfckjBJuBkr3qBUYIHBQFLXYp5Nksh8U",
+            auth: "tBHItJI5svbpez7KI4CCXg",
+          },
+        }),
+        getKey: () => null,
+        unsubscribe: async () => true,
+      };
+      if (typeof PushManager !== "undefined") {
+        (PushManager.prototype as any).subscribe = async () => fakeSub;
+        (PushManager.prototype as any).getSubscription = async () => null;
+      }
+    });
+
+    const toggle = await page.waitForSelector('button[aria-label="On this device"]');
+    await toggle!.click();
+    await waitText(page, /Your devices[\s\S]*Send a test[\s\S]*Remove/, "subscribed device listed in Settings");
+
+    const devs = (await api.get("/api/push")).json.devices;
+    assert.equal(devs.length, 1, "server stored push subscription");
+  } finally {
+    setPushSenderForTests(null);
+  }
+});
+
+test("Files library: Drive layout, filters, sorting, list/grid views, preview pane, keyboard, lightbox and chat info shortcut", async () => {
+  // Also attach a CSV file to Files Room so we can verify text preview and Spreadsheets bucket
+  const filesChat = (await api.get("/api/chats")).json.chats.find((c: any) => c.name === "Files Room");
+  const csvRes = await fetch(`${h.url}/api/chats/${filesChat.id}/files`, {
+    method: "POST",
+    headers: { cookie: api.cookie, origin: h.url, "content-type": "text/csv", "x-file-name": encodeURIComponent("weekly-signups.csv") },
+    body: "day,signups\nMon,42\nTue,58\n",
+  });
+  const csvFile = (await csvRes.json()).file;
+  await api.post(`/api/chats/${filesChat.id}/messages`, { body: "Weekly CSV export", files: [csvFile.id] });
+
+  // Navigate to Files from the side rail
+  const navFiles = await page.waitForSelector('aside.rail a[aria-label="Files"]');
+  await navFiles!.click();
+  await page.waitForSelector(".files-shell", { timeout: 5000 });
+  await waitFor(async () => {
+    const t = await text(page);
+    return t.includes("Suggested") && t.includes("launch-chart.png") && t.includes("q4-summary.pdf") && t.includes("weekly-signups.csv");
+  }, "files listed on Files screen");
+
+  // Default desktop view is List (table) with sortable headers and left quick views
+  assert.ok(await page.$("table.files-table"), "default desktop view is list table");
+  assert.ok(await page.$(".files-nav"), "left sidebar visible on desktop");
+
+  // Single click on CSV row selects it and opens the right details pane with plain text preview
+  const [csvRow] = await page.$$("xpath/.//tr[contains(@class,'files-tr') and contains(., 'weekly-signups.csv')]");
+  assert.ok(csvRow, "CSV row in table");
+  await csvRow.click();
+  await page.waitForSelector(".files-detail .files-preview-pre", { timeout: 5000 });
+  await waitText(page, /day,signups[\s\S]*Mon,42/, "CSV text preview rendered in details pane");
+  assert.ok(await page.$("tr.files-tr.on"), "selected row shaded");
+
+  // Escape closes details pane; keyboard ArrowDown moves selection and Enter re-opens pane
+  await page.keyboard.press("Escape");
+  await waitFor(async () => !(await page.$(".files-detail")), "details pane closed on Escape");
+  await page.evaluate(() => (document.activeElement as HTMLElement | null)?.blur());
+  await page.keyboard.press("ArrowDown");
+  await page.keyboard.press("Enter");
+  await page.waitForSelector(".files-detail", { timeout: 5000 });
+  await page.keyboard.press("Escape");
+  await waitFor(async () => !(await page.$(".files-detail")), "details pane closed again on Escape");
+
+  // Sort by Name column header (ascending then descending)
+  const [nameHeaderBtn] = await page.$$("xpath/.//table[contains(@class,'files-table')]//th//button[contains(., 'Name')]");
+  await nameHeaderBtn.click();
+  await waitFor(async () => {
+    const names = await page.$$eval("tbody tr.files-tr .files-name-cell span.ellip", (els) => els.map((e) => e.textContent?.trim() ?? ""));
+    return names.length >= 3 && names[0] === "launch-chart.png";
+  }, "sorted ascending by name");
+  await nameHeaderBtn.click();
+  await waitFor(async () => {
+    const names = await page.$$eval("tbody tr.files-tr .files-name-cell span.ellip", (els) => els.map((e) => e.textContent?.trim() ?? ""));
+    return names.length >= 3 && names[0] === "weekly-signups.csv";
+  }, "sorted descending by name");
+
+  // Switch to Grid view and verify it is remembered on reload, then switch back to List
+  await page.click('button[aria-label="Grid view"]');
+  await page.waitForSelector(".files-grid .files-card", { timeout: 5000 });
+  await page.reload({ waitUntil: "networkidle0" });
+  await page.waitForSelector(".files-grid .files-card", { timeout: 5000 });
+  await page.click('button[aria-label="List view"]');
+  await page.waitForSelector("table.files-table", { timeout: 5000 });
+
+  // Type dropdown filter -> Images hides PDF; double click opens lightbox
+  const [typeBtn] = await page.$$("xpath/.//button[contains(@class,'files-fchip-btn') and contains(., 'Type')]");
+  await typeBtn.click();
+  await page.waitForSelector(".files-popover", { timeout: 3000 });
+  const [imgOpt] = await page.$$("xpath/.//div[contains(@class,'files-popover')]//button[contains(., 'Images')]");
+  await imgOpt.click();
+  await waitFor(async () => !(await text(page)).includes("q4-summary.pdf"), "PDF hidden under Images filter");
+  await waitFor(async () => !(await page.$(".files-suggested")), "Suggested hidden when filter active");
+  const [imgRow] = await page.$$("xpath/.//tr[contains(@class,'files-tr') and contains(., 'launch-chart.png')]");
+  await imgRow.click({ count: 2 });
+  await page.waitForSelector(".lightbox .lightbox-img", { timeout: 5000 });
+  await page.keyboard.press("Escape");
+  await waitFor(async () => !(await page.$(".lightbox")), "lightbox closed on Escape");
+
+  // Type dropdown -> PDFs shows PDF and hides CSV
+  const [activeTypeBtn] = await page.$$("xpath/.//button[contains(@class,'files-fchip-btn') and contains(., 'Images')]");
+  await activeTypeBtn.click();
+  await page.waitForSelector(".files-popover", { timeout: 3000 });
+  const [pdfOpt] = await page.$$("xpath/.//div[contains(@class,'files-popover')]//button[contains(., 'PDFs')]");
+  await pdfOpt.click();
+  await waitText(page, /q4-summary\.pdf/, "PDF visible under PDFs filter");
+  await waitFor(async () => !(await text(page)).includes("weekly-signups.csv"), "CSV hidden under PDFs filter");
+
+  // Search with no results shows empty state, Clear filters restores files
+  const searchBox = (await page.waitForSelector('input[aria-label="Search files"]'))!;
+  await searchBox.type("zzzz-no-such-file");
+  await waitText(page, /No files found for "zzzz-no-such-file"/, "empty search state");
+  const [clearBtn] = await page.$$("xpath/.//div[contains(@class,'files-empty-wrap')]//button[contains(., 'Clear filters')]");
+  await clearBtn.click();
+  await waitFor(
+    async () => (await page.$$("xpath/.//tr[contains(@class,'files-tr') and contains(., 'q4-summary.pdf')]")).length > 0,
+    "files restored in table after clearing filters",
+  );
+
+  // Row more menu -> Open in chat jumps to the message and highlights it
+  const [moreBtn] = await page.$$("xpath/.//tr[contains(@class,'files-tr') and contains(., 'q4-summary.pdf')]//button[contains(@class,'files-row-more')]");
+  assert.ok(moreBtn, "more button on PDF row");
+  await moreBtn.click();
+  await page.waitForSelector(".row-menu", { timeout: 3000 });
+  const [openMenuItem] = await page.$$("xpath/.//div[contains(@class,'row-menu')]//button[contains(., 'Open in chat')]");
+  await openMenuItem.click();
+  await page.waitForSelector(".m.flash", { timeout: 5000 });
+
+  // Chat info panel has a Files row that opens Files filtered to that chat
+  await page.goto(`${h.url}/chats/${filesChat.id}?info=1`, { waitUntil: "networkidle0" });
+  const [infoFiles] = await page.$$("xpath/.//div[contains(@class,'drawer-p')]//div[contains(@class,'it') and contains(., 'Files')]");
+  assert.ok(infoFiles, "Files row in chat info panel");
+  await infoFiles.click();
+  await waitFor(async () => page.url().includes(`/files?chat=${filesChat.id}`), "navigated to chat-filtered Files");
+  await waitText(page, /q4-summary\.pdf/, "chat file shown in filtered view");
+  assert.ok(!(await page.content()).includes("—"), "no em dashes on Files screen");
+  assert.ok(!(await page.content()).includes("–"), "no en dashes on Files screen");
+});
+
+test("Watch for changes trigger: create in Settings, Check now, and chat watch card", async () => {
+  const { createServer } = await import("node:http");
+  const pip = (await api.get("/api/agents")).json.agents.find((a: any) => a.handle === "pip");
+  const chat = (await api.post("/api/chats", { name: "Watch Room", agents: [pip.id] })).json.chat;
+
+  let html = "<html><body><h1>Pricing</h1><p>Starter: 29 EUR</p></body></html>";
+  const srv = createServer((_req, res) => {
+    res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
+    res.end(html);
+  });
+  await new Promise<void>((r) => srv.listen(0, "127.0.0.1", r));
+  const addr = srv.address() as { port: number };
+  const origin = `http://127.0.0.1:${addr.port}`;
+  const watchUrl = `${origin}/pricing`;
+  const prevDeps = h.app.triggers.watchDeps;
+  h.app.triggers.watchDeps = { ...prevDeps, allowLoopbackOriginForTest: origin };
+  try {
+    // 1. Create a watch from Settings > Triggers using "When a page changes"
+    await page.goto(`${h.url}/settings/triggers`, { waitUntil: "networkidle0" });
+    const [newBtn] = await page.$$("xpath/.//button[contains(., 'New trigger')]");
+    await newBtn.click();
+    await page.waitForSelector(".modal");
+    const [watchSeg] = await page.$$("xpath/.//div[contains(@class,'modal')]//span[@role='radio' and contains(., 'When a page changes')]");
+    assert.ok(watchSeg, "When a page changes radio option");
+    await watchSeg.click();
+    await page.type('.modal input[placeholder="Pricing page"]', "Competitor pricing");
+    for (const sel of await page.$$(".modal select")) {
+      const opts = await sel.evaluate((el) => [...(el as HTMLSelectElement).options].map((o) => o.value));
+      if (opts.includes(chat.id)) {
+        await sel.select(chat.id);
+        await new Promise((r) => setTimeout(r, 150));
+      }
+    }
+    for (const sel of await page.$$(".modal select")) {
+      const opts = await sel.evaluate((el) => [...(el as HTMLSelectElement).options].map((o) => o.value));
+      if (opts.includes(pip.id)) await sel.select(pip.id);
+    }
+    await page.type('.modal input[aria-label="Web address"]', watchUrl);
+    await page.type(".modal textarea", "Tell me what changed in one short message");
+    const [createBtn] = await page.$$("xpath/.//div[contains(@class,'modal')]//button[contains(., 'Create')]");
+    await createBtn.click();
+    await waitText(page, /Competitor pricing[\s\S]*127\.0\.0\.1[\s\S]*Every hour/, "watch row in list");
+
+    // 2. Click Check now -> saves baseline ("No change"), then update page and Check now -> "Changed"
+    const [checkBtn] = await page.$$("xpath/.//button[contains(., 'Check now')]");
+    assert.ok(checkBtn, "Check now button");
+    await checkBtn.click();
+    await waitText(page, /No change/, "baseline check result");
+    html = "<html><body><h1>Pricing</h1><p>Starter: 39 EUR</p></body></html>";
+    await checkBtn.click();
+    await waitText(page, /Changed/, "changed check result");
+
+    // 3. Agent creates a watch in chat -> watch card shows host, Checks every hour, Pause/Resume
+    await page.goto(`${h.url}/chats/${chat.id}`, { waitUntil: "networkidle0" });
+    const box = (await page.waitForSelector('textarea[aria-label="Message"]'))!;
+    await box.type(`!tool schedule_create ${JSON.stringify({ name: "Status watch", prompt: "Alert on status change", watch: { url: watchUrl, every: "1h" } })}`);
+    await page.keyboard.press("Enter");
+    await waitText(page, /Status watch[\s\S]*127\.0\.0\.1[\s\S]*Checks every hour/, "watch card in chat");
+    const [pauseBtn] = await page.$$("xpath/.//div[contains(@class,'sched-card')]//button[contains(., 'Pause')]");
+    await pauseBtn.click();
+    await waitText(page, /Status watch[\s\S]*Paused/, "watch card paused live");
+    assert.ok(!(await page.content()).includes("—"), "no em dashes on watch card");
+    assert.ok(!(await page.content()).includes("–"), "no en dashes on watch card");
+  } finally {
+    h.app.triggers.watchDeps = prevDeps;
+    await new Promise<void>((r) => {
+      srv.closeAllConnections?.();
+      srv.close(() => r());
+    });
+  }
+});
+
+test("Pages: Notion-style in-place editor (heading shortcut, slash table & chart, grid edit, autosave, no-change, live agent append, history, comments, share)", async () => {
+  const pip = (await api.get("/api/agents")).json.agents.find((a: any) => a.handle === "pip");
+  const pagesChat = (await api.post("/api/chats", { name: "Pages Live Room", agents: [pip.id] })).json.chat;
+
+  await page.goto(`${h.url}/pages`, { waitUntil: "networkidle0" });
+  await waitText(page, /Pages[\s\S]*Ask an agent to make a page, or start one yourself/, "empty pages state");
+
+  // Create a new page via modal
+  const [newBtn] = await page.$$("xpath/.//button[contains(., 'New page')]");
+  assert.ok(newBtn, "New page button");
+  await newBtn.click();
+  await page.waitForSelector("#pg-new-title");
+  await page.type("#pg-new-title", "Weekly Sales E2E");
+  const [createBtn] = await page.$$("xpath/.//div[contains(@class,'modal')]//button[contains(., 'Create page')]");
+  await createBtn.click();
+
+  // In-place Notion-style editor opens lazily
+  const pm = await page.waitForSelector(".pg-prosemirror", { timeout: 10_000 });
+  assert.ok(pm, "ProseMirror editor mounted");
+  await pm.click();
+
+  // Type a heading using the `# ` Markdown shortcut
+  await page.keyboard.type("# Weekly overview");
+  await page.waitForSelector(".pg-prosemirror h1", { timeout: 5000 });
+  const h1Text = await page.$eval(".pg-prosemirror h1", (el) => el.textContent?.trim());
+  assert.equal(h1Text, "Weekly overview");
+
+  // Insert a table from the `/` slash menu
+  await page.keyboard.press("Enter");
+  await page.keyboard.type("/table");
+  await page.waitForSelector(".pg-slash-menu", { timeout: 5000 });
+  await page.keyboard.press("Enter");
+  await page.waitForSelector(".pg-prosemirror table", { timeout: 5000 });
+
+  // Move cursor below the table and insert a chart from the `/` menu
+  await page.keyboard.press("ArrowDown");
+  await page.keyboard.press("ArrowDown");
+  await page.keyboard.press("ArrowDown");
+  await page.keyboard.press("ArrowDown");
+  await page.keyboard.type("/chart");
+  await page.waitForSelector(".pg-slash-menu", { timeout: 5000 });
+  await page.keyboard.press("Enter");
+  await page.waitForSelector(".pg-node-chart .chart-card svg.chart-svg", { timeout: 5000 });
+
+  // Open the chart data form and edit a value in the grid
+  const [editDataBtn] = await page.$$("xpath/.//div[contains(@class,'pg-node-chart')]//button[contains(., 'Edit data')]");
+  assert.ok(editDataBtn, "Edit data button on chart");
+  await editDataBtn.click();
+  const monInput = await page.waitForSelector('.pg-chart-form input[aria-label="Revenue for Mon"]', { timeout: 5000 });
+  assert.ok(monInput, "Revenue for Mon grid input");
+  await monInput.click({ clickCount: 3 });
+  await monInput.type("4321");
+  const [chartDoneBtn] = await page.$$("xpath/.//div[contains(@class,'pg-chart-form')]//button[normalize-space(.)='Done']");
+  assert.ok(chartDoneBtn, "Chart form Done button");
+  await chartDoneBtn.click();
+
+  // Click Done to flush save and return to view mode
+  const [doneBtn] = await page.$$("xpath/.//div[contains(@class,'pg-toolbar')]//button[contains(., 'Done')]");
+  assert.ok(doneBtn, "Toolbar Done button");
+  await doneBtn.click();
+
+  // Page view renders heading, table and updated chart, and survives reload
+  await page.waitForSelector(".pg-doc-clickable .chart-card svg.chart-svg", { timeout: 5000 });
+  const pageUrl = page.url();
+  const pageIdMatch = /\/pages\/(pg_[^/?#]+)/.exec(pageUrl);
+  assert.ok(pageIdMatch, `expected /pages/pg_... url, got ${pageUrl}`);
+  const pageId = pageIdMatch[1];
+
+  await page.reload({ waitUntil: "networkidle0" });
+  await page.waitForSelector(".pg-doc-clickable .chart-card svg.chart-svg", { timeout: 5000 });
+  await waitText(page, /Weekly Sales E2E[\s\S]*Weekly overview[\s\S]*Weekly revenue/, "page survived reload");
+  const persistedPage = (await api.get(`/api/pages/${pageId}`)).json.page;
+  assert.ok(persistedPage.body.includes("4321"), "edited chart value persisted in Markdown");
+  assert.ok(persistedPage.body.includes("| "), "table persisted in Markdown");
+
+  // Opening and closing edit mode without changes produces NO new version
+  const versBefore = (await api.get(`/api/pages/${pageId}/versions`)).json.versions.length;
+  const [editBtn] = await page.$$("xpath/.//div[contains(@class,'pg-toolbar')]//button[contains(., 'Edit')]");
+  assert.ok(editBtn, "Edit button");
+  await editBtn.click();
+  await page.waitForSelector(".pg-prosemirror", { timeout: 5000 });
+  await new Promise((r) => setTimeout(r, 300));
+  const [doneBtn2] = await page.$$("xpath/.//div[contains(@class,'pg-toolbar')]//button[contains(., 'Done')]");
+  await doneBtn2.click();
+  await page.waitForSelector(".pg-doc-clickable", { timeout: 5000 });
+  const versAfter = (await api.get(`/api/pages/${pageId}/versions`)).json.versions.length;
+  assert.equal(versAfter, versBefore, "no-change open/close must not create a new version");
+
+  // Markdown toggle in page menu switches to plain Markdown editor and back
+  const [moreBtn] = await page.$$('button[aria-label="Page options"]');
+  assert.ok(moreBtn, "Page options menu button");
+  await moreBtn.click();
+  const [mdToggle] = await page.$$("xpath/.//div[contains(@class,'pg-dropdown')]//button[contains(., 'Markdown')]");
+  assert.ok(mdToggle, "Markdown toggle menu item");
+  await mdToggle.click();
+  await page.waitForSelector(".pg-textarea", { timeout: 5000 });
+  const mdText = await page.$eval(".pg-textarea", (el) => (el as HTMLTextAreaElement).value);
+  assert.ok(mdText.includes("4321"), "Markdown textarea contains edited chart value");
+  const [richBtn] = await page.$$("xpath/.//button[contains(., 'Rich editor')]");
+  assert.ok(richBtn, "Rich editor button");
+  await richBtn.click();
+  await page.waitForSelector(".pg-prosemirror", { timeout: 5000 });
+  const [doneBtn3] = await page.$$("xpath/.//div[contains(@class,'pg-toolbar')]//button[contains(., 'Done')]");
+  await doneBtn3.click();
+  await page.waitForSelector(".pg-doc-clickable", { timeout: 5000 });
+
+  // Agent page_append while a person has the page open updates the page live
+  await api.post(`/api/chats/${pagesChat.id}/messages`, {
+    body: `@pip\n!tool page_append ${JSON.stringify({ pageId, text: "## Agent Live Note\n\nAppended live by Pip." })}`,
+  });
+  await waitText(page, /Agent Live Note[\s\S]*Appended live by Pip\./, "agent page_append showed up live", 15_000);
+
+  // Open History and verify diff renders
+  const [histBtn] = await page.$$("xpath/.//button[contains(., 'History')]");
+  await histBtn.click();
+  await waitText(page, /History: Weekly Sales E2E[\s\S]*Version 2/, "history view");
+  await page.waitForSelector(".diff-box", { timeout: 5000 });
+  const [backBtn] = await page.$$("xpath/.//button[contains(., 'Back to page')]");
+  await backBtn.click();
+
+  // Open Comments panel, add a comment and resolve it
+  const [cmBtn] = await page.$$("xpath/.//button[contains(., 'Comments')]");
+  await cmBtn.click();
+  const cmBox = await page.waitForSelector('.pg-comments-panel textarea[aria-label="Add a comment"]');
+  await cmBox!.type("Numbers look solid.");
+  await page.keyboard.press("Enter");
+  await waitText(page, /Numbers look solid\./, "page comment added");
+  const [resolveBtn] = await page.$$("xpath/.//div[contains(@class,'pg-comment')]//button[contains(., 'Resolve')]");
+  await resolveBtn.click();
+  await waitText(page, /Resolved/, "comment resolved");
+
+  // Share dialog: create share link and open in a fresh signed-out browser context
+  const [shareBtn] = await page.$$("xpath/.//button[contains(., 'Share')]");
+  await shareBtn.click();
+  const [makeLinkBtn] = await page.$$("xpath/.//div[contains(@class,'modal')]//button[contains(., 'Create share link')]");
+  await makeLinkBtn.click();
+  const linkInput = await page.waitForSelector('input[aria-label="Public share link"]');
+  const shareUrl = await page.evaluate((el) => (el as HTMLInputElement).value, linkInput);
+  assert.ok(shareUrl.includes("/p/"), shareUrl);
+
+  const htmlNow = await page.content();
+  assert.ok(!htmlNow.includes("—"), "no em dashes on pages UI");
+  assert.ok(!htmlNow.includes("–"), "no en dashes on pages UI");
+
+  // Signed-out context: opens public page without calling /api/state
+  const ctx = await browser.createBrowserContext();
+  const guest = await ctx.newPage();
+  const guestApiCalls: string[] = [];
+  guest.on("request", (req) => {
+    const u = new URL(req.url());
+    if (u.pathname.startsWith("/api/")) guestApiCalls.push(u.pathname);
+  });
+  try {
+    await guest.goto(shareUrl, { waitUntil: "networkidle0" });
+    await guest.waitForSelector(".pub-shell .chart-card svg.chart-svg", { timeout: 10_000 });
+    await waitText(guest, /Weekly Sales E2E[\s\S]*Made with CircleChat/, "public page rendered");
+    const hasNoIndex = await guest.evaluate(() => !!document.querySelector('meta[name="robots"][content*="noindex"]'));
+    assert.equal(hasNoIndex, true, "public page has meta robots noindex");
+    assert.ok(!guestApiCalls.includes("/api/state"), `public page must not call /api/state (called: ${guestApiCalls.join(", ")})`);
+    assert.ok(!(await text(guest)).includes("Numbers look solid"), "comments never appear on public view");
+  } finally {
+    await ctx.close();
+  }
+});
+
+test("Pages: conflict bar offers Merge both on disjoint agent edit, and archived pages stay read-only", async () => {
+  const pip = (await api.get("/api/agents")).json.agents.find((a: any) => a.handle === "pip");
+  const room = (await api.post("/api/chats", { name: "Merge Room", agents: [pip.id] })).json.chat;
+  const pg = (
+    await api.post("/api/pages", {
+      title: "Merge Plan",
+      chatId: room.id,
+      scope: "chat",
+      body: "## Summary\n\nOriginal summary.\n\n## Metrics\n\nOriginal metrics.",
+    })
+  ).json.page;
+
+  await page.goto(`${h.url}/pages/${pg.id}?edit=1`, { waitUntil: "networkidle0" });
+  const pm = await page.waitForSelector(".pg-prosemirror", { timeout: 10_000 });
+  assert.ok(pm, "editor loaded");
+
+  // Edit the first section (Summary) locally without saving yet
+  const summaryP = await page.waitForSelector(".pg-prosemirror p");
+  await summaryP!.click();
+  await page.keyboard.type("Person edit. ");
+
+  // Meanwhile, agent appends a new section at the bottom
+  await api.post(`/api/chats/${room.id}/messages`, {
+    body: `@pip\n!tool page_append ${JSON.stringify({ pageId: pg.id, text: "## Agent Footer\n\nAdded by Pip." })}`,
+  });
+
+  // Conflict bar appears without overwriting local edit, and offers "Merge both"
+  await page.waitForSelector(".pg-conflict", { timeout: 15_000 });
+  await waitText(page, /changed this page while you were editing/, "conflict bar message");
+  const [mergeBtn] = await page.$$("xpath/.//div[contains(@class,'pg-conflict')]//button[contains(., 'Merge both')]");
+  assert.ok(mergeBtn, "Merge both button appears for disjoint edits");
+  await mergeBtn.click();
+
+  await page.waitForSelector(".pg-save-state.saved", { timeout: 10_000 });
+  await waitFor(async () => {
+    const latest = (await api.get(`/api/pages/${pg.id}`)).json.page;
+    return latest.body.includes("Person edit.") && latest.body.includes("Added by Pip.");
+  }, "merged content persisted", 10_000);
+
+  // Archive the page and verify it stays read-only even with ?edit=1
+  await api.patch(`/api/pages/${pg.id}`, { archived: true });
+  await page.goto(`${h.url}/pages/${pg.id}?edit=1`, { waitUntil: "networkidle0" });
+  await waitText(page, /Archived[\s\S]*Unarchive[\s\S]*Merge Plan/, "archived read-only page");
+  const hasEditor = await page.$(".pg-prosemirror");
+  assert.equal(hasEditor, null, "archived page must not mount editor");
+  const editBtns = await page.$$("xpath/.//div[contains(@class,'pg-toolbar')]//button[normalize-space(.)='Edit']");
+  assert.equal(editBtns.length, 0, "archived page must not show Edit button");
+});
+
+test("voice dictation shows in-place waveform row, inserts on Done, discards on Cancel, and hides mic when unsupported", async () => {
+  const pip = (await api.get("/api/agents")).json.agents.find((a: any) => a.handle === "pip");
+  const chat = (await api.post("/api/chats", { name: "Dictation Room", agents: [pip.id] })).json.chat;
+
+  // 1. With stubbed SpeechRecognition
+  const p = await browser.newPage();
+  await p.setViewport({ width: 1440, height: 960 });
+  await p.setCookie({ name: "cc_session", value: api.cookie.split("=")[1], url: h.url });
+  await p.evaluateOnNewDocument(() => {
+    (window as any).__voiceRecs = [];
+    class FakeRecognition {
+      lang = "";
+      continuous = false;
+      interimResults = false;
+      onstart: any = null;
+      onend: any = null;
+      onerror: any = null;
+      onresult: any = null;
+      stopped = false;
+      aborted = false;
+      constructor() {
+        (window as any).__voiceRecs.push(this);
+      }
+      start() {
+        this.stopped = false;
+        this.aborted = false;
+        this.onstart?.();
+      }
+      stop() {
+        this.stopped = true;
+        this.onend?.();
+      }
+      abort() {
+        this.aborted = true;
+      }
+    }
+    (window as any).SpeechRecognition = FakeRecognition;
+    (window as any).webkitSpeechRecognition = FakeRecognition;
+  });
+
+  try {
+    await p.goto(`${h.url}/chats/${chat.id}`, { waitUntil: "networkidle0" });
+    const mic = await p.waitForSelector('button[aria-label="Dictate"]');
+    assert.ok(mic, "mic button is visible when SpeechRecognition exists");
+    const title = await p.evaluate((el) => el.getAttribute("title") ?? "", mic!);
+    assert.match(title, /Alt\+Shift\+M/);
+
+    const box = (await p.waitForSelector('textarea[aria-label="Message"]'))!;
+    await box.type("Hello world.");
+    const idleHeight = await p.$eval(".composer .field", (el) => el.getBoundingClientRect().height);
+
+    // Tap mic -> in-place waveform row (same height, no .voice-bar, Cancel & Done buttons, canvas)
+    await mic!.click();
+    await p.waitForSelector(".composer .field.is-recording .voice-wave-canvas");
+    await waitText(p, /CircleChat never receives or stores audio/, "first-time browser speech notice");
+    assert.equal(await p.$(".voice-bar"), null, "no extra voice-bar row");
+    assert.equal(await p.$('button[aria-label="Attach files"]'), null, "attach hidden while recording");
+    assert.equal(await p.$('button[aria-label="Mention an agent"]'), null, "mention hidden while recording");
+    assert.equal(await p.$('button[aria-label="Dictate"]'), null, "mic hidden while recording");
+    const recHeight = await p.$eval(".composer .field", (el) => el.getBoundingClientRect().height);
+    assert.ok(Math.abs(recHeight - idleHeight) <= 1, `composer height unchanged (${idleHeight} vs ${recHeight})`);
+
+    // Interim transcript is NOT shown during recording; Escape cancels and keeps previous text
+    await p.evaluate(() => {
+      const rec = (window as any).__voiceRecs.at(-1);
+      rec.onresult?.({ resultIndex: 0, results: [{ isFinal: false, length: 1, 0: { transcript: "secret interim" } }] });
+    });
+    const bodyWhileRec = await p.evaluate(() => document.body.innerText);
+    assert.ok(!bodyWhileRec.includes("secret interim"), "no interim transcript shown while recording");
+
+    await p.keyboard.press("Escape");
+    await p.waitForSelector('textarea[aria-label="Message"]');
+    const afterCancel = await p.$eval('textarea[aria-label="Message"]', (el) => (el as HTMLTextAreaElement).value);
+    assert.equal(afterCancel, "Hello world.", "Escape discards transcript and preserves previous text");
+
+    // Record again, emit final speech, tap Done -> appends transcription, focuses field, cursor at end, does not send
+    const mic2 = await p.waitForSelector('button[aria-label="Dictate"]');
+    await mic2!.click();
+    await p.waitForSelector('button[aria-label="Done"]');
+    await p.evaluate(() => {
+      const rec = (window as any).__voiceRecs.at(-1);
+      rec.onresult?.({ resultIndex: 0, results: [{ isFinal: true, length: 1, 0: { transcript: "Launch is Tuesday." } }] });
+    });
+    await p.click('button[aria-label="Done"]');
+    await p.waitForSelector('textarea[aria-label="Message"]');
+    const afterDone = await p.$eval('textarea[aria-label="Message"]', (el) => {
+      const ta = el as HTMLTextAreaElement;
+      return { value: ta.value, caret: ta.selectionStart, focused: document.activeElement === ta };
+    });
+    assert.equal(afterDone.value, "Hello world. Launch is Tuesday.");
+    assert.equal(afterDone.caret, afterDone.value.length, "cursor at end after Done");
+    assert.equal(afterDone.focused, true, "field focused after Done");
+    assert.equal((await api.get(`/api/chats/${chat.id}/messages`)).json.messages.length, 0, "dictation does not auto-send");
+
+    // Done with nothing heard restores composer and shows short hint
+    const mic3 = await p.waitForSelector('button[aria-label="Dictate"]');
+    await mic3!.click();
+    await p.waitForSelector('button[aria-label="Done"]');
+    await p.click('button[aria-label="Done"]');
+    await waitText(p, /No speech heard\./, "short hint when nothing heard");
+
+    // 360px phone layout: 44px round Cancel and Done buttons fit with zero overflow
+    await p.setViewport({ width: 360, height: 780 });
+    const micPhone = await p.waitForSelector('button[aria-label="Dictate"]');
+    await micPhone!.click();
+    await p.waitForSelector(".composer .field.is-recording");
+    const phoneMetrics = await p.evaluate(() => {
+      const cancel = document.querySelector('button[aria-label="Cancel"]')!.getBoundingClientRect();
+      const done = document.querySelector('button[aria-label="Done"]')!.getBoundingClientRect();
+      const field = document.querySelector(".composer .field")!.getBoundingClientRect();
+      return {
+        cancelW: Math.round(cancel.width),
+        cancelH: Math.round(cancel.height),
+        doneW: Math.round(done.width),
+        doneH: Math.round(done.height),
+        overflow: field.right > window.innerWidth,
+      };
+    });
+    assert.ok(phoneMetrics.cancelW >= 44 && phoneMetrics.cancelH >= 44, `Cancel button >= 44px on phone (${JSON.stringify(phoneMetrics)})`);
+    assert.ok(phoneMetrics.doneW >= 44 && phoneMetrics.doneH >= 44, `Done button >= 44px on phone (${JSON.stringify(phoneMetrics)})`);
+    assert.equal(phoneMetrics.overflow, false, "waveform composer fits 360px wide");
+    await p.click('button[aria-label="Cancel"]');
+  } finally {
+    await p.close();
+  }
+
+  // 2. Without SpeechRecognition (e.g. Firefox), mic button is absent
+  const pNoMic = await browser.newPage();
+  await pNoMic.setViewport({ width: 1440, height: 960 });
+  await pNoMic.setCookie({ name: "cc_session", value: api.cookie.split("=")[1], url: h.url });
+  await pNoMic.evaluateOnNewDocument(() => {
+    delete (window as any).SpeechRecognition;
+    delete (window as any).webkitSpeechRecognition;
+  });
+  try {
+    await pNoMic.goto(`${h.url}/chats/${chat.id}`, { waitUntil: "networkidle0" });
+    await pNoMic.waitForSelector('textarea[aria-label="Message"]');
+    assert.equal(await pNoMic.$('button[aria-label="Dictate"]'), null, "mic button absent when SpeechRecognition is missing");
+  } finally {
+    await pNoMic.close();
+  }
+});
+
+test("read replies aloud speaks clean Markdown, Stop cancels, and Settings > Voice configures voices", async () => {
+  const pip = (await api.get("/api/agents")).json.agents.find((a: any) => a.handle === "pip");
+  const chat = (await api.post("/api/chats", { name: "Read Aloud Room", agents: [pip.id] })).json.chat;
+  const { id } = await import("../server/src/crypto.ts");
+  h.app.db
+    .prepare("INSERT INTO messages(id, chat_id, author_type, author_id, kind, body, meta, ts) VALUES(?,?,?,?, 'text', ?, '{}', ?)")
+    .run(
+      id("m_"),
+      chat.id,
+      "agent",
+      pip.id,
+      "Check [the launch plan](https://example.com/plan) now.\n\n```ts\nconst ok = true;\n```\n\n```mermaid\nflowchart LR\nA-->B\n```",
+      Date.now() + 10,
+    );
+
+  const p = await browser.newPage();
+  await p.setViewport({ width: 1440, height: 960 });
+  await p.setCookie({ name: "cc_session", value: api.cookie.split("=")[1], url: h.url });
+  await p.evaluateOnNewDocument(() => {
+    const spoken: any[] = [];
+    let cancels = 0;
+    let voices = [{ voiceURI: "v-en-1", name: "Samantha", lang: "en-US", default: true }];
+    const listeners = new Set<() => void>();
+    (window as any).__tts = {
+      spoken,
+      get cancels() {
+        return cancels;
+      },
+      pushFrenchVoice() {
+        voices = [...voices, { voiceURI: "v-fr-1", name: "Amelie", lang: "fr-FR", default: false }];
+        for (const fn of [...listeners]) fn();
+      },
+      finishCurrent() {
+        spoken.at(-1)?.onend?.();
+      },
+    };
+    class FakeUtterance {
+      text: string;
+      lang = "";
+      rate = 1;
+      voice: any = null;
+      onstart: any = null;
+      onend: any = null;
+      onerror: any = null;
+      constructor(t: string) {
+        this.text = t;
+      }
+    }
+    (window as any).SpeechSynthesisUtterance = FakeUtterance;
+    Object.defineProperty(window, "speechSynthesis", {
+      configurable: true,
+      value: {
+        speaking: false,
+        pending: false,
+        speak(u: any) {
+          this.speaking = true;
+          spoken.push(u);
+        },
+        cancel() {
+          this.speaking = false;
+          cancels++;
+        },
+        getVoices: () => voices,
+        addEventListener(type: string, fn: () => void) {
+          if (type === "voiceschanged") listeners.add(fn);
+        },
+        removeEventListener(type: string, fn: () => void) {
+          if (type === "voiceschanged") listeners.delete(fn);
+        },
+      },
+    });
+  });
+
+  try {
+    await p.goto(`${h.url}/chats/${chat.id}`, { waitUntil: "networkidle0" });
+    await waitText(p, /Check the launch plan now/, "agent markdown message");
+    const bub = await p.waitForSelector(".m:not(.me) .bub");
+    await bub!.hover();
+    const readBtn = await p.waitForSelector('.m:not(.me) button[aria-label="Read aloud"]');
+    await readBtn!.click();
+
+    await p.waitForSelector(".m:not(.me) .speaking-mark", { timeout: 3000 });
+    const stopBtn = await p.waitForSelector('.m:not(.me) button[aria-label="Stop"]');
+    assert.ok(stopBtn, "Read aloud action turns into Stop");
+
+    // Finish chunk 1 and chunk 2 to verify all clean chunks
+    await p.evaluate(() => (window as any).__tts.finishCurrent());
+    await p.evaluate(() => (window as any).__tts.finishCurrent());
+    const spokenTexts = await p.evaluate(() => (window as any).__tts.spoken.map((u: any) => u.text));
+    assert.deepEqual(spokenTexts, ["Check the launch plan now.", "Code block skipped.", "Diagram skipped."]);
+
+    // Click Stop cancels synthesis and removes speaking mark
+    const cancelsBefore = await p.evaluate(() => (window as any).__tts.cancels);
+    await stopBtn!.click();
+    await waitFor(async () => !(await p.$(".m:not(.me) .speaking-mark")), "speaking mark cleared on Stop");
+    const cancelsAfter = await p.evaluate(() => (window as any).__tts.cancels);
+    assert.ok(cancelsAfter > cancelsBefore, "Stop cancels speechSynthesis");
+
+    // Settings > Voice: late voices via voiceschanged, speed slider, Test voice
+    await p.goto(`${h.url}/settings/voice`, { waitUntil: "networkidle0" });
+    await waitText(p, /Reading aloud[\s\S]*Read new replies aloud/, "Voice settings screen");
+    await p.evaluate(() => (window as any).__tts.pushFrenchVoice());
+    await waitFor(async () => {
+      const opts = await p.$$eval('select[aria-label="Voice"] option', (els) => els.map((e) => e.textContent ?? ""));
+      return opts.some((t) => /Amelie/.test(t));
+    }, "late voice added via voiceschanged");
+    const [testBtn] = await p.$$('xpath/.//button[contains(.,"Test voice")]');
+    assert.ok(testBtn, "Test voice button");
+    await testBtn.click();
+    const lastSpoken = await p.evaluate(() => (window as any).__tts.spoken.at(-1)?.text ?? "");
+    assert.match(lastSpoken, /Hello from CircleChat/);
+    const html = await p.content();
+    assert.ok(!html.includes("—") && !html.includes("–"), "no em or en dashes on Settings > Voice");
+  } finally {
+    await p.close();
+  }
+});
+
+test("voice mode sends a real chat message, speaks the mock agent reply, and supports interrupt and Escape", async () => {
+  const pip = (await api.get("/api/agents")).json.agents.find((a: any) => a.handle === "pip");
+  const sage = (await api.get("/api/agents")).json.agents.find((a: any) => a.handle === "sage");
+  const singleGroup = (await api.post("/api/chats", { name: "Voice Solo", agents: [pip.id] })).json.chat;
+  const multiGroup = (await api.post("/api/chats", { name: "Voice Multi", agents: [pip.id, sage.id] })).json.chat;
+
+  const p = await browser.newPage();
+  await p.setViewport({ width: 1440, height: 960 });
+  await p.setCookie({ name: "cc_session", value: api.cookie.split("=")[1], url: h.url });
+  await p.evaluateOnNewDocument(() => {
+    const recs: any[] = [];
+    const spoken: any[] = [];
+    let cancels = 0;
+    (window as any).__vm = {
+      recs,
+      spoken,
+      get cancels() {
+        return cancels;
+      },
+    };
+    class FakeRecognition {
+      lang = "";
+      continuous = false;
+      interimResults = false;
+      onstart: any = null;
+      onend: any = null;
+      onerror: any = null;
+      onresult: any = null;
+      aborted = false;
+      constructor() {
+        recs.push(this);
+      }
+      start() {
+        this.onstart?.();
+      }
+      stop() {
+        this.onend?.();
+      }
+      abort() {
+        this.aborted = true;
+      }
+    }
+    class FakeUtterance {
+      text: string;
+      lang = "";
+      rate = 1;
+      voice: any = null;
+      onstart: any = null;
+      onend: any = null;
+      onerror: any = null;
+      constructor(t: string) {
+        this.text = t;
+      }
+    }
+    (window as any).SpeechRecognition = FakeRecognition;
+    (window as any).webkitSpeechRecognition = FakeRecognition;
+    (window as any).SpeechSynthesisUtterance = FakeUtterance;
+    Object.defineProperty(window, "speechSynthesis", {
+      configurable: true,
+      value: {
+        speaking: false,
+        pending: false,
+        speak(u: any) {
+          this.speaking = true;
+          spoken.push(u);
+        },
+        cancel() {
+          this.speaking = false;
+          cancels++;
+        },
+        getVoices: () => [{ voiceURI: "v-en", name: "Samantha", lang: "en-US", default: true }],
+        addEventListener() {},
+        removeEventListener() {},
+      },
+    });
+  });
+
+  try {
+    // Group with 2 agents has no Voice mode button
+    await p.goto(`${h.url}/chats/${multiGroup.id}`, { waitUntil: "networkidle0" });
+    await p.waitForSelector('textarea[aria-label="Message"]');
+    assert.equal(await p.$('button[aria-label="Voice mode"]'), null, "no Voice mode in multi-agent group");
+
+    // Group with 1 agent has Voice mode button
+    await p.goto(`${h.url}/chats/${singleGroup.id}`, { waitUntil: "networkidle0" });
+    const vmBtn = await p.waitForSelector('button[aria-label="Voice mode"]');
+    assert.ok(vmBtn, "Voice mode button shown for single-agent chat");
+    await vmBtn!.click();
+
+    await p.waitForSelector(".vm-sheet.vm-call");
+    await waitText(p, /Listening/, "voice mode transitions from Calling to Listening");
+    // Verify call timer and 4 round call buttons (56px desktop)
+    const callMetrics = await p.evaluate(() => {
+      const btns = [...document.querySelectorAll(".vm-controls .vm-round")];
+      const labels = btns.map((b) => b.getAttribute("aria-label"));
+      const widths = btns.map((b) => Math.round(b.getBoundingClientRect().width));
+      const timer = document.querySelector(".vm-call-timer")?.textContent ?? "";
+      return { labels, widths, timer };
+    });
+    assert.deepEqual(callMetrics.labels, ["Mute", "Interrupt", "Show chat", "End"]);
+    assert.ok(callMetrics.widths.every((w) => w >= 56), `desktop call buttons >= 56px (${JSON.stringify(callMetrics.widths)})`);
+    assert.match(callMetrics.timer, /^\d{2}:\d{2}$/, "call timer formatted MM:SS");
+
+    // Speak a final phrase -> waits ~1.2s -> sends real chat message -> Pip replies -> speaks reply
+    await p.evaluate(() => {
+      const rec = (window as any).__vm.recs.at(-1);
+      rec.onresult?.({ resultIndex: 0, results: [{ isFinal: true, length: 1, 0: { transcript: "status check please" } }] });
+    });
+    await waitText(p, /Speaking[\s\S]*pip got: status check please/, "voice mode speaks agent reply", 15_000);
+    const spokenText = await p.evaluate(() => (window as any).__vm.spoken.map((u: any) => u.text).join(" "));
+    assert.match(spokenText, /pip got: status check please/);
+
+    // Tap Interrupt stops speech and returns to Listening
+    const stopBtn = await p.waitForSelector('button[aria-label="Interrupt"]:not([disabled])');
+    await stopBtn!.click();
+    await waitText(p, /Listening/, "interrupt returns to Listening");
+
+    // Show chat minimises call to floating call bar over the chat, tap returns to call screen
+    await p.click('button[aria-label="Show chat"]');
+    await p.waitForSelector(".vm-call-bar");
+    assert.equal(await p.$(".vm-sheet"), null, "full-screen sheet hidden while minimised");
+    await waitText(p, /pip got: status check please/, "real chat visible behind call bar");
+    await p.click(".vm-call-bar-main");
+    await p.waitForSelector(".vm-sheet.vm-call");
+
+    // Phone viewport: call buttons are 64px+ (resize width without flipping hasTouch so page does not reload)
+    await p.setViewport({ width: 390, height: 844 });
+    const phoneBtnWidths = await p.$$eval(".vm-controls .vm-round", (els) => els.map((e) => Math.round(e.getBoundingClientRect().width)));
+    assert.ok(phoneBtnWidths.every((w) => w >= 64), `phone call buttons >= 64px (${JSON.stringify(phoneBtnWidths)})`);
+
+    // Escape shows "Call ended" briefly, then closes cleanly and reveals real chat messages
+    await p.keyboard.press("Escape");
+    await waitText(p, /Call ended/, "Call ended state shown briefly");
+    await waitFor(async () => !(await p.$(".vm-sheet")), "voice mode closes after Call ended");
+    await waitText(p, /pip got: status check please/, "voice conversation saved in real chat");
+  } finally {
+    await p.close();
+  }
+});
+
+test("OAuth settings, sign-in buttons, and Google/Microsoft app connections UI", async () => {
+  // 1. S1: Settings > Sign-in and app connections
+  await page.goto(`${h.url}/settings/oauth`, { waitUntil: "networkidle0" });
+  await waitText(page, /Sign-in and app connections/, "OAuth settings heading");
+  const googleRedir = await page.$eval("#oauth-redir-google", (el) => (el as HTMLInputElement).value);
+  assert.equal(googleRedir, `${h.url}/api/oauth/google/callback`);
+  await page.type("#oauth-cid-google", "e2e-google-client.apps.googleusercontent.com");
+  await page.type("#oauth-sec-google", "GOCSPX-e2e-secret-val");
+  // Toggle Allow sign in with Google
+  const loginToggle = await page.waitForSelector('button[aria-label="Allow sign in with Google"]');
+  await loginToggle!.click();
+  const [saveGoogle] = await page.$$('xpath/.//form[@aria-label="Google OAuth settings"]//button[@type="submit"]');
+  await saveGoogle.click();
+  await waitText(page, /Sign-in on/, "Google OAuth saved with sign-in on");
+  const oauthHtml = await page.content();
+  assert.ok(!oauthHtml.includes("GOCSPX-e2e-secret-val"), "client secret never rendered in DOM");
+  assert.ok(!oauthHtml.includes("—") && !oauthHtml.includes("–"), "no em or en dashes in OAuth settings");
+
+  // 2. S2: Signed-out browser sees Continue with Google on sign-in page and invite page
+  const invRes = await api.post("/api/invites", { role: "member", name: "Dana" });
+  const invPath = new URL(invRes.json.link).pathname;
+  const ctx = await browser.createBrowserContext();
+  try {
+    const p2 = await ctx.newPage();
+    await p2.setViewport({ width: 1440, height: 960 });
+    await p2.goto(h.url, { waitUntil: "networkidle0" });
+    await waitText(p2, /Continue with Google/, "Continue with Google button on sign-in page");
+    const [forgotBtn] = await p2.$$("xpath/.//button[contains(., 'Forgot password?')]");
+    assert.ok(forgotBtn, "Forgot password button");
+    await forgotBtn.click();
+    await waitText(p2, /If you sign in with Google/i, "Forgot password helper text");
+    const authHtml = await p2.content();
+    assert.ok(!authHtml.includes("—") && !authHtml.includes("–"), "no em or en dashes on sign-in page");
+
+    await p2.goto(h.url + invPath, { waitUntil: "networkidle0" });
+    await waitText(p2, /Continue with Google/, "Continue with Google button on invite page");
+  } finally {
+    await ctx.close();
+  }
+
+  // 3. S3: Apps screen shows Google & Microsoft apps, needs-setup modal for Microsoft, connected Gmail + needs_reconnect Drive
+  const gmailSid = h.app.gateway.putSecret(
+    "connection:conn_e2e_gmail",
+    JSON.stringify({ accessToken: "ya29.e2e_secret_tok", refreshToken: "1//e2e_refresh_tok", expiresAt: Date.now() + 3600_000 }),
+  );
+  h.app.db
+    .prepare("INSERT INTO connections(id, app, name, identity, owner_user_id, secret_id, config, status, created_at) VALUES(?,?,?,?,?,?,?,?,?)")
+    .run(
+      "conn_e2e_gmail",
+      "oauth",
+      "Gmail",
+      "agent",
+      "",
+      gmailSid,
+      JSON.stringify({
+        preset: "gmail",
+        provider: "google",
+        baseUrl: "https://gmail.googleapis.com/gmail/v1",
+        accountEmail: "team@lumen.io",
+        grantedScopes: ["https://www.googleapis.com/auth/gmail.readonly", "https://www.googleapis.com/auth/gmail.send"],
+        scopeSummary: ["Can read mail", "Can send mail"],
+      }),
+      "ok",
+      Date.now(),
+    );
+  const driveSid = h.app.gateway.putSecret(
+    "connection:conn_e2e_drive",
+    JSON.stringify({ accessToken: "ya29.e2e_old", refreshToken: "1//e2e_revoked", expiresAt: Date.now() - 1000 }),
+  );
+  h.app.db
+    .prepare("INSERT INTO connections(id, app, name, identity, owner_user_id, secret_id, config, status, created_at) VALUES(?,?,?,?,?,?,?,?,?)")
+    .run(
+      "conn_e2e_drive",
+      "oauth",
+      "Google Drive",
+      "agent",
+      "",
+      driveSid,
+      JSON.stringify({
+        preset: "google_drive",
+        provider: "google",
+        baseUrl: "https://www.googleapis.com/drive/v3",
+        accountEmail: "team@lumen.io",
+        grantedScopes: ["https://www.googleapis.com/auth/drive.readonly"],
+        scopeSummary: ["Can read Drive files"],
+      }),
+      "needs_reconnect",
+      Date.now() + 1,
+    );
+
+  await page.goto(`${h.url}/settings/apps`, { waitUntil: "networkidle0" });
+  await waitText(page, /team@lumen\.io[\s\S]*Can read mail, can send mail[\s\S]*Disconnect/, "connected Gmail card with email, scopes and Disconnect");
+  await waitText(page, /Google Drive[\s\S]*Needs reconnecting[\s\S]*Reconnect/, "Drive card showing Needs reconnecting and Reconnect");
+
+  // Open Access modal on Gmail -> shows named Gmail actions
+  const [accessBtn] = await page.$$("xpath/.//div[contains(@class,'appcard') and contains(., 'Gmail')]//button[normalize-space(.)='Access']");
+  assert.ok(accessBtn, "Access button on Gmail card");
+  await accessBtn.click();
+  await waitText(page, /gmail_list_messages[\s\S]*gmail_send_message/, "Gmail named actions in Access modal");
+  await page.keyboard.press("Escape");
+  await waitFor(async () => !(await page.$(".modal")), "Access modal closed with Escape");
+
+  // Click Connect on Outlook mail (Microsoft not configured) -> opens Set up Microsoft first modal
+  const [outlookConnect] = await page.$$("xpath/.//div[contains(@class,'app-tile') and contains(., 'Outlook mail')]//button[contains(., 'Connect')]");
+  assert.ok(outlookConnect, "Connect button on Outlook mail");
+  await outlookConnect.click();
+  await waitText(page, /Set up Microsoft first[\s\S]*Open Sign-in and app connections/, "needs setup explanation modal");
+  const appsHtml = await page.content();
+  assert.ok(!appsHtml.includes("ya29.e2e_secret_tok") && !appsHtml.includes("1//e2e_refresh_tok"), "no OAuth tokens in Apps DOM");
+  assert.ok(!appsHtml.includes("—") && !appsHtml.includes("–"), "no em or en dashes on Apps screen");
+  await page.keyboard.press("Escape");
+});
+
+test("Chat apps UI: Telegram bot, Link a chat modal with live confirmation, and Telegram guest badge in chat", async () => {
+  const { createServer } = await import("node:http");
+  const tgServer = createServer((req, res) => {
+    let raw = "";
+    req.on("data", (c) => (raw += c));
+    req.on("end", () => {
+      if (req.url?.endsWith("/getMe")) {
+        res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ ok: true, result: { id: 4242, is_bot: true, username: "lumen_e2e_bot", first_name: "Lumen Bot" } }));
+        return;
+      }
+      if (req.url?.endsWith("/getUpdates")) {
+        const t = setTimeout(() => {
+          if (!res.writableEnded) res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ ok: true, result: [] }));
+        }, 40);
+        res.on("close", () => clearTimeout(t));
+        return;
+      }
+      res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ ok: true, result: { message_id: 1 } }));
+    });
+  });
+  await new Promise<void>((r) => tgServer.listen(0, "127.0.0.1", r));
+  const tgUrl = `http://127.0.0.1:${(tgServer.address() as any).port}`;
+
+  try {
+    const pip = (await api.get("/api/agents")).json.agents.find((a: any) => a.handle === "pip");
+    const chat = (await api.post("/api/chats", { name: "Field Ops", agents: [pip.id] })).json.chat;
+    const bot = (await api.post("/api/telegram/bots", { token: "555111222:AAE2EFakeBotToken_9999", apiBase: tgUrl })).json.bot;
+
+    await page.goto(`${h.url}/settings/chat-apps`, { waitUntil: "networkidle0" });
+    await waitText(page, /Chat apps[\s\S]*Lumen Bot[\s\S]*@lumen_e2e_bot/, "Chat apps screen with Telegram bot");
+    await waitText(page, /Connected/, "Telegram bot connected status");
+
+    // Verify Slack bridge modal uses the real Slack SVG logo instead of a letter tile.
+    const [addSlackBtn] = await page.$$("xpath/.//button[contains(., 'Add a bridge')]");
+    assert.ok(addSlackBtn, "Add a bridge button");
+    await addSlackBtn.click();
+    await page.waitForSelector('.modal .applogo.img img[src="/apps/slack.svg"][alt="Slack"]', { timeout: 3000 });
+    await page.keyboard.press("Escape");
+
+    const [linkBtn] = await page.$$("xpath/.//button[contains(., 'Link a chat')]");
+    assert.ok(linkBtn, "Link a chat button");
+    await linkBtn.click();
+    await page.waitForSelector("#tg-link-chat");
+    await page.select("#tg-link-chat", chat.id);
+    const [createCodeBtn] = await page.$$("xpath/.//button[contains(., 'Create link code')]");
+    await createCodeBtn.click();
+    const cmdInput = await page.waitForSelector('input[aria-label="Telegram link command"]');
+    const cmdVal = await page.evaluate((el) => (el as HTMLInputElement).value, cmdInput);
+    assert.match(cmdVal, /^\/link [A-Z0-9]{8}$/);
+    const code = cmdVal.split(" ")[1];
+
+    // Simulate Telegram /link <code> arriving and check live Linked confirmation.
+    const claimed = h.app.telegram.claimLinkCode(bot.id, code, "-8801", "Field Team TG", "group");
+    assert.equal(claimed.linked, true);
+    await waitText(page, /Linked to Field Team TG/, "live Linked confirmation in modal");
+    await page.keyboard.press("Escape");
+
+    // Verify Telegram guest mark renders in chat.
+    h.app.svc.insertMessage({
+      chatId: chat.id,
+      authorType: "user",
+      authorId: "telegram:77",
+      kind: "text",
+      body: "Checking in from Telegram",
+      meta: { source: "telegram", displayName: "Nadia" },
+    });
+    await page.goto(`${h.url}/chats/${chat.id}`, { waitUntil: "networkidle0" });
+    await waitText(page, /Nadia[\s\S]*Telegram[\s\S]*Checking in from Telegram/, "Telegram guest message and badge");
+    assert.ok(!(await page.content()).includes("—"), "no em dashes on Telegram chat");
+    assert.ok(!(await page.content()).includes("–"), "no en dashes on Telegram chat");
+  } finally {
+    h.app.telegram.stopAll();
+    tgServer.closeAllConnections?.();
+    await new Promise<void>((r) => tgServer.close(() => r()));
+  }
+});
+
+test("Agent mailbox UI: guided setup wizard, connected card, incoming email card, reply approval preview and Email sent card", async () => {
+  const sentEmails: any[] = [];
+  h.app.mailboxes.clientFactory = {
+    async resolveHost() {
+      return ["93.184.216.34"];
+    },
+    createImap() {
+      return {
+        async connect() {},
+        async mailboxOpen() {
+          return { uidValidity: 7, uidNext: 1, exists: 0 };
+        },
+        async fetchSince() {
+          return [];
+        },
+        async markSeen() {},
+        supportsIdle() {
+          return false;
+        },
+        async idle() {},
+        async logout() {},
+        close() {},
+      };
+    },
+    createSmtp() {
+      return {
+        async verify() {},
+        async sendMail(msg) {
+          sentEmails.push(msg);
+          return { messageId: msg.messageId };
+        },
+        close() {},
+      };
+    },
+  };
+
+  const pip = (await api.get("/api/agents")).json.agents.find((a: any) => a.handle === "pip");
+  const supportChat = (await api.post("/api/chats", { name: "Support Desk", agents: [pip.id] })).json.chat;
+
+  // Open agent profile -> redesigned friendly not-connected panel -> launch guided setup wizard.
+  await page.goto(`${h.url}/agents/${pip.id}`, { waitUntil: "networkidle0" });
+  await waitText(page, /Give Pip an email address[\s\S]*Nothing is sent without your OK\.[\s\S]*Connect a mailbox/, "Mailbox empty state on agent profile");
+  const [connectBtn] = await page.$$("xpath/.//button[contains(., 'Connect a mailbox')]");
+  await connectBtn.click();
+
+  // Step 1: provider cards show real SVG logos for Gmail, Outlook, iCloud and Yahoo, neutral icons for Fastmail and Other
+  await waitText(page, /Where is the mailbox\?[\s\S]*Gmail \/ Google Workspace[\s\S]*iCloud Mail[\s\S]*Yahoo Mail/, "Wizard step 1 providers");
+  const step1Logos = await page.$$eval(".mb-prov-grid .mb-prov-tile.logo img", (els) =>
+    els.map((el) => ({ src: el.getAttribute("src"), alt: el.getAttribute("alt") })),
+  );
+  assert.deepEqual(step1Logos, [
+    { src: "/apps/gmail.svg", alt: "Gmail / Google Workspace" },
+    { src: "/apps/outlook_mail.svg", alt: "Outlook / Microsoft 365" },
+    { src: "/apps/icloud.svg", alt: "iCloud Mail" },
+    { src: "/apps/yahoo_mail.svg", alt: "Yahoo Mail" },
+  ]);
+  const fastmailTile = await page.$('.mb-prov-grid .mb-prov-tile.tinted[aria-label="Fastmail"]');
+  assert.ok(fastmailTile, "Fastmail uses a neutral tinted tile with accessible label");
+  const [gmailCard] = await page.$$("xpath/.//button[contains(., 'Gmail / Google Workspace')]");
+  await gmailCard.click();
+  const [next1] = await page.$$("xpath/.//div[contains(@class,'mb-wiz-foot')]//button[normalize-space(.)='Next']");
+  await next1.click();
+
+  // Step 2: numbered visual guide with provider logo in title bar, real Gmail screenshots and provider links
+  await waitText(page, /Get an app password from Google[\s\S]*Screenshot from November 2026\. The page may have changed\./, "Wizard step 2 Gmail guide");
+  const titleBarLogo = await page.$('.mb-wiz-head .mb-prov-tile.logo img[src="/apps/gmail.svg"]');
+  assert.ok(titleBarLogo, "Wizard title bar shows selected provider logo");
+  const guideShots = await page.$$(".mb-guide-shot");
+  assert.equal(guideShots.length, 3, "Gmail guide shows 3 real screenshots");
+  assert.equal(await page.$(".mb-guide-caption"), null, "top Illustration line hidden when all steps are screenshots");
+  const appPwHref = await page.$eval("a.mb-ext-link[href*='apppasswords']", (el) => el.getAttribute("href"));
+  assert.equal(appPwHref, "https://myaccount.google.com/apppasswords");
+  const [next2] = await page.$$("xpath/.//div[contains(@class,'mb-wiz-foot')]//button[normalize-space(.)='Next']");
+  await next2.click();
+
+  // Step 3: email + space-stripping app password, plus close/reopen keeps typed values except password
+  await page.waitForSelector("#mb-addr");
+  await page.type("#mb-addr", "support@lumen.test");
+  await page.type("#mb-pass", "abcd efgh ijkl mnop");
+  const strippedPw = await page.$eval("#mb-pass", (el) => (el as HTMLInputElement).value);
+  assert.equal(strippedPw, "abcdefghijklmnop", "spaces stripped from app password");
+
+  // Close with Escape and reopen: email and step stay, password is cleared
+  await page.keyboard.press("Escape");
+  await waitText(page, /Give Pip an email address/, "Wizard closed on Escape");
+  const [reopenBtn] = await page.$$("xpath/.//button[contains(., 'Connect a mailbox')]");
+  await reopenBtn.click();
+  await page.waitForSelector("#mb-addr");
+  assert.equal(await page.$eval("#mb-addr", (el) => (el as HTMLInputElement).value), "support@lumen.test", "email preserved after reopen");
+  assert.equal(await page.$eval("#mb-pass", (el) => (el as HTMLInputElement).value), "", "password cleared after reopen");
+  await page.type("#mb-pass", "abcd efgh ijkl mnop");
+  const [next3] = await page.$$("xpath/.//div[contains(@class,'mb-wiz-foot')]//button[normalize-space(.)='Next']");
+  await next3.click();
+
+  // Step 4: delivery chat + instruction presets
+  await waitText(page, /Where should emails go\?/, "Wizard step 4 chat and instruction");
+  await page.waitForSelector("#mb-chat");
+  await page.select("#mb-chat", supportChat.id);
+  const [presetBtn] = await page.$$("xpath/.//button[contains(., 'Draft a reply and ask me')]");
+  await presetBtn.click();
+  const [next4] = await page.$$("xpath/.//div[contains(@class,'mb-wiz-foot')]//button[normalize-space(.)='Next']");
+  await next4.click();
+
+  // Step 5: automatic connection test shows Receiving and Sending ticks -> Finish
+  await waitText(page, /Test connection[\s\S]*Receiving[\s\S]*Ready to receive mail[\s\S]*Sending[\s\S]*Ready to send replies/, "Wizard step 5 test passed");
+  const okTicks = await page.$$(".mb-test-ic.ok");
+  assert.equal(okTicks.length, 2, "both Receiving and Sending show green ticks");
+  const [finishBtn] = await page.$$("xpath/.//div[contains(@class,'mb-wiz-foot')]//button[normalize-space(.)='Finish']");
+  await finishBtn.click();
+
+  // Connected status card with provider logo, plain-English rules + Advanced disclosure
+  await waitText(
+    page,
+    /support@lumen\.test[\s\S]*Emails arrive in Support Desk[\s\S]*Received today[\s\S]*Sent today[\s\S]*Rules[\s\S]*Ask me before replying[\s\S]*Allow new emails to anyone[\s\S]*Mark as read when delivered/,
+    "connected mailbox status card on profile",
+  );
+  const connLogo = await page.$('.mb-connected-card .mb-prov-tile.logo img[src="/apps/gmail.svg"]');
+  assert.ok(connLogo, "Connected mailbox card shows provider logo next to address");
+  assert.ok(!(await page.content()).includes("—"), "no em dashes on mailbox profile");
+  assert.ok(!(await page.content()).includes("–"), "no en dashes on mailbox profile");
+
+  // Seed an incoming email card (truncated so Show full email appears), an email_reply approval, and approve it -> Email sent card.
+  const mb = h.app.mailboxes.getRecordByAgent(pip.id)!;
+  h.app.db
+    .prepare(
+      "INSERT INTO mail_messages(id, mailbox_id, direction, message_id_header, in_reply_to, references_header, thread_key, from_addr, from_name, to_addrs, subject, body_text, chat_message_id, uid, ts) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+    )
+    .run("em_e2e1", mb.id, "in", "<e2e-1@acme.test>", "", "", "<e2e-1@acme.test>", "alex@acme.test", "Alex Rivera", "support@lumen.test", "Need invoice copy", "Hi team, please resend invoice #42.\n\n-- \nAlex Rivera", "", 1, Date.now());
+  h.app.svc.insertMessage({
+    chatId: supportChat.id,
+    authorType: "user",
+    authorId: "email:alex@acme.test",
+    kind: "email",
+    body: "Need invoice copy",
+    meta: {
+      source: "email",
+      displayName: "Alex Rivera",
+      emailId: "em_e2e1",
+      mailboxId: mb.id,
+      from: "alex@acme.test",
+      fromName: "Alex Rivera",
+      subject: "Need invoice copy",
+      preview: "Hi team, please resend invoice #42.",
+      fullText: "Hi team, please resend invoice #42.\n\n-- \nAlex Rivera\nFull signature details here.",
+      truncated: true,
+      receivedAt: Date.now(),
+    },
+  });
+
+  await api.post(`/api/chats/${supportChat.id}/messages`, {
+    body: '!tool email_reply {"emailId":"em_e2e1","body":"Hi Alex, invoice #42 is attached below."}',
+  });
+
+  await page.goto(`${h.url}/chats/${supportChat.id}`, { waitUntil: "networkidle0" });
+  await waitText(page, /Need invoice copy[\s\S]*Alex Rivera[\s\S]*Show full email/, "incoming email card");
+  const [expandBtn] = await page.$$("xpath/.//button[contains(., 'Show full email')]");
+  await expandBtn.click();
+  await waitText(page, /Full signature details here/, "expanded full email text");
+
+  // Approval card shows To, Subject and full body -> approve once -> Email sent card appears!
+  await waitText(page, /To:\s*alex@acme\.test[\s\S]*Re: Need invoice copy[\s\S]*Hi Alex, invoice #42 is attached below\./, "email_reply approval preview");
+  const [approveBtn] = await page.$$("xpath/.//button[contains(., 'Approve once')]");
+  await approveBtn.click();
+  await waitText(page, /Email sent[\s\S]*Re: Need invoice copy/, "Email sent card in chat");
+  assert.equal(sentEmails.length, 1);
+  assert.ok(!(await page.content()).includes("—"), "no em dashes on email chat");
+  assert.ok(!(await page.content()).includes("–"), "no en dashes on email chat");
+});
+
+test("Agent mailbox guide screenshots: real Gmail/Yahoo/iCloud screenshots, lightbox, Outlook fallback, Fastmail rule and guarded seam", async () => {
+  const { createServer } = await import("node:http");
+  // Tiny valid 1x1 blue PNG served locally for testing the guarded test seam on Outlook and Fastmail.
+  const tinyPng = Buffer.from(
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkWPjfDwAEfQHzbpFsPDAAAAAElFTkSuQmCC",
+    "base64",
+  );
+  const imgServer = createServer((req, res) => {
+    if (req.url === "/outlook-1.png") {
+      res.writeHead(200, { "content-type": "image/png", "cache-control": "no-store" }).end(tinyPng);
+      return;
+    }
+    res.writeHead(404).end();
+  });
+  await new Promise<void>((r) => imgServer.listen(0, "127.0.0.1", r));
+  const imgPort = (imgServer.address() as any).port;
+  const shotUrl1 = `http://127.0.0.1:${imgPort}/outlook-1.png`;
+
+  const sage = (await api.get("/api/agents")).json.agents.find((a: any) => a.handle === "sage");
+  const p = await browser.newPage();
+  try {
+    await p.setViewport({ width: 1280, height: 860 });
+    await p.setCookie({ name: "cc_session", value: api.cookie.split("=")[1], url: h.url });
+
+    // 1. Without the test query flag, window.__ccMailGuideShots is ignored; real built-in Gmail/Yahoo/iCloud shots work.
+    await p.evaluateOnNewDocument(
+      (u1: string) => {
+        (window as any).__ccMailGuideShots = {
+          "outlook-1": {
+            src: u1,
+            width: 1600,
+            height: 1000,
+            alt: "Microsoft additional security options",
+            marker: { x: 64, y: 48 },
+            capturedOn: "2026-12-01",
+          },
+          "fastmail-1": {
+            src: u1,
+            width: 1600,
+            height: 1000,
+            alt: "Fastmail should never show a screenshot",
+            marker: { x: 50, y: 50 },
+            capturedOn: "2026-12-01",
+          },
+        };
+      },
+      shotUrl1,
+    );
+    await p.goto(`${h.url}/agents/${sage.id}`, { waitUntil: "networkidle0" });
+    await waitText(p, /Give Sage an email address/, "Sage empty mailbox panel");
+    const [openBtn1] = await p.$$("xpath/.//button[contains(., 'Connect a mailbox')]");
+    await openBtn1.click();
+    await p.waitForSelector(".mb-wizard");
+
+    // Check Outlook without ?mailGuideTest=1 ignores window.__ccMailGuideShots and shows 3 illustrations.
+    const [outlookBtn1] = await p.$$("xpath/.//button[contains(., 'Outlook / Microsoft 365')]");
+    await outlookBtn1.click();
+    const [nextA] = await p.$$("xpath/.//div[contains(@class,'mb-wiz-foot')]//button[normalize-space(.)='Next']");
+    await nextA.click();
+    await p.waitForSelector(".mb-guide-svg");
+    assert.equal((await p.$$(".mb-guide-shot")).length, 0, "test seam ignored without ?mailGuideTest=1");
+    assert.equal((await p.$$(".mb-guide-svg")).length, 3, "Outlook keeps 3 illustrations");
+
+    // Check built-in Yahoo real screenshots + caption.
+    const [backA] = await p.$$("xpath/.//div[contains(@class,'mb-wiz-foot')]//button[normalize-space(.)='Back']");
+    await backA.click();
+    await p.waitForSelector(".mb-prov-grid");
+    const [yahooBtn] = await p.$$("xpath/.//button[contains(., 'Yahoo Mail')]");
+    await yahooBtn.click();
+    const [nextY] = await p.$$("xpath/.//div[contains(@class,'mb-wiz-foot')]//button[normalize-space(.)='Next']");
+    await nextY.click();
+    await waitText(p, /Screenshot from October 2025\. The page may have changed\./, "Yahoo screenshot caption");
+    assert.equal((await p.$$(".mb-guide-shot")).length, 3, "Yahoo renders 3 real screenshots");
+    assert.equal(await p.$(".mb-guide-caption"), null, "top Illustration line hidden for Yahoo");
+
+    // Check built-in iCloud real screenshots + marker on step 2 + caption.
+    const [backY] = await p.$$("xpath/.//div[contains(@class,'mb-wiz-foot')]//button[normalize-space(.)='Back']");
+    await backY.click();
+    await p.waitForSelector(".mb-prov-grid");
+    const [icloudBtn] = await p.$$("xpath/.//button[contains(., 'iCloud Mail')]");
+    await icloudBtn.click();
+    const [nextI] = await p.$$("xpath/.//div[contains(@class,'mb-wiz-foot')]//button[normalize-space(.)='Next']");
+    await nextI.click();
+    await waitText(p, /Screenshot from June 2024\. The page may have changed\./, "iCloud screenshot caption");
+    assert.equal((await p.$$(".mb-guide-shot")).length, 3, "iCloud renders 3 real screenshots");
+    const icloudMarker = await p.$eval(".mb-guide-marker", (el) => el.textContent?.trim());
+    assert.equal(icloudMarker, "2", "iCloud step 2 shows numbered marker");
+
+    // 2. With ?mailGuideTest=1 on loopback, injected outlook-1 renders real screenshot + marker + fallback illustrations and opens Lightbox.
+    await p.goto(`${h.url}/agents/${sage.id}?mailGuideTest=1`, { waitUntil: "networkidle0" });
+    await waitText(p, /Give Sage an email address/, "Sage empty mailbox panel (test seam)");
+    const [openBtn2] = await p.$$("xpath/.//button[contains(., 'Connect a mailbox')]");
+    await openBtn2.click();
+    await p.waitForSelector(".mb-wizard");
+    const [outlookBtn2] = await p.$$("xpath/.//button[contains(., 'Outlook / Microsoft 365')]");
+    await outlookBtn2.click();
+    const [nextB] = await p.$$("xpath/.//div[contains(@class,'mb-wiz-foot')]//button[normalize-space(.)='Next']");
+    await nextB.click();
+
+    await p.waitForSelector(".mb-guide-shot-img");
+    await waitText(p, /Screenshot taken on 1 Dec 2026\. The page may have changed\./, "injected screenshot caption");
+    await waitText(p, /Illustration\. The real page may look a little different\./, "top illustration note shown when steps 2-3 are illustrations");
+    assert.equal((await p.$$(".mb-guide-shot")).length, 1, "one real screenshot rendered");
+    assert.equal((await p.$$(".mb-guide-svg")).length, 2, "two fallback illustrations rendered");
+
+    await waitFor(
+      () =>
+        p.$eval(".mb-guide-shot-img", (el) => {
+          const img = el as HTMLImageElement;
+          return img.complete && img.naturalWidth > 0;
+        }),
+      "PNG loaded cleanly",
+      5000,
+    );
+    const imgInfo = await p.$eval(".mb-guide-shot-img", (el) => {
+      const img = el as HTMLImageElement;
+      return { src: img.getAttribute("src"), loading: img.getAttribute("loading"), alt: img.getAttribute("alt"), ok: img.complete && img.naturalWidth > 0 };
+    });
+    assert.equal(imgInfo.src, shotUrl1);
+    assert.equal(imgInfo.loading, "lazy");
+    assert.equal(imgInfo.alt, "Microsoft additional security options");
+    assert.equal(imgInfo.ok, true, "PNG loaded cleanly");
+
+    const markerInfo = await p.$eval(".mb-guide-marker", (el) => {
+      const s = (el as HTMLElement).style;
+      return { text: el.textContent?.trim(), left: s.left, top: s.top };
+    });
+    assert.deepEqual(markerInfo, { text: "1", left: "64%", top: "48%" });
+
+    // Click screenshot -> Lightbox opens; Escape closes ONLY Lightbox (wizard remains open).
+    await p.click(".mb-guide-shot");
+    await p.waitForSelector(".lightbox .lightbox-img");
+    const lbSrc = await p.$eval(".lightbox .lightbox-img", (el) => el.getAttribute("src"));
+    assert.equal(lbSrc, shotUrl1);
+    await p.keyboard.press("Escape");
+    await waitFor(async () => (await p.$(".lightbox")) === null, "lightbox closed on Escape");
+    assert.ok(await p.$(".mb-wizard"), "wizard stays open after closing lightbox with Escape");
+
+    // 3. Fastmail ignores fastmail-1 even when injected and keeps illustrations.
+    const [backBtn] = await p.$$("xpath/.//div[contains(@class,'mb-wiz-foot')]//button[normalize-space(.)='Back']");
+    await backBtn.click();
+    await p.waitForSelector(".mb-prov-grid");
+    const [fastmailBtn] = await p.$$("xpath/.//button[contains(., 'Fastmail')]");
+    await fastmailBtn.click();
+    const [nextC] = await p.$$("xpath/.//div[contains(@class,'mb-wiz-foot')]//button[normalize-space(.)='Next']");
+    await nextC.click();
+    await waitText(p, /Get an app password from Fastmail[\s\S]*Illustration\. The real page may look a little different\./, "Fastmail guide");
+    assert.equal((await p.$$(".mb-guide-shot")).length, 0, "Fastmail never renders screenshots");
+    assert.equal((await p.$$(".mb-guide-svg")).length, 3, "Fastmail always renders all 3 illustrations");
+  } finally {
+    await p.close();
+    imgServer.closeAllConnections?.();
+    await new Promise<void>((r) => imgServer.close(() => r()));
+  }
+});
+
+test("Agent browser: settings, website logins with 2FA, live Browser tab, take control and chat chip", async () => {
+  const pip = (await api.get("/api/agents")).json.agents.find((a: any) => a.handle === "pip");
+  const dm = (await api.get("/api/chats")).json.chats.find((c: any) => c.kind === "dm" && c.members.some((m: any) => m.id === pip.id));
+
+  // 1. Settings -> Server shows Agent browser row and saves limits
+  await page.goto(`${h.url}/settings/server`, { waitUntil: "networkidle0" });
+  await waitText(page, /Agent browser/, "Agent browser settings row");
+  const maxInput = await page.waitForSelector('input[aria-label="Maximum browsers at once"]');
+  await maxInput!.click();
+  await page.keyboard.press("Backspace");
+  await page.keyboard.press("Backspace");
+  await maxInput!.type("3");
+  const [saveBtn] = await page.$$("xpath/.//button[normalize-space(.)='Save' and not(@disabled)]");
+  assert.ok(saveBtn, "Save button enabled");
+  await saveBtn.click();
+  await waitFor(async () => (await api.get("/api/settings")).json.browserMax === 3, "browserMax saved");
+
+  // 2. Settings -> Website logins: add a login with 2FA assigned to Pip
+  await page.goto(`${h.url}/settings/logins`, { waitUntil: "networkidle0" });
+  await waitText(page, /Website logins/, "Website logins screen");
+  const [addBtn] = await page.$$("xpath/.//button[contains(., 'Add login')]");
+  assert.ok(addBtn, "Add login button");
+  await addBtn.click();
+  await page.waitForSelector("#lgn-name");
+  await page.type("#lgn-name", "Stripe dashboard");
+  await page.type("#lgn-host", "dashboard.stripe.com");
+  await page.type("#lgn-user", "ops@lumen.test");
+  await page.type("#lgn-pass", "secret-stripe-pw");
+  await page.type("#lgn-totp", "JBSWY3DPEHPK3PXP");
+  const [pipChip] = await page.$$("xpath/.//div[contains(@class,'modal')]//span[contains(@class,'chip') and contains(., 'Pip')]");
+  assert.ok(pipChip, "Pip chip in login modal");
+  await pipChip.click();
+  const [submitLogin] = await page.$$("xpath/.//div[contains(@class,'modal')]//button[contains(., 'Add login')]");
+  await submitLogin.click();
+  await waitText(page, /Stripe dashboard[\s\S]*dashboard\.stripe\.com[\s\S]*2FA/, "saved login with 2FA listed");
+
+  // 3. Agent profile -> Browser tab: empty state, Start, live view, Take control, Give back, shared login listed
+  await page.goto(`${h.url}/agents/${pip.id}/browser`, { waitUntil: "networkidle0" });
+  await waitText(page, /Start the browser/, "empty browser state");
+  await waitText(page, /Stripe dashboard/, "shared login listed on agent browser tab");
+  const [startBtn] = await page.$$("xpath/.//button[contains(., 'Start')]");
+  await startBtn.click();
+  await waitText(page, /Take control/, "browser running");
+  await h.app.browser.open(pip.id, dm.id, "https://dashboard.stripe.com/");
+  await waitText(page, /https:\/\/dashboard\.stripe\.com\//, "URL shown in address bar");
+
+  const [takeBtn] = await page.$$("xpath/.//button[contains(., 'Take control')]");
+  await takeBtn.click();
+  await waitText(page, /You are in control/, "in control state");
+  const [giveBackBtn] = await page.$$("xpath/.//button[contains(., 'Give back')]");
+  await giveBackBtn.click();
+  await waitText(page, /Take control/, "back to viewer state");
+
+  // 4. Chat shows Browser chip and browser_help card
+  h.app.svc.insertMessage({
+    chatId: dm.id,
+    authorType: "agent",
+    authorId: pip.id,
+    kind: "browser_help",
+    body: "Sign in to Stripe",
+    meta: { agentId: pip.id, agentName: pip.name, reason: "Sign in to Stripe", resolved: false },
+  });
+  await page.goto(`${h.url}/chats/${dm.id}`, { waitUntil: "networkidle0" });
+  await waitText(page, /Pip needs you in the browser[\s\S]*Sign in to Stripe[\s\S]*Open browser/, "browser_help card in chat");
+  const chip = await page.$("button.browser-chip");
+  assert.ok(chip, "Browser chip visible in chat while browser is active");
+
+  // No em dashes or en dashes anywhere on the new screens
+  const html = await page.content();
+  assert.ok(!html.includes("—"), "no em dashes in browser UI");
+  assert.ok(!html.includes("–"), "no en dashes in browser UI");
+
+  await h.app.browser.stop(pip.id);
+});
+
+test("In-chat browser panel: live thumbnail, Open, split panel, URL reload, take control, browser_help focus, PiP, auto-open, phone sheet", async () => {
+  const pip = (await api.get("/api/agents")).json.agents.find((a: any) => a.handle === "pip");
+  const dm = (await api.get("/api/chats")).json.chats.find((c: any) => c.kind === "dm" && c.members.some((m: any) => m.id === pip.id));
+
+  fakeBrowser.setPage("https://dashboard.stripe.com/payouts", {
+    url: "https://dashboard.stripe.com/payouts",
+    title: "Payouts · Stripe",
+    text: "Payouts dashboard",
+    elements: [
+      { ref: "e1", kind: "button", label: "Payouts", rect: { x: 40, y: 120, width: 140, height: 34 } },
+      { ref: "e2", kind: "input", label: "Search", value: "", rect: { x: 300, y: 80, width: 240, height: 36 } },
+    ],
+  });
+
+  // 1. Settings -> Server shows per-device auto-open toggle (ON by default on desktop); turn OFF to test thumbnail first
+  await page.goto(`${h.url}/settings/server`, { waitUntil: "networkidle0" });
+  const autoToggle = await page.waitForSelector('button[aria-label="Open the browser panel automatically when an agent starts browsing"]');
+  assert.equal(await page.evaluate((el) => el.getAttribute("aria-pressed"), autoToggle), "true", "auto-open defaults ON on desktop");
+  await autoToggle!.click();
+  await waitFor(
+    async () => (await page.evaluate((el) => el.getAttribute("aria-pressed"), autoToggle)) === "false",
+    "auto-open toggled off",
+  );
+
+  // 2. Open chat -> agent browses -> pinned thumbnail card appears at top of thread + chat list mark + header "browsing"
+  await page.goto(`${h.url}/chats/${dm.id}`, { waitUntil: "networkidle0" });
+  await h.app.browser.open(pip.id, dm.id, "https://dashboard.stripe.com/payouts");
+  await h.app.browser.read(pip.id, dm.id, "outline");
+  await h.app.browser.click(pip.id, dm.id, "e1");
+  // Keep browser in active browsing state to verify live marks and thumbnail
+  const slot = (h.app.browser as any).slots.get(pip.id);
+  slot.status.state = "browsing";
+  (h.app.browser as any).emitStatus(slot);
+
+  await page.waitForSelector(".browser-thumb-card", { timeout: 5000 });
+  const thumbInThread = await page.evaluate(() => !!document.querySelector(".thread .browser-thumb-card"));
+  assert.equal(thumbInThread, false, "thumbnail card is pinned above thread, not inside scrolling messages");
+  await waitText(page, /Clicking Payouts/, "plain-English current action in thumbnail");
+  assert.ok(await page.$(".chat-browser-mark"), "chat list shows browser mark while browsing");
+  assert.ok(await page.$(".now-pill.is-browsing"), "chat header status chip shows browsing");
+
+  // Dismiss thumbnail -> collapses to slim bar with pulsing dot
+  const dismissBtn = await page.waitForSelector('button[aria-label="Minimize browser preview"]');
+  await dismissBtn!.click();
+  await page.waitForSelector(".browser-thumb-bar", { timeout: 3000 });
+
+  // 3. Click Open -> opens panel beside the chat in the same screen with ?browser=<agentId>
+  const openBtn = await page.waitForSelector(".browser-thumb-bar button.btn.primary");
+  await openBtn!.click();
+  await page.waitForSelector(".browser-panel-col .browser-shell.in-chat", { timeout: 5000 });
+  assert.ok(page.url().includes(`/chats/${dm.id}?browser=${pip.id}`), "URL carries open browser panel");
+  await waitText(page, /Clicking Payouts/, "activity strip shows recent actions");
+
+  // Reload keeps panel open (use domcontentloaded because 15fps live stream keeps connections active)
+  await page.reload({ waitUntil: "domcontentloaded" });
+  await page.waitForSelector(".browser-panel-col .browser-shell.in-chat", { timeout: 5000 });
+  assert.ok(page.url().includes(`?browser=${pip.id}`), "reload preserves open browser panel");
+
+  // Take control -> Give back inside the chat panel
+  const [takeBtn] = await page.$$("xpath/.//div[contains(@class,'browser-panel-col')]//button[contains(., 'Take control')]");
+  assert.ok(takeBtn, "Take control button in chat panel");
+  await takeBtn.click();
+  await waitText(page, /You are in control/, "in control inside chat panel");
+  const [giveBackBtn] = await page.$$("xpath/.//div[contains(@class,'browser-panel-col')]//button[contains(., 'Give back')]");
+  await giveBackBtn.click();
+  await waitText(page, /Take control/, "control given back");
+
+  // Pop out to picture-in-picture mini view -> Expand back to panel
+  const pipBtn = await page.waitForSelector('button[aria-label="Pop out mini view"]');
+  await pipBtn!.click();
+  await page.waitForSelector(".browser-pip", { timeout: 4000 });
+  assert.equal(await page.$(".browser-panel-col"), null, "docked panel closed after pop-out");
+  const expandPip = await page.waitForSelector('button[aria-label="Open full browser panel"]');
+  await expandPip!.click();
+  await page.waitForSelector(".browser-panel-col .browser-shell.in-chat", { timeout: 4000 });
+
+  // Close panel
+  const closeBtn = await page.waitForSelector('button[aria-label="Close browser"]');
+  await closeBtn!.click();
+  await waitFor(async () => !(await page.$(".browser-panel-col")), "panel closed");
+  assert.ok(!page.url().includes("browser="), "URL cleared on close");
+
+  // 4. browser_help card button opens panel in place and focuses Take control
+  const helpBtn = await page.waitForSelector(".browser-help-card button");
+  await helpBtn!.click();
+  await page.waitForSelector(".browser-panel-col .browser-shell.in-chat", { timeout: 5000 });
+  await waitFor(
+    async () =>
+      page.evaluate(() => {
+        const ae = document.activeElement;
+        return !!ae && ae.tagName === "BUTTON" && /Take control/i.test(ae.textContent || "");
+      }),
+    "Take control button receives focus from browser_help card",
+    3000,
+  );
+
+  // 5. Turn auto-open back ON -> starting a browser action opens the panel automatically
+  await page.goto(`${h.url}/settings/server`, { waitUntil: "networkidle0" });
+  const autoToggle2 = await page.waitForSelector('button[aria-label="Open the browser panel automatically when an agent starts browsing"]');
+  await autoToggle2!.click();
+  await page.goto(`${h.url}/chats/${dm.id}`, { waitUntil: "networkidle0" });
+  assert.equal(await page.$(".browser-panel-col"), null, "panel closed before browsing starts");
+  await h.app.browser.open(pip.id, dm.id, "https://dashboard.stripe.com/payouts");
+  await page.waitForSelector(".browser-panel-col .browser-shell.in-chat", { timeout: 5000 });
+  assert.ok(page.url().includes(`?browser=${pip.id}`), "auto-open updated URL");
+
+  // 6. Phone layout: opens top ~60% sheet with composer visible underneath, grabber expands to full screen
+  const phonePage = await browser.newPage();
+  try {
+    await phonePage.setViewport({ width: 390, height: 844, isMobile: true, hasTouch: true });
+    await phonePage.goto(`${h.url}/chats/${dm.id}?browser=${pip.id}`, { waitUntil: "domcontentloaded" });
+    await phonePage.waitForSelector(".browser-panel-col.sheet", { timeout: 5000 });
+    const composerVisible = await phonePage.evaluate(() => {
+      const c = document.querySelector(".composer");
+      if (!c) return false;
+      const r = c.getBoundingClientRect();
+      return r.height > 0 && r.bottom <= window.innerHeight + 2;
+    });
+    assert.equal(composerVisible, true, "composer visible underneath phone browser sheet");
+    const grabber = await phonePage.waitForSelector(".browser-sheet-grabber");
+    await grabber!.click();
+    await phonePage.waitForSelector(".browser-panel-col.sheet.expanded", { timeout: 3000 });
+  } finally {
+    await phonePage.close();
+  }
+
+  // No em dashes or en dashes anywhere
+  const html = await page.content();
+  assert.ok(!html.includes("—"), "no em dashes in in-chat browser UI");
+  assert.ok(!html.includes("–"), "no en dashes in in-chat browser UI");
+
+  await h.app.browser.stop(pip.id);
+});
+
+test("cross-branch: voice mode, call bar, floating pill, waveform and 390px header coexist cleanly with in-chat browser", async () => {
+  const pip = (await api.get("/api/agents")).json.agents.find((a: any) => a.handle === "pip");
+  const dm = (await api.get("/api/chats")).json.chats.find((c: any) => c.kind === "dm" && c.members.some((m: any) => m.id === pip.id));
+  assert.ok(dm, "Pip DM exists");
+
+  // Seed a short user message + short agent reply to stress floating pill clamping in a narrow 380px split
+  const { id } = await import("../server/src/crypto.ts");
+  const ownerId = (h.app.db.prepare("SELECT id FROM users LIMIT 1").get() as { id: string }).id;
+  h.app.db
+    .prepare("INSERT INTO messages(id, chat_id, author_type, author_id, kind, body, meta, ts) VALUES(?,?,?,?,?,?,?,?)")
+    .run(id("m_"), dm.id, "user", ownerId, "text", "Hi", "{}", Date.now() + 20);
+  h.app.db
+    .prepare("INSERT INTO messages(id, chat_id, author_type, author_id, kind, body, meta, ts) VALUES(?,?,?,?,?,?,?,?)")
+    .run(id("m_"), dm.id, "agent", pip.id, "text", "On it.", "{}", Date.now() + 30);
+
+  // Put Pip's browser in active browsing state
+  await h.app.browser.open(pip.id, dm.id, "https://dashboard.stripe.com/payouts");
+  await h.app.browser.read(pip.id, dm.id, "outline");
+  await h.app.browser.click(pip.id, dm.id, "e1");
+  const slot = (h.app.browser as any).slots.get(pip.id);
+  slot.status.state = "browsing";
+  (h.app.browser as any).emitStatus(slot);
+
+  const installVoiceStubs = () => {
+    class FakeRecognition {
+      lang = "";
+      continuous = false;
+      interimResults = false;
+      onstart: any = null;
+      onend: any = null;
+      onerror: any = null;
+      onresult: any = null;
+      start() {
+        this.onstart?.();
+      }
+      stop() {
+        this.onend?.();
+      }
+      abort() {}
+    }
+    class FakeUtterance {
+      text: string;
+      lang = "";
+      rate = 1;
+      voice: any = null;
+      onstart: any = null;
+      onend: any = null;
+      onerror: any = null;
+      constructor(t: string) {
+        this.text = t;
+      }
+    }
+    (window as any).SpeechRecognition = FakeRecognition;
+    (window as any).webkitSpeechRecognition = FakeRecognition;
+    (window as any).SpeechSynthesisUtterance = FakeUtterance;
+    Object.defineProperty(window, "speechSynthesis", {
+      configurable: true,
+      value: {
+        speaking: false,
+        pending: false,
+        speak() {},
+        cancel() {},
+        getVoices: () => [{ voiceURI: "v-en", name: "Samantha", lang: "en-US", default: true }],
+        addEventListener() {},
+        removeEventListener() {},
+      },
+    });
+  };
+
+  const p = await browser.newPage();
+  let phonePage: Page | null = null;
+  try {
+    await p.setViewport({ width: 1280, height: 900 });
+    await p.setCookie({ name: "cc_session", value: api.cookie.split("=")[1], url: h.url });
+    await p.evaluateOnNewDocument(installVoiceStubs);
+
+    // Force narrow desktop split (~380px convo column) and auto-open OFF so thumbnail test works cleanly too
+    await p.goto(h.url, { waitUntil: "domcontentloaded" });
+    await p.evaluate((uid: string) => {
+      localStorage.setItem(`cc:browser:prefs:${uid}`, JSON.stringify({ autoOpen: false, panelFraction: 0.62 }));
+    }, ownerId);
+
+    // 1. Open narrow split view (?browser=<pip.id>)
+    await p.goto(`${h.url}/chats/${dm.id}?browser=${pip.id}`, { waitUntil: "domcontentloaded" });
+    await p.waitForSelector(".chat-split.with-browser .browser-panel-col", { timeout: 5000 });
+    await p.waitForSelector(".m.me .bub", { timeout: 5000 });
+
+    // Check narrow split header: single row, no clip into browser panel
+    const splitHeader = await p.evaluate(() => {
+      const convo = document.querySelector(".convo")!.getBoundingClientRect();
+      const head = document.querySelector(".convo-head")!.getBoundingClientRect();
+      const btns = [...document.querySelectorAll(".convo-head .right button")].map((b) => b.getBoundingClientRect());
+      const title = document.querySelector(".convo-head h3")!.getBoundingClientRect();
+      return {
+        convoWidth: Math.round(convo.width),
+        headRight: Math.round(head.right),
+        titleWidth: Math.round(title.width),
+        btns: btns.map((r) => ({ top: Math.round(r.top), right: Math.round(r.right), bottom: Math.round(r.bottom) })),
+      };
+    });
+    assert.ok(splitHeader.convoWidth >= 378 && splitHeader.convoWidth <= 430, `narrow split convo width ~380px (${splitHeader.convoWidth})`);
+    assert.ok(splitHeader.titleWidth >= 60, `narrow split title stays readable (${splitHeader.titleWidth}px)`);
+    assert.ok(splitHeader.btns.every((b) => b.right <= splitHeader.headRight + 1), `narrow split header buttons stay inside header (${JSON.stringify(splitHeader)})`);
+
+    // Hover the short user bubble and short agent bubble -> floating pill must stay strictly inside .thread and never overlap .browser-panel-col
+    for (const sel of [".m.me .bub", ".m:not(.me) .bub"]) {
+      const els = await p.$$(sel);
+      const target = els.at(-1)!;
+      await target.hover();
+      await waitFor(
+        async () =>
+          p.evaluate((s) => {
+            const list = [...document.querySelectorAll(s)];
+            const m = list.at(-1)?.closest(".m");
+            const pill = m?.querySelector(".msg-actions") as HTMLElement | null;
+            return !!pill && parseFloat(getComputedStyle(pill).opacity) > 0.5;
+          }, sel),
+        `floating pill visible for ${sel}`,
+      );
+      const pillBox = await p.evaluate((s) => {
+        const list = [...document.querySelectorAll(s)];
+        const m = list.at(-1)!.closest(".m")!;
+        const pill = m.querySelector(".msg-actions")!.getBoundingClientRect();
+        const thread = document.querySelector(".thread")!.getBoundingClientRect();
+        const panel = document.querySelector(".browser-panel-col")!.getBoundingClientRect();
+        return {
+          pillLeft: Math.round(pill.left),
+          pillRight: Math.round(pill.right),
+          threadLeft: Math.round(thread.left),
+          threadRight: Math.round(thread.right),
+          panelLeft: Math.round(panel.left),
+        };
+      }, sel);
+      assert.ok(pillBox.pillLeft >= pillBox.threadLeft - 1, `${sel} pill stays inside left of thread (${JSON.stringify(pillBox)})`);
+      assert.ok(pillBox.pillRight <= pillBox.threadRight + 1, `${sel} pill stays inside right of thread (${JSON.stringify(pillBox)})`);
+      assert.ok(pillBox.pillRight <= pillBox.panelLeft + 1, `${sel} pill never goes under browser panel (${JSON.stringify(pillBox)})`);
+    }
+
+    // Composer waveform row fits inside the narrow split column
+    const micBtn = await p.waitForSelector('button[aria-label="Dictate"]', { timeout: 5000 });
+    await micBtn!.click();
+    await p.waitForSelector(".composer .field.is-recording .voice-wave-canvas", { timeout: 4000 });
+    const waveBox = await p.evaluate(() => {
+      const convo = document.querySelector(".convo")!.getBoundingClientRect();
+      const field = document.querySelector(".composer .field.is-recording")!.getBoundingClientRect();
+      const wave = document.querySelector(".voice-wave-canvas")!.getBoundingClientRect();
+      const cancel = document.querySelector('button[aria-label="Cancel"]')!.getBoundingClientRect();
+      const done = document.querySelector('button[aria-label="Done"]')!.getBoundingClientRect();
+      return {
+        convoRight: Math.round(convo.right),
+        fieldRight: Math.round(field.right),
+        waveWidth: Math.round(wave.width),
+        cancelRight: Math.round(cancel.right),
+        doneLeft: Math.round(done.left),
+      };
+    });
+    assert.ok(waveBox.fieldRight <= waveBox.convoRight + 1, `waveform field fits narrow split (${JSON.stringify(waveBox)})`);
+    assert.ok(waveBox.waveWidth >= 80 && waveBox.cancelRight < waveBox.doneLeft, `waveform canvas visible between Cancel and Done (${JSON.stringify(waveBox)})`);
+    await p.click('button[aria-label="Cancel"]');
+    await p.waitForSelector('textarea[aria-label="Message"]', { timeout: 4000 });
+
+    // 2. Full-screen voice mode covers the browser panel and ending returns to the split view
+    const vmBtn = await p.waitForSelector('button[aria-label="Voice mode"]', { timeout: 4000 });
+    await vmBtn!.click();
+    await p.waitForSelector(".vm-sheet.vm-call", { timeout: 4000 });
+    const overlayCheck = await p.evaluate(() => {
+      const sheet = document.querySelector(".vm-sheet.vm-call")!;
+      const sr = sheet.getBoundingClientRect();
+      const sz = parseInt(getComputedStyle(sheet).zIndex || "0", 10);
+      const panel = document.querySelector(".browser-panel-col")!;
+      const pz = parseInt(getComputedStyle(panel).zIndex || "0", 10);
+      return {
+        width: Math.round(sr.width),
+        height: Math.round(sr.height),
+        vw: window.innerWidth,
+        vh: window.innerHeight,
+        sz,
+        pz,
+      };
+    });
+    assert.equal(overlayCheck.width, overlayCheck.vw, "voice call covers full width including browser panel");
+    assert.equal(overlayCheck.height, overlayCheck.vh, "voice call covers full height");
+    assert.ok(overlayCheck.sz > overlayCheck.pz, `voice call z-index (${overlayCheck.sz}) > browser panel (${overlayCheck.pz})`);
+
+    // End call -> returns straight to split view with ?browser=<pip.id>
+    await p.keyboard.press("Escape");
+    await waitFor(async () => !(await p.$(".vm-sheet")), "voice call closes", 5000);
+    assert.ok(p.url().includes(`?browser=${pip.id}`), "ending voice call preserves split view URL");
+    assert.ok(await p.$(".browser-panel-col .browser-shell.in-chat"), "browser panel remains open after voice call ends");
+
+    // 3. Minimised call bar stacks cleanly ABOVE pinned browser thumbnail with zero overlap
+    await p.click('button[aria-label="Close browser"]');
+    await p.waitForSelector(".browser-thumb-pin .browser-thumb-card", { timeout: 4000 });
+    await (await p.waitForSelector('button[aria-label="Voice mode"]', { timeout: 4000 }))!.click();
+    await p.waitForSelector(".vm-sheet.vm-call", { timeout: 4000 });
+    await (await p.waitForSelector('button[aria-label="Show chat"]', { timeout: 4000 }))!.click();
+    await p.waitForSelector(".vm-call-bar", { timeout: 4000 });
+    const stackCheck = await p.evaluate(() => {
+      const bar = document.querySelector(".vm-call-bar")!.getBoundingClientRect();
+      const thumb = document.querySelector(".browser-thumb-pin")!.getBoundingClientRect();
+      return {
+        barTop: Math.round(bar.top),
+        barBottom: Math.round(bar.bottom),
+        thumbTop: Math.round(thumb.top),
+        thumbBottom: Math.round(thumb.bottom),
+      };
+    });
+    assert.ok(stackCheck.barBottom <= stackCheck.thumbTop + 1, `minimised call bar must stack above browser thumbnail without overlap (${JSON.stringify(stackCheck)})`);
+    await p.click(".vm-call-bar-end");
+    await waitFor(async () => !(await p.$(".vm-call-bar")), "call bar closed", 5000);
+
+    // 4. Phone 390px: header fits on one row with Browser + Voice mode + Info; moved items live in Info; sheet + waveform never fight
+    phonePage = await browser.newPage();
+    await phonePage.setViewport({ width: 390, height: 844, isMobile: true, hasTouch: true });
+    await phonePage.setCookie({ name: "cc_session", value: api.cookie.split("=")[1], url: h.url });
+    await phonePage.evaluateOnNewDocument(installVoiceStubs);
+    await phonePage.goto(`${h.url}/chats/${dm.id}`, { waitUntil: "domcontentloaded" });
+    await phonePage.waitForSelector(".convo-head .browser-chip", { timeout: 5000 });
+    await phonePage.waitForSelector('.convo-head button[aria-label="Voice mode"]', { timeout: 5000 });
+
+    const phoneHead = await phonePage.evaluate(() => {
+      const head = document.querySelector(".convo-head")!.getBoundingClientRect();
+      const title = document.querySelector(".convo-head h3")!.getBoundingClientRect();
+      const btns = [...document.querySelectorAll(".convo-head .right button")].map((b) => {
+        const r = b.getBoundingClientRect();
+        return { label: b.getAttribute("aria-label") || b.textContent?.trim(), top: Math.round(r.top), right: Math.round(r.right), width: Math.round(r.width) };
+      });
+      return { headRight: Math.round(head.right), titleWidth: Math.round(title.width), btns };
+    });
+    const tops = phoneHead.btns.map((b) => b.top);
+    assert.ok(Math.max(...tops) - Math.min(...tops) <= 6, `390px header buttons stay on one row (${JSON.stringify(phoneHead)})`);
+    assert.ok(phoneHead.btns.every((b) => b.right <= 390), `390px header buttons do not clip past viewport (${JSON.stringify(phoneHead)})`);
+    assert.ok(phoneHead.titleWidth >= 80, `390px chat title keeps readable width (${phoneHead.titleWidth}px)`);
+
+    // Info drawer holds Watch, Tasks, Files and Memory on phone
+    await phonePage.click('button[aria-label="Info"]');
+    await waitText(phonePage, /Watch Pip[\s\S]*Tasks[\s\S]*Files[\s\S]*What this chat remembers/, "Info drawer contains Watch, Tasks, Files, Memory", 5000);
+
+    // Phone browser sheet + composer waveform do not overlap
+    await phonePage.goto(`${h.url}/chats/${dm.id}?browser=${pip.id}`, { waitUntil: "domcontentloaded" });
+    await phonePage.waitForSelector(".browser-panel-col.sheet", { timeout: 5000 });
+    await (await phonePage.waitForSelector('button[aria-label="Dictate"]', { timeout: 5000 }))!.click();
+    await phonePage.waitForSelector(".composer .field.is-recording .voice-wave-canvas", { timeout: 4000 });
+    const phoneSheetWave = await phonePage.evaluate(() => {
+      const sheet = document.querySelector(".browser-panel-col.sheet")!.getBoundingClientRect();
+      const composer = document.querySelector(".composer")!.getBoundingClientRect();
+      return { sheetBottom: Math.round(sheet.bottom), composerTop: Math.round(composer.top), composerBottom: Math.round(composer.bottom) };
+    });
+    assert.ok(phoneSheetWave.composerTop >= phoneSheetWave.sheetBottom - 1, `phone composer waveform stays below browser sheet (${JSON.stringify(phoneSheetWave)})`);
+    assert.ok(phoneSheetWave.composerBottom <= 846, `phone composer waveform fits inside viewport (${JSON.stringify(phoneSheetWave)})`);
+  } finally {
+    await p.close();
+    await phonePage?.close();
+    await h.app.browser.stop(pip.id);
+  }
 });

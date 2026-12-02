@@ -17,6 +17,7 @@ import {
 } from "../api.ts";
 import { useBus, usePhone, useStore } from "../store.tsx";
 import { cropSquareAvatar } from "../ui/avatarCrop.ts";
+import { diffLines } from "../ui/diff.ts";
 import {
   APP_NAMES,
   AUTONOMY,
@@ -41,6 +42,8 @@ import {
 } from "../ui/ui.tsx";
 import { ChatAvatar, chatTitle, openDm } from "./Chats.tsx";
 import { ProviderModal } from "./Settings.tsx";
+import { AgentBrowserTab } from "./Browser.tsx";
+import { MailboxSection } from "./MailboxSection.tsx";
 
 interface EngineInfo {
   id: string;
@@ -121,7 +124,7 @@ function AgentsList({ active }: { active?: string }) {
 }
 
 // ================================================================ profile
-export function ProfileScreen({ id }: { id: string }) {
+export function ProfileScreen({ id, tab = "profile" }: { id: string; tab?: "profile" | "browser" }) {
   const { agent, upsertAgent, chat, go, fail, toast, isBuilder, isAdmin, reloadChats, reloadAgents } = useStore();
   const [chats, setChats] = useState<Chat[]>([]);
   const [mems, setMems] = useState<Memory[]>([]);
@@ -276,12 +279,7 @@ export function ProfileScreen({ id }: { id: string }) {
   const paused = a.status.state === "stopped" || a.status.state === "sleeping" || a.status.state === "crashed";
   const workingIn = a.status.chatId ? chat(a.status.chatId) : undefined;
   const bigBtn = (icon: string, label: string, onClick: () => void, disabled = false) => (
-    <button
-      className="btn"
-      disabled={disabled}
-      onClick={onClick}
-      style={{ flexDirection: "column", height: 64, width: 96, borderRadius: 16, gap: 2, borderColor: "transparent", boxShadow: "var(--sh-1)" }}
-    >
+    <button className="btn profile-action-btn" disabled={disabled} onClick={onClick}>
       <Icon n={icon} />
       <span className="small">{label}</span>
     </button>
@@ -293,26 +291,62 @@ export function ProfileScreen({ id }: { id: string }) {
     <div className="main">
       <AgentsList active={id} />
       <div className="convo pane" style={{ background: "var(--bg)" }}>
-        <div style={{ maxWidth: 580, margin: "0 auto", padding: "30px 24px 60px", width: "100%" }}>
-          <div style={{ textAlign: "center" }}>
-            <Blob style={a.style} colour={a.colour} src={a.avatarUrl} size={132} state={v} />
-            <h2 style={{ fontSize: 28, fontWeight: 700, letterSpacing: "-.02em", marginTop: 10 }}>{a.name}</h2>
-            <div className="muted">
-              {a.roleTitle || "Agent"} · @{a.handle} · joined {new Date(a.createdAt).toLocaleDateString(undefined, { day: "numeric", month: "short" })}
+        <div className={tab === "browser" ? "profile-wrap wide" : "profile-wrap"}>
+          {tab === "browser" ? (
+            <div className="profile-mini-head">
+              <Blob style={a.style} colour={a.colour} src={a.avatarUrl} size={48} state={v} />
+              <div className="grow" style={{ minWidth: 0 }}>
+                <h2 style={{ fontSize: 20, fontWeight: 700, letterSpacing: "-.02em", lineHeight: 1.2 }}>{a.name}</h2>
+                <div className="small muted ellip">
+                  {a.roleTitle || "Agent"} · @{a.handle}
+                </div>
+              </div>
+              <Seg
+                value={tab}
+                options={[
+                  ["profile", "Profile"],
+                  ["browser", "Browser"],
+                ]}
+                onChange={(next) => go(next === "browser" ? `/agents/${a.id}/browser` : `/agents/${a.id}`)}
+              />
             </div>
-            <div style={{ marginTop: 10 }}>
-              <StatusPill s={a.status} text={v === "working" ? `Working${workingIn ? ` in ${chatTitle(workingIn, agent)}` : ""}${a.status.detail ? `: ${a.status.detail.slice(0, 40)}` : ""}` : undefined} />
+          ) : (
+            <div style={{ textAlign: "center" }}>
+              <Blob style={a.style} colour={a.colour} src={a.avatarUrl} size={132} state={v} />
+              <h2 style={{ fontSize: 28, fontWeight: 700, letterSpacing: "-.02em", marginTop: 10 }}>{a.name}</h2>
+              <div className="muted">
+                {a.roleTitle || "Agent"} · @{a.handle} · joined {new Date(a.createdAt).toLocaleDateString(undefined, { day: "numeric", month: "short" })}
+              </div>
+              <div style={{ marginTop: 10 }}>
+                <StatusPill s={a.status} text={v === "working" ? `Working${workingIn ? ` in ${chatTitle(workingIn, agent)}` : ""}${a.status.detail ? `: ${a.status.detail.slice(0, 40)}` : ""}` : undefined} />
+              </div>
+              <div className="profile-actions">
+                {bigBtn("chat", "Message", message)}
+                {bigBtn("monitor", "Watch", () => go(`/agents/${a.id}/watch`))}
+                {bigBtn("globe", "Browser", () => go(`/agents/${a.id}/browser`))}
+                {bigBtn("memory", "Memory", () => go(`/memory?f=agent&id=${a.id}`))}
+                {isBuilder && (paused ? bigBtn("play", "Wake", () => action("wake")) : bigBtn("pause", "Pause", () => action("pause")))}
+                {isBuilder && bigBtn("file", "Export", exportAgent)}
+              </div>
+              <div style={{ marginTop: 18 }}>
+                <Seg
+                  full
+                  value={tab}
+                  options={[
+                    ["profile", "Profile"],
+                    ["browser", "Browser"],
+                  ]}
+                  onChange={(next) => go(next === "browser" ? `/agents/${a.id}/browser` : `/agents/${a.id}`)}
+                />
+              </div>
             </div>
-            <div className="row" style={{ justifyContent: "center", gap: 10, marginTop: 18, flexWrap: "wrap" }}>
-              {bigBtn("chat", "Message", message)}
-              {bigBtn("monitor", "Watch", () => go(`/agents/${a.id}/watch`))}
-              {bigBtn("memory", "Memory", () => go(`/memory?f=agent&id=${a.id}`))}
-              {isBuilder && (paused ? bigBtn("play", "Wake", () => action("wake")) : bigBtn("pause", "Pause", () => action("pause")))}
-              {isBuilder && bigBtn("file", "Export", exportAgent)}
-            </div>
-          </div>
+          )}
 
-          <div className="sect">Look</div>
+          {tab === "browser" ? (
+            <AgentBrowserTab agent={a} />
+          ) : (
+            <>
+              <div className="sect">Look</div>
           <div className="group">
             <div className="it avatar-ctrl-row" style={{ flexWrap: "wrap" }}>
               <Blob style={a.style} colour={a.colour} src={a.avatarUrl} size={44} />
@@ -540,6 +574,12 @@ export function ProfileScreen({ id }: { id: string }) {
             ))}
           </div>
 
+          <MailboxSection
+            a={a}
+            chats={chats}
+            onChatCreated={(created) => setChats((cur) => (cur.some((c) => c.id === created.id) ? cur : [created, ...cur]))}
+          />
+
           <div className="sect">Identity</div>
           <div className="group">
             <div className="it">
@@ -559,6 +599,8 @@ export function ProfileScreen({ id }: { id: string }) {
                 Remove {a.name}
               </button>
             </div>
+          )}
+            </>
           )}
         </div>
       </div>
@@ -584,64 +626,6 @@ export function ProfileScreen({ id }: { id: string }) {
 const cap = (s: string) => s.charAt(0).toUpperCase() + s.slice(1);
 
 // ================================================================ instruction history + LCS diff
-interface DiffLine {
-  type: "same" | "add" | "del";
-  text: string;
-}
-
-/** Line-by-line LCS diff comparing `base` (current) to `target` (chosen version). */
-function diffLines(base: string, target: string): DiffLine[] {
-  const a = base === "" ? [] : base.split("\n");
-  const b = target === "" ? [] : target.split("\n");
-  const n = a.length;
-  const m = b.length;
-  if (n * m > 250_000) {
-    let start = 0;
-    while (start < n && start < m && a[start] === b[start]) start++;
-    let endA = n - 1;
-    let endB = m - 1;
-    while (endA >= start && endB >= start && a[endA] === b[endB]) {
-      endA--;
-      endB--;
-    }
-    const out: DiffLine[] = [];
-    for (let i = 0; i < start; i++) out.push({ type: "same", text: a[i] });
-    for (let i = start; i <= endA; i++) out.push({ type: "del", text: a[i] });
-    for (let j = start; j <= endB; j++) out.push({ type: "add", text: b[j] });
-    for (let i = endA + 1; i < n; i++) out.push({ type: "same", text: a[i] });
-    return out;
-  }
-  const cols = m + 1;
-  const dp = new Uint32Array((n + 1) * cols);
-  for (let i = n - 1; i >= 0; i--) {
-    const row = i * cols;
-    const nextRow = (i + 1) * cols;
-    for (let j = m - 1; j >= 0; j--) {
-      if (a[i] === b[j]) dp[row + j] = dp[nextRow + j + 1] + 1;
-      else dp[row + j] = Math.max(dp[nextRow + j], dp[row + j + 1]);
-    }
-  }
-  const out: DiffLine[] = [];
-  let i = 0;
-  let j = 0;
-  while (i < n && j < m) {
-    if (a[i] === b[j]) {
-      out.push({ type: "same", text: a[i] });
-      i++;
-      j++;
-    } else if (dp[(i + 1) * cols + j] >= dp[i * cols + j + 1]) {
-      out.push({ type: "del", text: a[i] });
-      i++;
-    } else {
-      out.push({ type: "add", text: b[j] });
-      j++;
-    }
-  }
-  while (i < n) out.push({ type: "del", text: a[i++] });
-  while (j < m) out.push({ type: "add", text: b[j++] });
-  return out;
-}
-
 function formatVersionTime(ts: number): string {
   return new Date(ts).toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short" });
 }

@@ -11,8 +11,16 @@ import { Gateway } from "./gateway.ts";
 import { AgentRuntime } from "./agents/runtime.ts";
 import { ENGINES, dockerfileFor, REPO_ROOT, type ModelProvider } from "./agents/engines.ts";
 import { Triggers } from "./triggers.ts";
+import { PushService } from "./push.ts";
 import { SlackBridge } from "./bridges/slack.ts";
+import { TelegramManager, defaultPublicBaseUrl } from "./bridges/telegram.ts";
+import { MailboxManager, type MailClientFactory } from "./bridges/mailbox.ts";
 import { maxUploadBytes } from "./files.ts";
+import { PageStore } from "./pages.ts";
+import { JwksCache } from "./oauth.ts";
+import { BrowserManager } from "./browser/manager.ts";
+import type { BrowserBackend } from "./browser/types.ts";
+import { LoginVault } from "./logins.ts";
 
 const execFileP = promisify(execFile);
 
@@ -28,6 +36,26 @@ export interface AppConfig {
   warmOnBoot?: boolean;
   /** max upload size in MB (default 25, env CIRCLECHAT_MAX_UPLOAD_MB) */
   maxUploadMb?: number;
+  /** injectable fetch seam for OAuth token/JWKS/API calls in tests */
+  oauthFetch?: typeof fetch;
+  /** Telegram long-poll timeout in seconds (default 25; shorter in tests) */
+  telegramPollTimeoutSec?: number;
+  /** Telegram error backoff base in ms (default 1000; shorter in tests) */
+  telegramBackoffBaseMs?: number;
+  /** Mailbox poll interval in ms (default 2 minutes) */
+  mailPollIntervalMs?: number;
+  /** Injected IMAP/SMTP client factory (for tests) */
+  mailClientFactory?: MailClientFactory;
+  /** agent network egress policy (shared with agent browsers) */
+  egressMode?: "open" | "none" | "allowlist";
+  egressAllow?: string[];
+  /** Test/demo seam only: pluggable browser backend (never settable via config or API). */
+  browserBackend?: BrowserBackend;
+  /** Test-only timeout overrides for the browser manager. */
+  browserIdleMs?: number;
+  browserSlotWaitMs?: number;
+  browserControlIdleMs?: number;
+  browserAskTimeoutMs?: number;
 }
 
 export interface StoredProvider {
@@ -44,25 +72,36 @@ export class App {
   bus = new Bus();
   vault: Vault;
   svc: Services;
+  pages: PageStore;
   gateway: Gateway;
   runtime: AgentRuntime;
   triggers: Triggers;
+  push: PushService;
+  browser: BrowserManager;
+  logins: LoginVault;
   bridges = new Map<string, SlackBridge>();
+  telegram: TelegramManager;
+  mailboxes: MailboxManager;
   engineJobs = new Map<string, { state: "running" | "done" | "error"; log: string }>();
+  jwksCache = new JwksCache();
+  oauthFetch: typeof fetch;
   private orphanTimer?: NodeJS.Timeout;
 
   cfg: AppConfig;
 
   constructor(cfg: AppConfig) {
     this.cfg = cfg;
+    this.oauthFetch = cfg.oauthFetch ?? fetch;
     this.db = openDb(join(cfg.dataDir, "circlechat.db"));
     this.vault = new Vault(cfg.masterKey);
     this.svc = new Services(this.db, this.bus);
+    this.pages = new PageStore(this.db, this.svc, this.bus);
     this.gateway = new Gateway(this.db, this.svc, this.vault, {
       approvalTimeoutMs: cfg.approvalTtlMs,
       dataDir: cfg.dataDir,
       maxUploadBytes: maxUploadBytes(cfg.maxUploadMb),
     });
+    this.gateway.pages = this.pages;
     this.runtime = new AgentRuntime(this.db, this.svc, this.gateway, this.bus, {
       dataDir: cfg.dataDir,
       idleSleepMs: cfg.idleSleepMs ?? 15 * 60_000,
@@ -73,18 +112,58 @@ export class App {
     this.runtime.approvalTtlMs = cfg.approvalTtlMs;
     this.triggers = new Triggers(this.db, this.svc);
     this.gateway.triggers = this.triggers;
+    const isHosted = () => {
+      const h = json<{ consoleUrl?: string; instanceId?: string; secretId?: string }>(getSetting(this.db, "hosting") ?? "", {});
+      return !!(h.consoleUrl && h.instanceId && h.secretId);
+    };
+    this.push = new PushService(this.db, this.svc, this.gateway);
+    this.gateway.getOAuthFetch = () => this.oauthFetch;
+    this.telegram = new TelegramManager(this.db, this.svc, this.bus, this.gateway, {
+      dataDir: cfg.dataDir,
+      maxUploadBytes: maxUploadBytes(cfg.maxUploadMb),
+      pollTimeoutSec: cfg.telegramPollTimeoutSec,
+      backoffBaseMs: cfg.telegramBackoffBaseMs,
+      publicBaseUrl: () => defaultPublicBaseUrl(this.db, this.gateway.publicUrl),
+    });
+    this.mailboxes = new MailboxManager(this.db, this.svc, this.bus, this.vault, {
+      dataDir: cfg.dataDir,
+      maxUploadBytes: maxUploadBytes(cfg.maxUploadMb),
+      pollIntervalMs: cfg.mailPollIntervalMs,
+      clientFactory: cfg.mailClientFactory,
+      isHosted,
+    });
+    this.gateway.mailboxes = this.mailboxes;
+    this.browser = new BrowserManager(this.db, this.svc, this.bus, {
+      dataDir: cfg.dataDir,
+      isHosted,
+      egressMode: cfg.egressMode,
+      egressAllow: cfg.egressAllow,
+      backend: cfg.browserBackend,
+      idleMsOverride: cfg.browserIdleMs,
+      slotWaitMs: cfg.browserSlotWaitMs,
+      controlIdleMs: cfg.browserControlIdleMs,
+      askPersonTimeoutMs: cfg.browserAskTimeoutMs,
+    });
+    this.gateway.browser = this.browser;
+    this.logins = new LoginVault(this.db, this.vault);
+    this.gateway.logins = this.logins;
   }
 
   start(): void {
     // leftovers from a crash go first, then queued work and the warm-up start fresh containers
-    const swept = this.cfg.warmOnBoot ? this.runtime.sweepContainers().catch(() => 0) : Promise.resolve(0);
+    const swept = this.cfg.warmOnBoot
+      ? Promise.all([this.runtime.sweepContainers().catch(() => 0), this.browser.sweepOrphans().catch(() => 0)]).then(([a, b]) => a + b)
+      : Promise.resolve(0);
     void swept.then((n) => {
       if (n) console.log(`Removed ${n} agent container${n === 1 ? "" : "s"} left from the last run.`);
       this.runtime.resume();
       if (this.cfg.warmOnBoot) void this.runtime.warmRecent().catch(() => undefined);
     });
     this.triggers.start();
+    this.push.start();
     void this.startBridges();
+    this.telegram.startAll();
+    this.mailboxes.startAll();
     this.svc.cleanupOrphanFiles(this.cfg.dataDir);
     this.orphanTimer = setInterval(() => this.svc.cleanupOrphanFiles(this.cfg.dataDir), 3600_000);
     this.orphanTimer.unref();
@@ -92,7 +171,11 @@ export class App {
   async stop(): Promise<void> {
     clearInterval(this.orphanTimer);
     this.triggers.stop();
+    this.push.stop();
     for (const b of this.bridges.values()) b.stop();
+    this.telegram.stopAll();
+    this.mailboxes.stopAll();
+    await this.browser.shutdown();
     await this.runtime.shutdown();
     await this.gateway.closeAll();
     this.db.close();

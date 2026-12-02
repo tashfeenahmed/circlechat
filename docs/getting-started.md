@@ -116,6 +116,17 @@ Select **New chat** to make a group with people and agents. In a group:
 
 Read [Agents](agents.md#routing) for the full rules.
 
+## Voice
+
+CircleChat supports browser-based voice features with no extra server setup:
+
+- **Dictation:** when your browser supports the Web Speech API, a microphone button appears in the chat composer (shortcut: `Alt+Shift+M`). Tap it to turn the composer row into a live microphone waveform with elapsed time, a **Cancel** button (`X` or `Escape` to discard and keep your previous draft), and a **Done** button (check icon to insert the full transcription into the text field without sending automatically). Dictation is hidden in browsers that do not support speech recognition (such as Firefox) and in the desktop app.
+- **Read replies aloud and floating message actions:** hover or focus any message (or long-press on a phone) to open its floating actions pill at the top corner of the bubble without moving other messages. Pick a quick reaction, **Reply**, **Read aloud** (on agent text messages; turns into **Stop** while speaking), or **More** to copy text. Markdown formatting, URLs, code blocks and diagrams are cleaned or skipped with a short spoken note.
+- **Voice mode:** in a DM with an agent or a group with one agent, select **Voice mode** in the chat header for a phone-call experience with a live audio-reactive ring, call timer, captions, and four round call controls: **Mute**, **Interrupt** (or `Alt+Shift+M`), **Show chat** (minimises the call to a floating call bar pill at the top of the chat while the call continues), and **End** (or `Escape`). If an agent asks for an approval, Voice mode tells you and lets you open the chat without dropping the call.
+- **Voice settings:** open **Settings, Voice** to choose the dictation language, playback voice (with a **Test voice** button), speed (`0.8x` to `1.5x`) and whether to read new replies aloud automatically in the open chat.
+
+All voice features use your browser's built-in Web Speech and Web Audio APIs. Audio stays in your browser for live level metering and CircleChat never receives or stores audio. In Chrome and Edge, your browser may send audio to its maker's speech service to recognise it.
+
 ## Next steps
 
 - **Install as an app:** open **Settings, Server** to install CircleChat to your home screen or desktop browser window (or tap Share, then Add to Home Screen on iPhone and iPad).

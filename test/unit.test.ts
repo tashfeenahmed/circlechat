@@ -7,7 +7,21 @@ import { join } from "node:path";
 import { hashPassword, verifyPassword, Vault, hmac, safeEqual } from "../server/src/crypto.ts";
 import { openDb } from "../server/src/db.ts";
 import { appendToolCall, verifyChain, redact } from "../server/src/toollog.ts";
-import { parseCron, cronMatches, matches, render, isValidTimeZone, nextRun, describeCron, formatInZone, minIntervalMinutes, parseIsoInZone } from "../server/src/triggers.ts";
+import {
+  parseCron,
+  cronMatches,
+  matches,
+  render,
+  isValidTimeZone,
+  nextRun,
+  describeCron,
+  formatInZone,
+  minIntervalMinutes,
+  parseIsoInZone,
+  normalizeAgentTimeZone,
+  normalizeAgentCron,
+  parseAgentAt,
+} from "../server/src/triggers.ts";
 import { mentions, looksSecret } from "../server/src/services.ts";
 import { inspectAgentFolder } from "../server/src/importer.ts";
 import { newMasterKey } from "../server/src/app.ts";
@@ -489,4 +503,498 @@ test("drafts: keyed by user and chat, capped at 20000 chars, debounced, cleared 
   w.clearUser("u_1");
   assert.deepEqual(loadUserDrafts("u_1", storage), {});
   assert.deepEqual(loadUserDrafts("u_2", storage), { c_a: "other account draft" });
+});
+
+test("agent schedule helpers: natural at, cron variants, time zone aliases and actionable errors", () => {
+  // Time zone normalization
+  assert.equal(normalizeAgentTimeZone(""), "");
+  assert.equal(normalizeAgentTimeZone("Europe/Dublin"), "Europe/Dublin");
+  assert.equal(normalizeAgentTimeZone("america/new_york"), "America/New_York");
+  assert.equal(normalizeAgentTimeZone("EST"), "America/New_York");
+  assert.equal(normalizeAgentTimeZone("pst"), "America/Los_Angeles");
+  assert.equal(normalizeAgentTimeZone("gmt"), "UTC");
+  assert.throws(() => normalizeAgentTimeZone("Mars/Olympus"), /Omit tz.*Europe\/Dublin/);
+
+  // Cron normalization
+  assert.equal(normalizeAgentCron("0 9 * * MON-FRI"), "0 9 * * 1-5");
+  assert.equal(normalizeAgentCron("30 8 * * mon,wed,fri"), "30 8 * * 1,3,5");
+  assert.equal(normalizeAgentCron("0 9 1 JAN *"), "0 9 1 1 *");
+  assert.equal(normalizeAgentCron("0 0 9 * * 1-5"), "0 9 * * 1-5");
+  assert.equal(normalizeAgentCron("@daily"), "0 0 * * *");
+  assert.equal(normalizeAgentCron("@weekly"), "0 0 * * 0");
+  assert.throws(() => normalizeAgentCron("09:00"), /Use 5 fields.*0 9 \* \* 1-5/);
+
+  // Natural one-off 'at' parsing relative to Tue 1 Dec 2026 16:00 America/New_York (21:00Z)
+  const ref = Date.parse("2026-12-01T21:00:00Z");
+  assert.equal(new Date(parseAgentAt("2026-12-02T15:30:00", "America/New_York", ref)).toISOString(), "2026-12-02T20:30:00.000Z");
+  assert.equal(new Date(parseAgentAt("2026-12-02 15:30", "America/New_York", ref)).toISOString(), "2026-12-02T20:30:00.000Z");
+  assert.equal(new Date(parseAgentAt("2026-12-02 3:30pm", "America/New_York", ref)).toISOString(), "2026-12-02T20:30:00.000Z");
+  assert.equal(new Date(parseAgentAt("tomorrow 15:30", "America/New_York", ref)).toISOString(), "2026-12-02T20:30:00.000Z");
+  assert.equal(new Date(parseAgentAt("tomorrow at 9am", "America/New_York", ref)).toISOString(), "2026-12-02T14:00:00.000Z");
+  assert.equal(new Date(parseAgentAt("17:30", "America/New_York", ref)).toISOString(), "2026-12-01T22:30:00.000Z", "future time today stays today");
+  assert.equal(new Date(parseAgentAt("09:00", "America/New_York", ref)).toISOString(), "2026-12-02T14:00:00.000Z", "past time today rolls to tomorrow");
+  assert.equal(new Date(parseAgentAt("9am", "America/New_York", ref)).toISOString(), "2026-12-02T14:00:00.000Z");
+  assert.equal(parseAgentAt("in 30 minutes", "America/New_York", ref), ref + 30 * 60_000);
+  assert.equal(parseAgentAt("+2h", "America/New_York", ref), ref + 2 * 3600_000);
+  assert.ok(Number.isNaN(parseAgentAt("25:00", "America/New_York", ref)));
+  assert.ok(Number.isNaN(parseAgentAt("2026-02-31T10:00:00", "America/New_York", ref)));
+  assert.ok(Number.isNaN(parseAgentAt("sometime next week", "America/New_York", ref)));
+});
+
+test("engine configs advertise image input for opencode and openclaw custom providers", async () => {
+  const { ENGINES } = await import("../server/src/agents/engines.ts");
+  const { readFileSync } = await import("node:fs");
+  const home = mkdtempSync(join(tmpdir(), "cc-vision-"));
+  const provider = { id: "local", kind: "openai-compatible" as const, baseUrl: "http://127.0.0.1:1/v1", apiKey: "tok", models: ["my-vl-model"] };
+  const ctx = { agentId: "a_v", handle: "vis", home, work: join(home, "work"), model: "my-vl-model", provider, sandbox: "local" as const };
+
+  ENGINES.find((e) => e.id === "opencode")!.launch(ctx);
+  const ocCfg = JSON.parse(readFileSync(join(home, ".config/opencode/opencode.json"), "utf8"));
+  assert.equal(ocCfg.provider.circlechat.models["my-vl-model"].attachment, true);
+  assert.deepEqual(ocCfg.provider.circlechat.models["my-vl-model"].modalities.input, ["text", "image"]);
+
+  ENGINES.find((e) => e.id === "openclaw")!.launch(ctx);
+  const clawCfg = JSON.parse(readFileSync(join(home, ".openclaw/openclaw.json"), "utf8"));
+  assert.deepEqual(clawCfg.models.providers.circlechat.models[0].input, ["text", "image"]);
+});
+
+test("voice: feature detection hides dictation in Firefox and Electron", async () => {
+  const { isSpeechRecognitionSupported, isSpeechSynthesisSupported, isElectronDesktop } = await import("../web/src/ui/voice.ts");
+  class FakeRec {}
+  class FakeUtt {}
+  assert.equal(isSpeechRecognitionSupported({ SpeechRecognition: FakeRec, navigator: { userAgent: "Chrome/130" } }), true);
+  assert.equal(isSpeechRecognitionSupported({ webkitSpeechRecognition: FakeRec, navigator: { userAgent: "Chrome/130" } }), true);
+  assert.equal(isSpeechRecognitionSupported({ navigator: { userAgent: "Firefox/130" } }), false);
+  assert.equal(isElectronDesktop({ circlechatDesktop: {}, navigator: { userAgent: "Chrome/130" } }), true);
+  assert.equal(isSpeechRecognitionSupported({ webkitSpeechRecognition: FakeRec, circlechatDesktop: {} }), false);
+  assert.equal(isSpeechRecognitionSupported({ webkitSpeechRecognition: FakeRec, navigator: { userAgent: "Mozilla/5.0 Electron/34.0" } }), false);
+  assert.equal(isSpeechSynthesisSupported({ speechSynthesis: { speak() {} }, SpeechSynthesisUtterance: FakeUtt }), true);
+  assert.equal(isSpeechSynthesisSupported({}), false);
+});
+
+test("voice: settings storage, rate clamping, cursor insertion and voice grouping", async () => {
+  const { loadVoiceSettings, saveVoiceSettings, clampSpeechRate, hasSeenMicNotice, markMicNoticeSeen, insertAtCursor, groupVoicesByLanguage } =
+    await import("../web/src/ui/voice.ts");
+  const map = new Map<string, string>();
+  const storage = {
+    getItem: (k: string) => map.get(k) ?? null,
+    setItem: (k: string, v: string) => void map.set(k, v),
+    removeItem: (k: string) => void map.delete(k),
+  };
+  assert.deepEqual(loadVoiceSettings("u1", storage), { recognitionLang: "", voiceUri: "", rate: 1, autoRead: false });
+  assert.equal(clampSpeechRate(0.2), 0.8);
+  assert.equal(clampSpeechRate(2.4), 1.5);
+  assert.equal(clampSpeechRate(1.24), 1.2);
+  assert.equal(clampSpeechRate(Number.NaN), 1);
+
+  const saved = saveVoiceSettings("u1", { recognitionLang: "fr-FR", voiceUri: "v1", rate: 1.3, autoRead: true }, storage);
+  assert.deepEqual(saved, { recognitionLang: "fr-FR", voiceUri: "v1", rate: 1.3, autoRead: true });
+  assert.deepEqual(loadVoiceSettings("u1", storage), saved);
+  assert.deepEqual(loadVoiceSettings("u2", storage), { recognitionLang: "", voiceUri: "", rate: 1, autoRead: false });
+
+  assert.equal(hasSeenMicNotice("u1", storage), false);
+  markMicNoticeSeen("u1", storage);
+  assert.equal(hasSeenMicNotice("u1", storage), true);
+
+  assert.deepEqual(insertAtCursor("hello world", "warm", 6, 6), { text: "hello warm world", caret: 10 });
+  assert.deepEqual(insertAtCursor("hello", "world", 5, 5), { text: "hello world", caret: 11 });
+  assert.deepEqual(insertAtCursor("hello world", "there", 6, 11), { text: "hello there", caret: 11 });
+  assert.deepEqual(insertAtCursor("hello", "!", 5, 5), { text: "hello!", caret: 6 });
+
+  const groups = groupVoicesByLanguage([
+    { voiceURI: "a", name: "Zoe", lang: "en-US" },
+    { voiceURI: "b", name: "Amelie", lang: "fr-FR" },
+    { voiceURI: "c", name: "Alice", lang: "en-GB" },
+  ]);
+  assert.equal(groups.length, 2);
+  assert.deepEqual(
+    groups.find((g) => g.lang === "en")?.voices.map((v) => v.name),
+    ["Alice", "Zoe"],
+  );
+});
+
+test("voice: markdownToSpeech table tests", async () => {
+  const { markdownToSpeech } = await import("../web/src/ui/voice.ts");
+  const cases: [string, string, string][] = [
+    ["strips bold, italic, strike and keeps snake_case", "Use **bold**, *italic*, ~~old~~ and `chat_search` now.", "Use bold, italic, old and chat_search now."],
+    ["reads link text not URL and drops bare URLs", "See [the pricing page](https://example.com/pricing) or https://example.com/raw today.", "See the pricing page or today."],
+    ["keeps image alt text and drops URL", "Look at ![Weekly chart](/api/files/f1) here.", "Look at Weekly chart here."],
+    ["skips fenced code blocks", "Here is the fix:\n```ts\nconst x = 1;\n```\nDone.", "Here is the fix:\nCode block skipped.\nDone."],
+    ["skips mermaid and chart blocks", "Rollout:\n```mermaid\nflowchart LR\nA-->B\n```\nNext step.", "Rollout:\nDiagram skipped.\nNext step."],
+    ["skips chart blocks too", "```chart\nbar 1 2 3\n```", "Diagram skipped."],
+    ["reads callout blocks without the leading tone keyword", "```callout\ngood Friday closed **strong**.\n```", "Friday closed strong."],
+    [
+      "reads small tables row by row",
+      "| Plan | Price |\n| --- | --- |\n| Hosted | 29 euros |\n| Plus | 79 euros |",
+      "Plan: Hosted, Price: 29 euros. Plan: Plus, Price: 79 euros.",
+    ],
+    [
+      "skips large tables with a note",
+      "| A | B |\n| - | - |\n| 1 | a |\n| 2 | b |\n| 3 | c |\n| 4 | d |\n| 5 | e |\n| 6 | f |",
+      "Table skipped.",
+    ],
+    ["drops emoji shortcodes but keeps timestamps", "Launch at 09:00:00 :rocket: :thumbs_up: :+1: ready.", "Launch at 09:00:00 ready."],
+    ["turns headings and lists into spoken sentences", "## Status\n- **Signup:** fixed\n- [x] Ship Tuesday", "Status.\nSignup: fixed.\nShip Tuesday."],
+    ["strips @ on mentions while keeping emails", "Ask @wren or email maya@lumen.test.", "Ask wren or email maya@lumen.test."],
+  ];
+  for (const [name, input, expected] of cases) {
+    assert.equal(markdownToSpeech(input), expected, name);
+  }
+});
+
+test("voice: splitIntoSentences keeps abbreviations and caps long chunks", async () => {
+  const { splitIntoSentences } = await import("../web/src/ui/voice.ts");
+  assert.deepEqual(splitIntoSentences("First sentence. Second one! Is Dr. Smith here? Yes, at 3.14 pm."), [
+    "First sentence.",
+    "Second one!",
+    "Is Dr. Smith here?",
+    "Yes, at 3.14 pm.",
+  ]);
+  const long = "We checked the signup flow, updated the error copy, ran the integration suite, verified the mobile layout, and confirmed the build passes on Node twenty four.";
+  const parts = splitIntoSentences(long, 65);
+  assert.ok(parts.length >= 3, "splits long sentence into smaller chunks");
+  for (const p of parts) assert.ok(p.length <= 65, `chunk within limit: ${p}`);
+  assert.equal(parts.join(" ").replace(/\s+/g, " "), long);
+});
+
+test("voice: DictationController records in background, Done inserts, Cancel discards, Transcribing caps at 2s", async () => {
+  const { DictationController, computeRmsLevel, formatElapsedShort, formatCallTimer } = await import("../web/src/ui/voice.ts");
+  assert.equal(formatElapsedShort(0), "0:00");
+  assert.equal(formatElapsedShort(7_400), "0:07");
+  assert.equal(formatElapsedShort(72_000), "1:12");
+  assert.equal(formatCallTimer(0), "00:00");
+  assert.equal(formatCallTimer(42_000), "00:42");
+  assert.equal(formatCallTimer(72_000), "01:12");
+
+  // Silent audio buffer (all 128) -> 0; loud oscillating buffer -> high normalised level
+  assert.equal(computeRmsLevel(new Uint8Array(64).fill(128)), 0);
+  const loud = new Uint8Array(64).map((_, i) => (i % 2 === 0 ? 196 : 60));
+  assert.ok(computeRmsLevel(loud) > 0.7, "loud buffer yields strong waveform level");
+
+  let now = 0;
+  let nextTimer = 1;
+  const timers = new Map<number, { at: number; fn: () => void }>();
+  const advance = (ms: number) => {
+    now += ms;
+    while (true) {
+      const due = [...timers.entries()].filter(([, t]) => t.at <= now).sort((a, b) => a[1].at - b[1].at)[0];
+      if (!due) break;
+      timers.delete(due[0]);
+      due[1].fn();
+    }
+  };
+  let lastRec: any = null;
+  let asyncStop = false;
+  const driver: any = {
+    createRecognition() {
+      lastRec = {
+        lang: "",
+        continuous: false,
+        interimResults: false,
+        onstart: null,
+        onend: null,
+        onerror: null,
+        onresult: null,
+        stopped: false,
+        aborted: false,
+        start() {
+          this.onstart?.();
+        },
+        stop() {
+          this.stopped = true;
+          if (!asyncStop) this.onend?.();
+        },
+        abort() {
+          this.aborted = true;
+        },
+      };
+      return lastRec;
+    },
+    createUtterance: (t: string) => ({ text: t, lang: "", rate: 1, voice: null, onstart: null, onend: null, onerror: null }),
+    synthesis: null,
+    setTimeout(fn: () => void, ms: number) {
+      const id = nextTimer++;
+      timers.set(id, { at: now + ms, fn });
+      return id;
+    },
+    clearTimeout(id: number) {
+      timers.delete(id);
+    },
+    now: () => now,
+  };
+
+  const completed: string[] = [];
+  const ctrl = new DictationController({
+    driver,
+    lang: "en-US",
+    onComplete: (t) => completed.push(t),
+    onChange: () => {},
+  });
+
+  // 1. Background recognition accumulates speech without showing interim or emitting until Done
+  ctrl.start();
+  assert.equal(ctrl.snapshot.phase, "recording");
+  assert.equal(ctrl.snapshot.listening, true);
+  advance(3_000);
+  assert.ok(ctrl.snapshot.elapsedMs >= 2_500, "elapsed time updates while recording");
+  lastRec.onresult({ resultIndex: 0, results: [{ isFinal: false, length: 1, 0: { transcript: "launch is" } }] });
+  assert.equal(ctrl.snapshot.interim, "", "no interim transcript exposed during recording");
+  assert.deepEqual(completed, [], "nothing inserted before Done");
+  lastRec.onresult({ resultIndex: 0, results: [{ isFinal: true, length: 1, 0: { transcript: "launch is Tuesday" } }] });
+  assert.deepEqual(completed, [], "still buffered until Done");
+  ctrl.finish();
+  assert.equal(ctrl.snapshot.phase, "idle");
+  assert.deepEqual(completed, ["launch is Tuesday"]);
+
+  // 2. Async finalisation shows Transcribing state for at most 2 seconds
+  asyncStop = true;
+  ctrl.start();
+  lastRec.onresult({ resultIndex: 0, results: [{ isFinal: false, length: 1, 0: { transcript: "ship right after review" } }] });
+  ctrl.finish();
+  assert.equal(ctrl.snapshot.phase, "transcribing");
+  assert.equal(ctrl.snapshot.transcribing, true);
+  advance(1_900);
+  assert.equal(ctrl.snapshot.phase, "transcribing", "still waiting under 2s");
+  advance(200);
+  assert.equal(ctrl.snapshot.phase, "idle", "caps transcribing wait at 2s");
+  assert.deepEqual(completed, ["launch is Tuesday", "ship right after review"]);
+  asyncStop = false;
+
+  // 3. Cancel discards everything heard
+  ctrl.start();
+  lastRec.onresult({ resultIndex: 0, results: [{ isFinal: true, length: 1, 0: { transcript: "discard me" } }] });
+  ctrl.cancel();
+  assert.equal(ctrl.snapshot.phase, "idle");
+  assert.equal(ctrl.snapshot.error, "");
+  assert.equal(completed.length, 2, "cancelled transcript discarded");
+
+  // 4. Done with nothing heard restores composer with short hint
+  ctrl.start();
+  ctrl.finish();
+  assert.equal(ctrl.snapshot.phase, "idle");
+  assert.equal(ctrl.snapshot.error, "No speech heard.");
+
+  // 5. 8s of silence with no speech stops quietly with note
+  ctrl.start();
+  advance(8_000);
+  assert.equal(ctrl.snapshot.phase, "idle");
+  assert.equal(ctrl.snapshot.error, "No speech heard.");
+
+  // 6. Permission error shows clear guidance
+  ctrl.start();
+  lastRec.onerror({ error: "not-allowed" });
+  assert.equal(ctrl.snapshot.phase, "idle");
+  assert.match(ctrl.snapshot.error, /Microphone is blocked/);
+});
+
+test("voice: VoiceModeSession state machine transitions, calling, timer, minimise, interrupt, approval and timeouts", async () => {
+  const { VoiceModeSession } = await import("../web/src/ui/voice.ts");
+  let now = 0;
+  let nextTimer = 1;
+  const timers = new Map<number, { at: number; fn: () => void }>();
+  const advance = async (ms: number) => {
+    now += ms;
+    while (true) {
+      const due = [...timers.entries()].filter(([, t]) => t.at <= now).sort((a, b) => a[1].at - b[1].at)[0];
+      if (!due) break;
+      timers.delete(due[0]);
+      due[1].fn();
+      await Promise.resolve();
+    }
+  };
+
+  let activeRec: any = null;
+  let recCount = 0;
+  let wakeLocksAcquired = 0;
+  let wakeLocksReleased = 0;
+  const spoken: any[] = [];
+  let cancelCount = 0;
+
+  const driver: any = {
+    createRecognition() {
+      recCount++;
+      const r: any = {
+        id: recCount,
+        lang: "",
+        continuous: false,
+        interimResults: false,
+        onstart: null,
+        onend: null,
+        onerror: null,
+        onresult: null,
+        aborted: false,
+        start() {},
+        stop() {
+          this.onend?.();
+        },
+        abort() {
+          this.aborted = true;
+        },
+      };
+      activeRec = r;
+      return r;
+    },
+    createUtterance(text: string) {
+      return { text, lang: "", rate: 1, voice: null, onstart: null, onend: null, onerror: null };
+    },
+    synthesis: {
+      speak(u: any) {
+        spoken.push(u);
+      },
+      cancel() {
+        cancelCount++;
+      },
+      getVoices: () => [{ voiceURI: "v_en", name: "Alex", lang: "en-US" }],
+    },
+    async requestWakeLock() {
+      wakeLocksAcquired++;
+      const s = {
+        released: false,
+        async release() {
+          if (!this.released) {
+            this.released = true;
+            wakeLocksReleased++;
+          }
+        },
+      };
+      return s;
+    },
+    setTimeout(fn: () => void, ms: number) {
+      const id = nextTimer++;
+      timers.set(id, { at: now + ms, fn });
+      return id;
+    },
+    clearTimeout(id: number) {
+      timers.delete(id);
+    },
+    now: () => now,
+  };
+
+  const sent: string[] = [];
+  const states: string[] = [];
+  const endedReasons: string[] = [];
+  const session = new VoiceModeSession({
+    driver,
+    agentName: "Wren",
+    lang: "en-US",
+    voiceUri: "v_en",
+    rate: 1.2,
+    onSend: async (t) => {
+      sent.push(t);
+    },
+    onChange: (s) => {
+      if (states.at(-1) !== s.state) states.push(s.state);
+    },
+    onEnd: (r) => endedReasons.push(r),
+  });
+
+  // Start -> brief Calling state -> Listening + wake lock + call timer
+  session.start();
+  await Promise.resolve();
+  assert.equal(session.snapshot.state, "calling");
+  assert.equal(wakeLocksAcquired, 1);
+  assert.equal(session.snapshot.minimised, false);
+  await advance(700);
+  assert.equal(session.snapshot.state, "listening");
+  await advance(3_000);
+  assert.ok(session.snapshot.elapsedMs >= 3_000, "call timer ticks every second");
+
+  // Minimise and restore keep the call active and timer running
+  session.minimise();
+  assert.equal(session.snapshot.minimised, true);
+  assert.equal(session.snapshot.state, "listening");
+  await advance(2_000);
+  assert.ok(session.snapshot.elapsedMs >= 5_000, "call timer keeps running while minimised");
+  session.restore();
+  assert.equal(session.snapshot.minimised, false);
+
+  // Final result + 1.2s silence -> thinking -> sends message and stops recognition
+  const firstRec = activeRec;
+  firstRec.onresult({ resultIndex: 0, results: [{ isFinal: true, length: 1, 0: { transcript: "What is left for launch?" } }] });
+  assert.equal(session.snapshot.userCaption, "What is left for launch?");
+  await advance(1_100);
+  assert.equal(session.snapshot.state, "listening", "waits full 1.2s");
+  await advance(150);
+  assert.equal(session.snapshot.state, "thinking");
+  assert.deepEqual(sent, ["What is left for launch?"]);
+  assert.equal(firstRec.aborted, true, "recognition stopped while thinking");
+
+  // Agent reply arrives -> speaking (recognition paused) -> chunks spoken -> returns to listening
+  session.onAgentReply("Two items left. **Signup** is fixed.");
+  assert.equal(session.snapshot.state, "speaking");
+  assert.equal(spoken.length, 1);
+  assert.equal(spoken[0].text, "Two items left.");
+  assert.equal(spoken[0].rate, 1.2);
+  spoken[0].onend?.();
+  assert.equal(spoken.length, 2);
+  assert.equal(spoken[1].text, "Signup is fixed.");
+  const recCountBeforeEnd = recCount;
+  spoken[1].onend?.();
+  assert.equal(session.snapshot.state, "listening", "resumes listening after speech ends");
+  assert.equal(recCount, recCountBeforeEnd + 1);
+
+  // Interrupt during speaking immediately cancels synthesis and listens again
+  activeRec.onresult({ resultIndex: 0, results: [{ isFinal: true, length: 1, 0: { transcript: "Tell me more" } }] });
+  await advance(1_200);
+  session.onAgentReply("Sentence one. Sentence two.");
+  assert.equal(session.snapshot.state, "speaking");
+  const cancelsBefore = cancelCount;
+  session.interrupt();
+  assert.ok(cancelCount > cancelsBefore, "interrupt cancels synthesis");
+  assert.equal(session.snapshot.state, "listening");
+
+  // Mute and unmute
+  session.toggleMute();
+  assert.equal(session.snapshot.state, "muted");
+  session.toggleMute();
+  assert.equal(session.snapshot.state, "listening");
+
+  // Approval card transitions to approval state, speaks notice, and minimising lets user read chat while call stays open
+  activeRec.onresult({ resultIndex: 0, results: [{ isFinal: true, length: 1, 0: { transcript: "Post the tweet" } }] });
+  await advance(1_200);
+  session.onAgentNeedsApproval();
+  assert.equal(session.snapshot.state, "approval");
+  assert.equal(session.snapshot.approvalNote, "Wren needs your approval in the chat.");
+  assert.equal(spoken.at(-1).text, "Wren needs your approval in the chat.");
+  spoken.at(-1).onend?.();
+  assert.equal(session.snapshot.state, "approval", "stays on approval screen until user acts");
+  session.minimise();
+  assert.equal(session.snapshot.minimised, true);
+  session.onAgentReply("Posted to X.");
+  assert.equal(session.snapshot.state, "speaking", "agent reply after minimised approval resumes speech");
+  spoken.at(-1).onend?.();
+  assert.equal(session.snapshot.state, "listening");
+
+  // Tab hidden > 30s ends cleanly, preserves final elapsedMs and releases wake lock
+  session.onVisibilityChange(true);
+  await advance(29_000);
+  assert.equal(session.snapshot.state, "listening");
+  session.onVisibilityChange(false); // came back in time
+  await advance(5_000);
+  assert.equal(session.snapshot.state, "listening");
+  session.onVisibilityChange(true);
+  await advance(30_000);
+  assert.equal(session.snapshot.state, "ended");
+  assert.equal(session.snapshot.endReason, "tab_hidden");
+  assert.equal(session.snapshot.minimised, false);
+  assert.ok(session.snapshot.elapsedMs >= 60_000, "preserves final call duration");
+  assert.deepEqual(endedReasons, ["tab_hidden"]);
+  assert.equal(wakeLocksReleased, wakeLocksAcquired);
+
+  // Separate session: 2 minutes with no speech ends cleanly
+  const s2 = new VoiceModeSession({
+    driver,
+    agentName: "Wren",
+    lang: "en-US",
+    onSend: async () => {},
+    onChange: () => {},
+  });
+  s2.start();
+  await advance(700);
+  assert.equal(s2.snapshot.state, "listening");
+  await advance(119_000);
+  assert.equal(s2.snapshot.state, "listening");
+  await advance(1_500);
+  assert.equal(s2.snapshot.state, "ended");
+  assert.equal(s2.snapshot.endReason, "no_speech");
 });

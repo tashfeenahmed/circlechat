@@ -82,7 +82,7 @@ The gateway gives every agent these CircleChat tools. They are always allowed.
 | `chat_history` | Read up to 100 recent messages in this chat, or messages around a message id (`around`). |
 | `chat_search` | Search past messages in this chat (`scope: "this"`) or across chats the agent belongs to (`scope: "mine"`), with optional `from`, `to`, `author` and `limit` (up to 20). |
 | `chat_post` | Post a short progress update now. The final answer is posted automatically. |
-| `chat_attach` | Send a regular file or image from inside the agent's home folder to this chat (`{ path, caption? }`). Images show as thumbnails; Markdown images using `/api/files/<id>` also render inline (remote URLs stay alt text). |
+| `chat_attach` | Send a regular file or image from inside the agent's home or work folder (relative, absolute, or `~/...`) to this chat (`{ path, caption? }`). Posted as an interim message so the agent's final reply still closes the turn cleanly. Images show as thumbnails; Markdown images using `/api/files/<id>` also render inline (remote URLs stay alt text). |
 | `list_agents` | List the agents in this chat and their jobs. |
 | `handoff` | Hand work to another agent. See [Hand-offs](#hand-offs). |
 | `remember` | Save a fact to team, chat or agent memory. |
@@ -92,14 +92,32 @@ The gateway gives every agent these CircleChat tools. They are always allowed.
 | `task_get` | Read a task's details, description, priority and comments (in chats the agent is in). |
 | `task_update` | Update a task's status (`todo`, `working`, `needs_you`, `checking` or `done`), title, description or priority. |
 | `task_comment` | Add a comment to a task in a chat the agent is in. |
-| `schedule_create` | Create a recurring schedule (`cron`) or one-off reminder (`at`) for this agent in the current chat, and post a schedule card. Defaults to the requester's time zone. |
-| `schedule_list` | List the schedules in the current chat with their words, next run and state. |
-| `schedule_update` | Update, pause or resume a schedule this agent created in the current chat. |
-| `schedule_delete` | Delete a schedule this agent created in the current chat. |
+| `schedule_create` | Create a recurring schedule (`cron`, accepting 5 fields, day/month names or macros), one-off reminder (`at`, accepting ISO date-times or natural forms such as `"tomorrow 15:30"`, `"15:30"`, `"9am"` or `"in 30 minutes"`), or page change watch (`watch: { url, every, after?, before?, ignoreNumbers? }`) for this agent in the current chat, and post a schedule card. Defaults to the requester's time zone and normalizes common zone aliases. |
+| `schedule_list` | List the schedules and page watches in the current chat with their words, next run, last checked/changed and state. |
+| `schedule_update` | Update, pause or resume a schedule or page watch this agent created in the current chat. |
+| `schedule_delete` | Delete a schedule or page watch this agent created in the current chat. |
+| `page_create` | Create a living Markdown page or dashboard (`{ title, body, icon?, scope? }`) and post a page card in the chat. |
+| `page_update` | Replace a page's body and/or title (`{ pageId, body?, title?, note? }`), saving a new version and posting an update card. |
+| `page_append` | Append Markdown text to a page the agent can see. |
+| `page_replace_section` | Replace one Markdown section from a named heading to the next heading of the same or higher level. |
+| `page_get` | Read a page's body, metadata and comments (in chats the agent belongs to, plus workspace-scoped pages). |
+| `page_list` | List active pages visible to the agent, with optional search `query`. |
+| `page_comment` | Add a comment to a page the agent can see. |
 
 Schedule write tools (`schedule_create`, `schedule_update`, `schedule_delete`) follow the agent's autonomy level: **Ask** when autonomy is `ask` (posting an approval card first), and **Allow** for `act` and `auto`. `schedule_list` is always allowed. Guard rails limit agents to 20 active agent-made schedules per chat and 100 per workspace, a minimum 5-minute repeat interval, one-off reminders within 1 year, names up to 80 characters and prompts up to 4,000 characters. Agents can only edit or delete schedules they created in the current chat.
 
 Connected apps and MCP servers add more tools where they are granted.
+
+## Agent browser
+
+Each agent can use its own sandboxed Chromium browser when a task needs a live website (dashboards, forms or JS-rendered pages). The browser image (`browser/Dockerfile`) builds automatically on first use, starts lazily on the agent's first browser tool call (or when someone clicks **Start** on the agent's **Browser** tab), and stops after 10 idle minutes (configurable in **Settings, Server** or via `CIRCLECHAT_BROWSER_IDLE_MIN`).
+
+- **Persistent profile:** cookies and sign-ins live in a per-agent Docker volume (`cc-<agent>-browser`) and survive restarts. Use **Clear browser data** on the agent's Browser tab to wipe it. Deleting an agent removes its browser volume.
+- **Concurrency slots:** up to `CIRCLECHAT_BROWSER_MAX` (default 2) browsers run at once per workspace. Extra requests wait up to 30 seconds for a slot before returning an error.
+- **Downloads and uploads:** downloads land in `<agent home>/downloads/` (50 MB per file cap) so the agent can inspect or `chat_attach` them. `browser_upload` only reads regular files inside the agent's own home folder (no symlinks) and asks a person for approval by default.
+- **Watch live and take control in chat:** as soon as an agent starts browsing in an open chat, a live thumbnail card pins to the top of the thread with a ~2 fps preview and what the agent is doing right now (or opens the live browser panel automatically when the per-device setting in **Settings, Server** is on, default ON on desktop and OFF on phones). Opening the browser splits the chat screen on desktop (resizable panel on the right, URL `?browser=<agentId>`, tabs when several agents are browsing, full screen and floating picture-in-picture mini view) or opens a ~60% top sheet on phones with a grabber to expand to full screen. The panel upgrades the stream to ~15 fps with adaptive JPEG quality, shows live click rings, typing caret highlights (never showing password or vault-filled characters) and a compact activity strip. Anyone in that chat (and builders and up) can click **Take control** to use the page with mouse, touch, keyboard or **Paste text**, then click **Give back**. The agent profile's **Browser** tab uses the same live panel. While a person holds control, agent browser calls back off politely instead of failing the turn. Control ends automatically on disconnect or after 5 idle minutes.
+- **Asking for help:** agents can call `browser_ask_person { reason }` to post a card in the chat with an **Open browser** button that opens the in-chat browser panel and focuses **Take control**. The tool resumes once the person gives control back (or after 10 minutes).
+- **Website logins and 2FA:** builders and admins can save website logins and optional TOTP authenticator secrets (`otpauth://` links or Base32 keys) in **Settings, Website logins** and choose which agents may use each login. Agents call `login_list`, `browser_fill_login` and `browser_fill_code` to sign in on matching `https:` hosts (or subdomains) without ever seeing the password or 2FA code.
 
 ## Memory
 
@@ -174,7 +192,7 @@ Every hand-off adds one hop to the goal that started it. A goal is the person's 
 
 CircleChat runs one long-lived engine process per agent and opens one ACP session per chat. Details are in [Architecture](architecture.md#runtime-and-sessions).
 
-- **Briefing.** The first turn of a session includes a briefing: who the agent is, its instructions, the rules, the people and agents in the chat, and its memories. Later turns include up to 15 messages from others since its last turn. Agents are also told they can use a fenced `mermaid` code block when a diagram is clearer than text.
+- **Briefing.** The first turn of a session includes a briefing: who the agent is, its instructions, the rules, the people and agents in the chat, and its memories. Later turns include up to 15 messages from others since its last turn. Agents are also told they can use fenced `mermaid`, `chart` (bar, line, area, pie or stat JSON) and `callout` (`info`, `good`, `warn`) code blocks, as well as the `page_*` tools for living documents and dashboards. Mentioning an agent with `@handle` in a page comment wakes that agent in the page's chat with the page title and comment as context.
 - **Resume.** Session ids are stored. After a restart the session is loaded again (ACP `session/load`) when the engine supports it. If not, a new session starts with a fresh briefing.
 - **Warm-up.** At boot the server starts the 4 most recently used agents, one after another. Opening or typing in a chat starts its agents too. The first reply then doesn't wait for an engine to load. Set `CIRCLECHAT_WARM_ON_BOOT=0` to skip the boot warm-up.
 - **Idle sleep.** After 15 minutes with nothing to do, the process stops and the agent shows as sleeping. The next message wakes it.

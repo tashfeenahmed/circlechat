@@ -3,9 +3,11 @@
 
 export class ApiError extends Error {
   status: number;
-  constructor(status: number, message: string) {
+  data: any;
+  constructor(status: number, message: string, data?: any) {
     super(message);
     this.status = status;
+    this.data = data;
   }
 }
 
@@ -26,7 +28,7 @@ async function call<T = any>(method: string, path: string, body?: unknown): Prom
   if (!res.ok) {
     const msg = (data && data.error) || `Something went wrong (${res.status})`;
     if (res.status === 401 && path !== "/api/login") window.dispatchEvent(new CustomEvent("cc:signedout"));
-    throw new ApiError(res.status, msg.charAt(0).toUpperCase() + msg.slice(1));
+    throw new ApiError(res.status, msg.charAt(0).toUpperCase() + msg.slice(1), data);
   }
   return data as T;
 }
@@ -101,12 +103,27 @@ export async function uploadAgentAvatar(agentId: string, blob: Blob): Promise<Ag
 
 // ---------------------------------------------------------------- shapes
 export type Role = "owner" | "admin" | "builder" | "member";
+export type OAuthProviderId = "google" | "microsoft";
+export interface OAuthProviderConfig {
+  id: OAuthProviderId;
+  configured: boolean;
+  clientId: string;
+  hasSecret: boolean;
+  tenant: string;
+  enabledLogin: boolean;
+  allowedDomains: string[];
+  autoJoin: boolean;
+  redirectUrl: string;
+  updatedAt: number;
+}
 export interface User {
   id: string;
   email: string;
   name: string;
   role: Role;
   tz?: string;
+  hasPassword?: boolean;
+  authProviders?: OAuthProviderId[];
   createdAt?: number;
 }
 export interface Invite {
@@ -123,6 +140,7 @@ export interface Invite {
   usedBy: string | null;
   usedByName: string;
   revokedAt: number | null;
+  emailedAt?: number | null;
   status: "pending" | "used" | "expired" | "revoked";
 }
 export interface ApiKey {
@@ -131,6 +149,24 @@ export interface ApiKey {
   prefix: string;
   createdAt: number;
   lastUsedAt: number | null;
+}
+export interface MailSettings {
+  configured: boolean;
+  source: "settings" | "env" | "none";
+  host: string;
+  port: number;
+  secure: boolean;
+  username: string;
+  hasPassword: boolean;
+  fromName: string;
+  fromEmail: string;
+  updatedAt: number | null;
+}
+export interface PushDevice {
+  id: string;
+  label: string;
+  createdAt: number;
+  lastOkAt: number | null;
 }
 export type AgentState = "stopped" | "starting" | "idle" | "working" | "waiting_approval" | "crashed" | "sleeping" | "budget";
 export interface AgentStatus {
@@ -186,6 +222,80 @@ export interface InstructionVersion {
   instructions: string;
 }
 
+export type BrowserRunState = "stopped" | "starting" | "idle" | "browsing" | "control" | "error";
+export interface BrowserRect {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+export type BrowserActionKind =
+  | "open"
+  | "back"
+  | "reload"
+  | "read"
+  | "click"
+  | "type"
+  | "select"
+  | "press"
+  | "scroll"
+  | "hover"
+  | "upload"
+  | "wait"
+  | "screenshot"
+  | "tabs"
+  | "switch_tab"
+  | "close_tab"
+  | "fill_login"
+  | "fill_code"
+  | "ask_person";
+export interface BrowserActionEvent {
+  id: string;
+  ts: number;
+  kind: BrowserActionKind;
+  text: string;
+  label?: string;
+  rect?: BrowserRect;
+  preview?: string;
+  masked?: boolean;
+  host?: string;
+}
+export interface BrowserStatus {
+  state: BrowserRunState;
+  url: string;
+  title: string;
+  chatId?: string;
+  controlBy: { userId: string; userName: string; since: number } | null;
+  needsPerson?: { reason: string; since: number } | null;
+  currentAction?: BrowserActionEvent | null;
+  viewers: number;
+  lastActiveAt: number;
+  error?: string;
+}
+export interface BrowserAvailability {
+  available: boolean;
+  enabled: boolean;
+  reason: string;
+  idleMin: number;
+  maxBrowsers: number;
+  dockerAvailable: boolean;
+  egressMode: "open" | "none" | "allowlist";
+}
+export interface WebsiteLogin {
+  id: string;
+  name: string;
+  host: string;
+  username: string;
+  hasTotp: boolean;
+  notes?: string;
+  agents?: string[];
+  createdBy?: string;
+  createdAt?: number;
+  updatedAt?: number;
+  lastUsedAt: number | null;
+  lastUsedBy?: string;
+}
+
 export interface Agent {
   id: string;
   handle: string;
@@ -205,13 +315,14 @@ export interface Agent {
   createdBy: string;
   createdAt: number;
   status: AgentStatus;
+  browser?: BrowserStatus;
   monthCostMicros: number;
 }
 export interface Member {
   type: "user" | "agent";
   id: string;
 }
-export type MsgKind = "text" | "plan" | "approval" | "handoff" | "memory" | "system" | "error" | "trigger" | "schedule";
+export type MsgKind = "text" | "plan" | "approval" | "handoff" | "memory" | "system" | "error" | "trigger" | "schedule" | "page" | "email" | "email_sent" | "browser_help";
 export interface MessageFile {
   id: string;
   name: string;
@@ -219,6 +330,46 @@ export interface MessageFile {
   size: number;
   width?: number;
   height?: number;
+}
+export type LibraryFileKind = "image" | "document" | "other";
+export type LibraryFileType = "image" | "document" | "spreadsheet" | "pdf" | "archive" | "other";
+export type LibraryFileSort = "modified" | "name" | "size";
+export type LibrarySortDir = "asc" | "desc";
+export interface LibrarySender {
+  type: "user" | "agent";
+  id: string;
+  name: string;
+  handle?: string;
+  style?: string;
+  colour?: string;
+  avatarUrl?: string | null;
+}
+export interface LibraryChatFacet {
+  id: string;
+  name: string;
+  kind: "group" | "dm" | "agents";
+}
+export interface LibraryFile {
+  id: string;
+  name: string;
+  size: number;
+  mime: string;
+  kind: LibraryFileKind;
+  fileType?: LibraryFileType;
+  width?: number;
+  height?: number;
+  chatId: string;
+  chatName: string;
+  chatKind: "group" | "dm" | "agents";
+  messageId: string;
+  ts: number;
+  sender: LibrarySender;
+}
+export interface LibraryFilesResponse {
+  files: LibraryFile[];
+  nextCursor: string | null;
+  chats?: LibraryChatFacet[];
+  senders?: LibrarySender[];
 }
 export interface ReplyMeta {
   id: string;
@@ -331,6 +482,19 @@ export interface Grant {
   type: "workspace" | "chat" | "agent";
   id?: string;
 }
+export type WatchInterval = "15m" | "30m" | "1h" | "6h" | "24h";
+export interface WatchSummary {
+  url: string;
+  host: string;
+  every: WatchInterval;
+  after: string;
+  before: string;
+  ignoreNumbers: boolean;
+  lastCheckedAt: number;
+  lastChangedAt: number;
+  lastError: string;
+  hasBaseline: boolean;
+}
 export interface Schedule {
   id: string;
   kind: "webhook" | "schedule";
@@ -348,8 +512,135 @@ export interface Schedule {
   createdByType: "user" | "agent";
   createdById: string;
   requestedBy: string;
+  watch?: WatchSummary | null;
   scheduleText: string;
   nextRunAt: number | null;
+}
+
+export type PageScope = "chat" | "workspace";
+export interface Page {
+  id: string;
+  title: string;
+  icon: string;
+  body: string;
+  chatId: string | null;
+  chatName: string;
+  scope: PageScope;
+  version: number;
+  createdByType: "user" | "agent";
+  createdById: string;
+  createdByName: string;
+  updatedByType: "user" | "agent";
+  updatedById: string;
+  updatedByName: string;
+  createdAt: number;
+  updatedAt: number;
+  archivedAt: number | null;
+  shared: boolean;
+  shareCreatedAt: number | null;
+  shareCreatedBy: string | null;
+  commentCount: number;
+}
+export interface PageSummary extends Omit<Page, "body"> {
+  excerpt: string;
+}
+export interface PageVersionSummary {
+  id: string;
+  pageId: string;
+  n: number;
+  title: string;
+  authorType: "user" | "agent";
+  authorId: string;
+  authorName: string;
+  note: string;
+  ts: number;
+  length: number;
+  preview: string;
+}
+export interface PageVersion extends PageVersionSummary {
+  body: string;
+}
+export interface PageComment {
+  id: string;
+  pageId: string;
+  authorType: "user" | "agent";
+  authorId: string;
+  authorName: string;
+  body: string;
+  ts: number;
+  resolvedAt: number | null;
+}
+
+export interface TelegramLink {
+  id: string;
+  botId: string;
+  chatId: string;
+  telegramChatId: string;
+  telegramTitle: string;
+  telegramType: string;
+  enabled: boolean;
+  createdAt: number;
+}
+export interface TelegramBot {
+  id: string;
+  botId: string;
+  username: string;
+  name: string;
+  status: "connecting" | "connected" | "rejected" | "unreachable" | "stopped";
+  error: string;
+  enabled: boolean;
+  linkCount: number;
+  links: TelegramLink[];
+  createdAt: number;
+}
+
+export type MailProviderId = "gmail" | "outlook" | "fastmail" | "icloud" | "yahoo" | "other";
+
+export interface MailErrorAdvice {
+  code: string;
+  summary: string;
+  fix: string;
+}
+
+export interface MailboxTestResult {
+  ok: boolean;
+  imap: { ok: boolean; detail: string; advice?: MailErrorAdvice };
+  smtp: { ok: boolean; detail: string; advice?: MailErrorAdvice };
+}
+
+export interface Mailbox {
+  id: string;
+  agentId: string;
+  chatId: string;
+  address: string;
+  imapHost: string;
+  imapPort: number;
+  imapSecure: boolean;
+  smtpHost: string;
+  smtpPort: number;
+  smtpSecure: boolean;
+  username: string;
+  hasPassword: boolean;
+  folder: string;
+  mode: "all" | "unread_only";
+  allowFrom: string;
+  markRead: boolean;
+  allowNewEmail: boolean;
+  allowPrivateNet: boolean;
+  allowInsecure: boolean;
+  instruction: string;
+  filterFrom: string;
+  filterSubject: string;
+  state: "connecting" | "connected" | "checking" | "paused" | "error" | "stopped";
+  lastError: string;
+  lastErrorAdvice?: MailErrorAdvice | null;
+  failStreak: number;
+  lastCheckedAt: number;
+  lastEmailAt: number;
+  receivedToday?: number;
+  sentToday?: number;
+  createdAt: number;
+  pausedAt: number | null;
 }
 
 export type BusEvent =
@@ -359,6 +650,8 @@ export type BusEvent =
   | { type: "reaction"; chatId: string; messageId: string; emoji: string; userId: string; added: boolean; reactions: { emoji: string; count: number; names: string[] }[] }
   | { type: "agent_status"; agentId: string; status: AgentStatus }
   | { type: "agent_activity"; agentId: string; chatId: string; entry: ActivityEntry; append?: boolean }
+  | { type: "browser_status"; agentId: string; chatId?: string; status: BrowserStatus }
+  | { type: "browser_action"; agentId: string; chatId?: string; action: BrowserActionEvent }
   | { type: "typing"; chatId: string; agentId: string; on: boolean }
   | { type: "approval"; approval: Approval }
   | { type: "task"; chatId: string; task: Task }
@@ -367,4 +660,8 @@ export type BusEvent =
   | { type: "chat"; chat: Chat }
   | { type: "delivery"; delivery: Delivery }
   | { type: "trigger"; chatId: string; trigger: any }
-  | { type: "trigger_deleted"; chatId: string; triggerId: string };
+  | { type: "trigger_deleted"; chatId: string; triggerId: string }
+  | { type: "page"; chatId: string; scope: PageScope; page?: PageSummary; pageId?: string; deleted?: boolean }
+  | { type: "page_comment"; chatId: string; scope: PageScope; pageId: string; comment?: PageComment; commentId?: string; deleted?: boolean }
+  | { type: "telegram_link"; chatId: string; botId: string; code?: string; link?: TelegramLink; removedBridgeId?: string }
+  | { type: "mailbox"; chatId: string; agentId: string; mailbox: Mailbox | null };

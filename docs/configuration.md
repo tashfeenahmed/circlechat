@@ -22,8 +22,12 @@ The server reads these in `server/src/index.ts`. The operator commands in `serve
 | `CIRCLECHAT_SEED` | none | Path to a seed file applied once on first boot, while there are no users. The file is deleted afterwards. See [Deployment](deployment.md#seed-file). |
 | `CIRCLECHAT_HEAD_SCRIPT` | none | Path to a JavaScript file of your own, such as your analytics. The server serves it at `/head.js` and every page loads it. CircleChat itself sends no usage data or error reports anywhere. |
 | `CIRCLECHAT_MAX_UPLOAD_MB` | `25` | Maximum size in megabytes for a file uploaded to a chat or attached by an agent. |
+| `CIRCLECHAT_BROWSER_IDLE_MIN` | `10` | Minutes of inactivity before an agent's browser container stops (can also be set in Settings, Server). |
+| `CIRCLECHAT_BROWSER_MAX` | `2` | Maximum number of agent browser containers running at once per workspace (1 to 10; can also be set in Settings, Server). |
 | `CIRCLECHAT_LOCAL_MODEL_URL` | none | Registers an OpenAI-compatible provider with the id `local` on first run, while no providers are saved yet. |
 | `CIRCLECHAT_LOCAL_MODELS` | none | Comma-separated model names for the `local` provider above. |
+| `CIRCLECHAT_SMTP_URL` | none | Outgoing SMTP fallback URL (`smtp://` or `smtps://`) when email settings are not saved in Settings, Email. |
+| `CIRCLECHAT_MAIL_FROM` | none | Default sender address for `CIRCLECHAT_SMTP_URL`, for example `CircleChat <noreply@example.com>`. |
 
 Other variables used only by tools and tests:
 
@@ -53,6 +57,8 @@ These are stored in the `settings` table and changed in the web app.
 | Monthly limit | Settings, Models and keys | none | A spending cap for the whole workspace, in dollars. When reached, no agent starts a new turn until next month. |
 | Per-agent budget | Agent profile, Spending | none | A monthly cap for one agent. |
 | Sandbox memory | Settings API (`sandboxMemory`) | `2g` | Memory limit for each agent container, such as `2g` or `512m`. An engine with a higher minimum (OpenClaw needs `4g`) always gets at least that. |
+| OAuth providers | Settings, Sign-in and app connections | none | Per-workspace Google and Microsoft OAuth client ID, encrypted client secret, Microsoft tenant (`common` by default), sign-in toggle and optional allowed domains for automatic joining. |
+| Agent browser | Settings, Server | on (self-host), off (hosted) | Turns per-agent browsers on or off, plus idle stop time (`browserIdleMin`, default 10 min) and maximum running browsers (`browserMax`, default 2). |
 | Memory paused | Memory | off | While paused, nobody can save new memories. |
 
 Two settings have no screen or API yet. You can set them directly in the database:

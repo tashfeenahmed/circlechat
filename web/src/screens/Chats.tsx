@@ -1,12 +1,38 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Chat list, conversation, composer with @mentions, group info drawer, new chat.
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ClipboardEvent as RCE, type DragEvent as RDE, type KeyboardEvent as RKE, type MutableRefObject, type ReactNode } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ClipboardEvent as RCE, type CSSProperties, type DragEvent as RDE, type KeyboardEvent as RKE, type MutableRefObject, type ReactNode, type TouchEvent as RTE } from "react";
 import { api, loadTemplates, uploadChatFile, type Agent, type AgentTemplate, type Approval, type Chat, type Member, type Message, type MessageFile, type ReactionSummary, type Schedule, type Task } from "../api.ts";
 import { clampDraft, MAX_DRAFT_LEN } from "../drafts.ts";
 import { useBus, useStore, isPhone, usePhone } from "../store.tsx";
 import { Lightbox, type LightboxImage } from "../ui/Lightbox.tsx";
 import { Markdown, extractLocalMdImages } from "../ui/Markdown.tsx";
-import { formatDateInZone, formatInZone } from "../schedule.ts";
+import { VoiceModeSheet } from "../ui/VoiceModeSheet.tsx";
+import { WaveformCanvas } from "../ui/Waveform.tsx";
+import { BrowserPanel, BrowserThumbnailCard } from "./Browser.tsx";
+import {
+  THUMB_IDLE_HIDE_MS,
+  chatUrlWithBrowser,
+  clampPanelFraction,
+  computePanelWidthPx,
+} from "../ui/browserPrefs.ts";
+import {
+  DICTATION_SHORTCUT_LABEL,
+  DictationController,
+  MIC_PRIVACY_NOTICE,
+  MicLevelMonitor,
+  SpeechQueue,
+  createBrowserVoiceDriver,
+  formatElapsedShort,
+  hasSeenMicNotice,
+  insertAtCursor,
+  isDictationShortcut,
+  isSpeechRecognitionSupported,
+  isSpeechSynthesisSupported,
+  markMicNoticeSeen,
+  resolveRecognitionLang,
+  type DictationSnapshot,
+} from "../ui/voice.ts";
+import { WATCH_CHECK_LABEL, formatDateInZone, formatInZone, type WatchInterval } from "../schedule.ts";
 import {
   AgentAv,
   Cluster,
@@ -15,9 +41,11 @@ import {
   Icon,
   MemberAv,
   Modal,
+  PersonAv,
   PriorityMark,
   StatusPill,
   UserAv,
+  ago,
   dayLabel,
   formatBytes,
   hhmm,
@@ -149,13 +177,17 @@ export function ChatList({ active }: { active?: string }) {
     const bodyText =
       m.kind === "plan"
         ? `Plan: ${m.body}`
-        : m.kind === "schedule"
-          ? `Schedule: ${m.body}`
-          : m.kind === "memory"
-            ? `Saved to memory: ${m.body}`
-            : m.kind === "approval"
-              ? m.body
-              : (m.authorType === "agent" ? plainMd(m.body) : m.body).replace(/\s+/g, " ").trim();
+        : m.kind === "page"
+          ? `Page: ${m.meta?.title || m.body}`
+          : m.kind === "schedule"
+            ? `${m.meta?.watch ? "Watch" : "Schedule"}: ${m.body}`
+            : m.kind === "browser_help"
+              ? `Browser: ${m.body}`
+            : m.kind === "memory"
+              ? `Saved to memory: ${m.body}`
+              : m.kind === "approval"
+                ? m.body
+                : (m.authorType === "agent" ? plainMd(m.body) : m.body).replace(/\s+/g, " ").trim();
     const text = bodyText || (files.length ? files.map((f) => f.name).join(", ") : "");
     return who ? `${who}: ${text}` : text;
   };
@@ -163,6 +195,14 @@ export function ChatList({ active }: { active?: string }) {
     const title = chatTitle(c, agent);
     const showDraft = hasDraft(c.id);
     const showUnread = !!c.unread && (c.id !== active || !!c.markedUnread) && (!!c.markedUnread || c.members.some((m) => m.type === "user" && m.id === me.id));
+    const isBrowsingHere = c.members.some((m) => {
+      if (m.type !== "agent") return false;
+      const br = agent(m.id)?.browser;
+      if (!br) return false;
+      const activeBr = br.state === "browsing" || br.state === "starting" || br.state === "control" || !!br.needsPerson;
+      if (!activeBr) return false;
+      return !br.chatId || br.chatId === c.id || c.kind === "dm";
+    });
     return (
       <div
         key={c.id}
@@ -204,6 +244,12 @@ export function ChatList({ active }: { active?: string }) {
         <div className="mid">
           <div className="t">
             <b>{title}</b>
+            {isBrowsingHere && (
+              <span className="chat-browser-mark" title="Agent is browsing" aria-label="Agent is browsing">
+                <i aria-hidden="true" />
+                <Icon n="globe" size="sm" />
+              </span>
+            )}
             {c.pinned && <Icon n="pin" size="sm" className="pin-ic" />}
             {showDraft ? (
               <span className="draft-pill" aria-label="Has a draft">
@@ -330,16 +376,17 @@ export function ChatList({ active }: { active?: string }) {
 }
 
 // ================================================================ screen
-export function ChatsScreen({ chatId, info }: { chatId?: string; info?: boolean }) {
+export function ChatsScreen({ chatId, info, msgId, browserAgentId }: { chatId?: string; info?: boolean; msgId?: string; browserAgentId?: string }) {
   const { chats, go } = useStore();
   useEffect(() => {
     if (!chatId && chats.length && !isPhone()) go(`/chats/${chats[0].id}`, true);
   }, [chatId, chats, go]);
+  const hasBrowser = !!browserAgentId && !!chatId && !info;
   return (
-    <div className={"main" + (info && chatId ? " drawer" : "")}>
+    <div className={"main" + (info && chatId ? " drawer" : "") + (hasBrowser ? " has-browser" : "")}>
       <ChatList active={chatId} />
       {chatId ? (
-        <Conversation key={chatId} chatId={chatId} info={!!info} />
+        <Conversation key={chatId} chatId={chatId} info={!!info} msgId={msgId} browserAgentId={info ? undefined : browserAgentId} />
       ) : (
         <div className="big-empty">
           <Empty icon="chat">Pick a chat, or start a new one.</Empty>
@@ -422,11 +469,12 @@ interface ReplyTarget {
   excerpt: string;
 }
 
-function Conversation({ chatId, info }: { chatId: string; info: boolean }) {
-  const { agent, user, me, go, fail, reloadChats } = useStore();
+function Conversation({ chatId, info, msgId, browserAgentId }: { chatId: string; info: boolean; msgId?: string; browserAgentId?: string }) {
+  const { agent, user, me, go, fail, toast, reloadChats, voiceSettings, browserPrefs, updateBrowserPrefs, pipBrowser, setPipBrowser } = useStore();
   const phone = usePhone();
   const [chat, setChat] = useState<Chat | null>(null);
   const [msgs, setMsgs] = useState<Message[]>([]);
+  const [loaded, setLoaded] = useState(false);
   const [more, setMore] = useState(false);
   const [approvals, setApprovals] = useState<Record<string, Approval>>({});
   const [typing, setTyping] = useState<Set<string>>(new Set());
@@ -434,12 +482,23 @@ function Conversation({ chatId, info }: { chatId: string; info: boolean }) {
   const [replyTo, setReplyTo] = useState<ReplyTarget | null>(null);
   const [flashId, setFlashId] = useState("");
   const [openActionsId, setOpenActionsId] = useState("");
+  const [speakingId, setSpeakingId] = useState("");
+  const [voiceMode, setVoiceMode] = useState(false);
+  const voiceModeRef = useRef(voiceMode);
+  voiceModeRef.current = voiceMode;
   const [lightbox, setLightbox] = useState<{ images: LightboxImage[]; index: number } | null>(null);
   const [dragging, setDragging] = useState(false);
   const dragDepth = useRef(0);
   const addFilesRef = useRef<((files: File[]) => void) | null>(null);
+  const speechRef = useRef<SpeechQueue | null>(null);
+  const voiceSettingsRef = useRef(voiceSettings);
+  voiceSettingsRef.current = voiceSettings;
+  const canSpeak = useMemo(() => isSpeechSynthesisSupported(), []);
+  const canDictate = useMemo(() => isSpeechRecognitionSupported(), []);
   const threadRef = useRef<HTMLDivElement>(null);
+  const splitRef = useRef<HTMLDivElement>(null);
   const stick = useRef(true);
+  const jumpedRef = useRef("");
   const readTimer = useRef<number | undefined>(undefined);
   const flashTimer = useRef<number | undefined>(undefined);
   const msgsRef = useRef(msgs);
@@ -447,10 +506,163 @@ function Conversation({ chatId, info }: { chatId: string; info: boolean }) {
   const moreRef = useRef(more);
   moreRef.current = more;
 
+  const openLightbox = useCallback((images: LightboxImage[], index: number) => setLightbox({ images, index }), []);
+
+  // In-chat browser panel, thumbnail card and resizable split state
+  const [focusControlSeq, setFocusControlSeq] = useState(0);
+  const [thumbDismissed, setThumbDismissed] = useState(false);
+  const [thumbIdleAgentId, setThumbIdleAgentId] = useState("");
+  const [sheetExpanded, setSheetExpanded] = useState(false);
+  const [splitWidth, setSplitWidth] = useState(0);
+  const [dragFraction, setDragFraction] = useState<number | null>(null);
+  const thumbIdleTimerRef = useRef<number | undefined>(undefined);
+  const manualClosedRef = useRef<Set<string>>(new Set());
+  const prevBrowserStateRef = useRef<Map<string, string>>(new Map());
+  const browserAgentIdRef = useRef(browserAgentId);
+  browserAgentIdRef.current = browserAgentId;
+  const browserPrefsRef = useRef(browserPrefs);
+  browserPrefsRef.current = browserPrefs;
+  const pipBrowserRef = useRef(pipBrowser);
+  pipBrowserRef.current = pipBrowser;
+  const infoRef = useRef(info);
+  infoRef.current = info;
+  const chatRef = useRef(chat);
+  chatRef.current = chat;
+
+  useEffect(() => {
+    setSheetExpanded(false);
+    setThumbDismissed(false);
+    setThumbIdleAgentId("");
+    clearTimeout(thumbIdleTimerRef.current);
+    manualClosedRef.current.clear();
+    prevBrowserStateRef.current.clear();
+  }, [chatId]);
+
+  // Seed initial browser states once agent records are loaded so opening a chat where an agent
+  // is already browsing does not mistake viewer-count updates for a fresh browsing start.
+  useEffect(() => {
+    if (!chat) return;
+    for (const m of chat.members) {
+      if (m.type !== "agent") continue;
+      const ag = agent(m.id);
+      if (ag && !prevBrowserStateRef.current.has(m.id)) {
+        prevBrowserStateRef.current.set(m.id, ag.browser?.state ?? "stopped");
+      }
+    }
+  }, [chat, agent]);
+
+  useEffect(() => {
+    if (!browserAgentId) setSheetExpanded(false);
+  }, [browserAgentId]);
+
+  useEffect(() => {
+    const el = splitRef.current;
+    if (!el || typeof ResizeObserver === "undefined") return;
+    const measure = () => setSplitWidth(el.clientWidth);
+    measure();
+    const ro = new ResizeObserver(measure);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [loaded, browserAgentId, phone]);
+
+  const openBrowser = useCallback(
+    (aid: string, focusControl = false) => {
+      if (!aid) return;
+      manualClosedRef.current.delete(aid);
+      setThumbDismissed(false);
+      setOpenActionsId("");
+      if (pipBrowserRef.current?.agentId === aid) setPipBrowser(null);
+      if (focusControl) setFocusControlSeq((n) => n + 1);
+      go(chatUrlWithBrowser(chatId, aid));
+    },
+    [chatId, go, setPipBrowser],
+  );
+
+  const closeBrowser = useCallback(
+    (aid?: string) => {
+      const targetId = aid || browserAgentIdRef.current;
+      if (targetId) manualClosedRef.current.add(targetId);
+      setSheetExpanded(false);
+      go(`/chats/${chatId}`);
+    },
+    [chatId, go],
+  );
+
+  const startResize = useCallback(
+    (startX: number) => {
+      const el = splitRef.current;
+      if (!el) return;
+      const rect = el.getBoundingClientRect();
+      if (rect.width <= 0) return;
+      let latest = browserPrefsRef.current.panelFraction;
+      const onMove = (ev: MouseEvent) => {
+        const nextWidth = rect.right - ev.clientX;
+        latest = clampPanelFraction(nextWidth / rect.width);
+        setDragFraction(latest);
+      };
+      const onUp = () => {
+        window.removeEventListener("mousemove", onMove);
+        window.removeEventListener("mouseup", onUp);
+        setDragFraction(null);
+        updateBrowserPrefs({ panelFraction: latest });
+      };
+      // Trigger once if already moved
+      if (startX) setDragFraction(latest);
+      window.addEventListener("mousemove", onMove);
+      window.addEventListener("mouseup", onUp);
+    },
+    [updateBrowserPrefs],
+  );
+
+  const stopSpeaking = useCallback(() => {
+    speechRef.current?.stop();
+    setSpeakingId("");
+  }, []);
+
+  const speakMessage = useCallback(
+    (m: Message) => {
+      if (!canSpeak) return;
+      if (!speechRef.current) speechRef.current = new SpeechQueue(createBrowserVoiceDriver());
+      const vs = voiceSettingsRef.current;
+      setSpeakingId(m.id);
+      const started = speechRef.current.speak(m.body, {
+        voiceUri: vs.voiceUri,
+        rate: vs.rate,
+        lang: resolveRecognitionLang(vs.recognitionLang),
+        onEnd: () => setSpeakingId((cur) => (cur === m.id ? "" : cur)),
+        onError: (msg) => {
+          setSpeakingId((cur) => (cur === m.id ? "" : cur));
+          toast(msg, true);
+        },
+      });
+      if (!started) setSpeakingId("");
+    },
+    [canSpeak, toast],
+  );
+
+  const toggleSpeak = useCallback(
+    (m: Message) => {
+      setOpenActionsId("");
+      if (speakingId === m.id) {
+        stopSpeaking();
+        return;
+      }
+      speakMessage(m);
+    },
+    [speakingId, speakMessage, stopSpeaking],
+  );
+
+  useEffect(() => {
+    return () => {
+      speechRef.current?.stop();
+      setSpeakingId("");
+    };
+  }, [chatId]);
+
   useEffect(() => {
     if (!openActionsId) return;
     const onDoc = (e: MouseEvent) => {
-      if (!(e.target as HTMLElement | null)?.closest(".msg-actions, .msg-more")) setOpenActionsId("");
+      if (!(e.target as HTMLElement | null)?.closest(".msg-actions, .msg-more, .msg-subpop")) setOpenActionsId("");
     };
     const onKey = (e: KeyboardEvent) => {
       if (e.key === "Escape") setOpenActionsId("");
@@ -540,26 +752,37 @@ function Conversation({ chatId, info }: { chatId: string; info: boolean }) {
       setMsgs(m.messages);
       setMore(m.messages.length >= 100);
       setApprovals(Object.fromEntries((ap.approvals as Approval[]).map((a) => [a.id, a])));
-      stick.current = true;
+      setLoaded(true);
+      if (!msgId) stick.current = true;
       markRead();
     } catch (e) {
       setErr((e as Error).message);
     }
-  }, [chatId, markRead]);
+  }, [chatId, markRead, msgId]);
   useEffect(() => {
     load();
   }, [load]);
+  useEffect(() => {
+    if (!loaded || !msgId || jumpedRef.current === msgId) return;
+    jumpedRef.current = msgId;
+    requestAnimationFrame(() => void jumpToMessage(msgId));
+  }, [loaded, msgId, jumpToMessage]);
 
   useBus((e) => {
     if (e.type === "hello") load();
     if (e.type === "message" && e.chatId === chatId) {
+      const isNew = !msgsRef.current.some((x) => x.id === e.message.id);
       setMsgs((l) => (l.some((x) => x.id === e.message.id) ? l : [...l, e.message]));
-      if (e.message.authorType === "agent")
+      if (e.message.authorType === "agent") {
         setTyping((t) => {
           const n = new Set(t);
           n.delete(e.message.authorId);
           return n;
         });
+        if (isNew && !voiceModeRef.current && voiceSettingsRef.current.autoRead && e.message.kind === "text" && !e.message.meta?.interim && e.message.body.trim()) {
+          speakMessage(e.message);
+        }
+      }
       markRead();
     }
     if (e.type === "message_updated" && e.chatId === chatId)
@@ -585,6 +808,60 @@ function Conversation({ chatId, info }: { chatId: string; info: boolean }) {
       });
     if (e.type === "approval") setApprovals((m) => ({ ...m, [e.approval.id]: e.approval }));
     if (e.type === "chat" && e.chat.id === chatId) setChat((c) => ({ ...(c ?? e.chat), ...e.chat }));
+    if (e.type === "browser_status" || e.type === "browser_action") {
+      const c = chatRef.current;
+      const inThisChat =
+        !!c &&
+        c.members.some((m) => m.type === "agent" && m.id === e.agentId) &&
+        (!e.chatId || e.chatId === chatId || c.kind === "dm");
+      if (!inThisChat) return;
+      if (e.type === "browser_status") {
+        const prev = prevBrowserStateRef.current.get(e.agentId);
+        const st = e.status.state;
+        prevBrowserStateRef.current.set(e.agentId, st);
+        if (st === "stopped") {
+          manualClosedRef.current.delete(e.agentId);
+          clearTimeout(thumbIdleTimerRef.current);
+          setThumbIdleAgentId((cur) => (cur === e.agentId ? "" : cur));
+          setThumbDismissed(false);
+        } else if (st === "idle" && !e.status.needsPerson) {
+          manualClosedRef.current.delete(e.agentId);
+          // Keep thumbnail briefly after going idle, then disappear cleanly
+          setThumbIdleAgentId(e.agentId);
+          clearTimeout(thumbIdleTimerRef.current);
+          thumbIdleTimerRef.current = window.setTimeout(() => {
+            setThumbIdleAgentId((cur) => (cur === e.agentId ? "" : cur));
+          }, THUMB_IDLE_HIDE_MS);
+        } else if (st === "browsing" || st === "starting" || !!e.status.needsPerson) {
+          clearTimeout(thumbIdleTimerRef.current);
+          setThumbIdleAgentId(e.agentId);
+          if (
+            st === "browsing" &&
+            prev !== undefined &&
+            prev !== "browsing" &&
+            browserPrefsRef.current.autoOpen &&
+            !browserAgentIdRef.current &&
+            !pipBrowserRef.current &&
+            !infoRef.current &&
+            !manualClosedRef.current.has(e.agentId)
+          ) {
+            go(chatUrlWithBrowser(chatId, e.agentId));
+          }
+        }
+      } else if (e.type === "browser_action") {
+        clearTimeout(thumbIdleTimerRef.current);
+        setThumbIdleAgentId(e.agentId);
+        if (
+          browserPrefsRef.current.autoOpen &&
+          !browserAgentIdRef.current &&
+          !pipBrowserRef.current &&
+          !infoRef.current &&
+          !manualClosedRef.current.has(e.agentId)
+        ) {
+          go(chatUrlWithBrowser(chatId, e.agentId));
+        }
+      }
+    }
   });
 
   // stay pinned to the bottom unless the reader scrolled up
@@ -595,6 +872,7 @@ function Conversation({ chatId, info }: { chatId: string; info: boolean }) {
   const onScroll = () => {
     const el = threadRef.current;
     if (el) stick.current = el.scrollHeight - el.scrollTop - el.clientHeight < 80;
+    if (openActionsId) setOpenActionsId("");
   };
   const loadEarlier = async () => {
     if (!msgs.length) return;
@@ -622,6 +900,7 @@ function Conversation({ chatId, info }: { chatId: string; info: boolean }) {
   const agentsHere = chat.members.filter((m) => m.type === "agent").map((m) => agent(m.id)).filter(Boolean) as Agent[];
   const people = chat.members.filter((m) => m.type === "user");
   const dmAgent = chat.kind === "dm" ? agentsHere[0] : undefined;
+  const voiceAgent = chat.kind !== "agents" && agentsHere.length === 1 ? agentsHere[0] : undefined;
   const title = chatTitle(chat, agent);
   const memberNames = [
     ...[...people].sort((x) => (x.id === me.id ? -1 : 1)).map((m) => (m.id === me.id ? "You" : (user(m.id)?.name ?? "someone"))),
@@ -654,126 +933,276 @@ function Conversation({ chatId, info }: { chatId: string; info: boolean }) {
     if (dropped.length) addFilesRef.current?.(dropped);
   };
 
+  const browsingAgents = agentsHere.filter(
+    (a) =>
+      a.browser &&
+      ["starting", "browsing", "control", "idle"].includes(a.browser.state) &&
+      (!a.browser.chatId || a.browser.chatId === chat.id || dmAgent?.id === a.id),
+  );
+  const activeBrowserAgent =
+    browsingAgents.find((a) => !!a.browser?.needsPerson) ??
+    browsingAgents.find((a) => a.browser?.state === "browsing" || a.browser?.state === "control" || a.browser?.state === "starting") ??
+    browsingAgents[0];
+
+  const liveThumbAgent =
+    browsingAgents.find((a) => !!a.browser?.needsPerson || a.browser?.state === "browsing" || a.browser?.state === "starting" || a.browser?.state === "control") ??
+    (thumbIdleAgentId ? browsingAgents.find((a) => a.id === thumbIdleAgentId && a.browser?.state === "idle") : undefined);
+
+  const panelAgent = browserAgentId ? (agentsHere.find((a) => a.id === browserAgentId) ?? agent(browserAgentId)) : undefined;
+  const panelTabs = panelAgent
+    ? browsingAgents.some((a) => a.id === panelAgent.id)
+      ? browsingAgents
+      : [panelAgent, ...browsingAgents]
+    : [];
+  const showThumb = !!liveThumbAgent && !panelAgent && pipBrowser?.agentId !== liveThumbAgent.id;
+
+  const dmBrowserLive =
+    !!dmAgent?.browser &&
+    (dmAgent.browser.state === "browsing" || dmAgent.browser.state === "starting" || dmAgent.browser.state === "control" || !!dmAgent.browser.needsPerson);
+  const dmSubStatus = dmAgent?.browser?.needsPerson
+    ? "needs you in browser"
+    : dmAgent?.browser?.state === "browsing" || dmAgent?.browser?.state === "starting"
+      ? "browsing"
+      : dmAgent?.browser?.state === "control"
+        ? "in browser"
+        : statusLabel(dmAgent?.status).toLowerCase();
+
+  const effectiveFraction = dragFraction ?? browserPrefs.panelFraction;
+  const panelWidthPx = splitWidth > 0 ? computePanelWidthPx(splitWidth, effectiveFraction) : undefined;
+  const convoWidthPx = panelAgent && !phone && splitWidth > 0 && panelWidthPx ? splitWidth - panelWidthPx - 10 : splitWidth;
+  const narrowSplitHeader = !!panelAgent && !phone && convoWidthPx > 0 && convoWidthPx < 560;
+  const showVoiceHeader = !!(voiceAgent && canDictate && !voiceMode);
+  const phoneCrowdedHeader = phone && (!!activeBrowserAgent || showVoiceHeader);
+
+  const browserPanelEl = panelAgent ? (
+    <div
+      className={"browser-panel-col" + (phone ? " sheet" : "") + (phone && sheetExpanded ? " expanded" : "")}
+      style={!phone && panelWidthPx ? { width: panelWidthPx } : undefined}
+    >
+      <BrowserPanel
+        agent={panelAgent}
+        tabs={panelTabs}
+        onSelectTab={(aid) => openBrowser(aid)}
+        variant="chat"
+        chatId={chat.id}
+        onClose={() => closeBrowser(panelAgent.id)}
+        onPopOut={() => closeBrowser(panelAgent.id)}
+        focusControlSeq={focusControlSeq}
+        sheetExpanded={sheetExpanded}
+        onToggleSheetExpand={() => {
+          setOpenActionsId("");
+          setSheetExpanded((v) => !v);
+        }}
+      />
+    </div>
+  ) : null;
+
   return (
     <>
-      <div className="convo" onDragEnter={onDragEnter} onDragOver={onDragOver} onDragLeave={onDragLeave} onDrop={onDrop}>
-        {dragging && (
-          <div className="drop-overlay" role="status" aria-live="polite">
-            <div className="drop-card">
-              <span className="drop-ic">
-                <Icon n="clip" size="lg" />
-              </span>
-              <b>Drop files to attach</b>
-              <span className="small muted">Images and files up to 25 MB</span>
+      <div ref={splitRef} className={"chat-split" + (panelAgent ? " with-browser" : "") + (phone && sheetExpanded ? " sheet-expanded" : "")}>
+        {phone && browserPanelEl}
+        <div className="convo" onDragEnter={onDragEnter} onDragOver={onDragOver} onDragLeave={onDragLeave} onDrop={onDrop}>
+          {dragging && (
+            <div className="drop-overlay" role="status" aria-live="polite">
+              <div className="drop-card">
+                <span className="drop-ic">
+                  <Icon n="clip" size="lg" />
+                </span>
+                <b>Drop files to attach</b>
+                <span className="small muted">Images and files up to 25 MB</span>
+              </div>
+            </div>
+          )}
+          {phone && openActionsId && <div className="msg-actions-backdrop" aria-hidden="true" onClick={() => setOpenActionsId("")} />}
+          <div className="convo-head">
+            {dmAgent ? <AgentAv a={dmAgent} size={44} onClick={() => go(`/agents/${dmAgent.id}`)} /> : <Cluster members={chat.members} size={44} />}
+            <div style={{ cursor: "pointer", minWidth: 0 }} onClick={() => (dmAgent ? go(`/agents/${dmAgent.id}`) : go(`/chats/${chatId}?info=1`))}>
+              <h3>{title}</h3>
+              <div className="sub">
+                {dmAgent
+                  ? `${dmAgent.roleTitle || "Agent"} · ${dmSubStatus}`
+                  : chat.kind === "agents"
+                    ? "Agents only · you can read and join"
+                    : memberNames}
+              </div>
+            </div>
+            <div className="right">
+              {activeBrowserAgent && (
+                <button
+                  type="button"
+                  className={"browser-chip" + (panelAgent ? " on" : "")}
+                  title={panelAgent ? "Close browser panel" : `Open ${activeBrowserAgent.name}'s browser`}
+                  aria-pressed={!!panelAgent}
+                  onClick={() => (panelAgent ? closeBrowser(panelAgent.id) : openBrowser(activeBrowserAgent.id))}
+                >
+                  <i className="browser-chip-dot" aria-hidden="true" />
+                  <Icon n="globe" size="sm" />
+                  <span>Browser</span>
+                </button>
+              )}
+              {showVoiceHeader && (
+                <button
+                  type="button"
+                  className="btn sm soft"
+                  style={{ alignSelf: "center" }}
+                  aria-label="Voice mode"
+                  title="Voice mode"
+                  onClick={() => {
+                    setOpenActionsId("");
+                    stopSpeaking();
+                    setVoiceMode(true);
+                  }}
+                >
+                  <Icon n="waveform" size="sm" />
+                  Voice mode
+                </button>
+              )}
+              {dmAgent && !phoneCrowdedHeader && !narrowSplitHeader && (
+                <button className="btn sm soft" style={{ alignSelf: "center" }} aria-label="Watch" title="Watch" onClick={() => go(`/agents/${dmAgent.id}/watch`)}>
+                  <Icon n="monitor" size="sm" />
+                  Watch
+                </button>
+              )}
+              {!phoneCrowdedHeader && !narrowSplitHeader && (
+                <button className="btn icon ghost" aria-label="Tasks" title="Tasks" onClick={() => go(`/tasks/${chatId}`)}>
+                  <Icon n="board" />
+                </button>
+              )}
+              {!phone && !narrowSplitHeader && (
+                <button className="btn icon ghost" aria-label="Memory" title="Memory" onClick={() => go(`/memory?f=chat&id=${chatId}`)}>
+                  <Icon n="memory" />
+                </button>
+              )}
+              <button className="btn icon ghost" aria-label="Info" title="Info" onClick={() => go(info ? `/chats/${chatId}` : `/chats/${chatId}?info=1`)}>
+                <Icon n="more" />
+              </button>
             </div>
           </div>
-        )}
-        <div className="convo-head">
-          {dmAgent ? <AgentAv a={dmAgent} size={44} onClick={() => go(`/agents/${dmAgent.id}`)} /> : <Cluster members={chat.members} size={44} />}
-          <div style={{ cursor: "pointer", minWidth: 0 }} onClick={() => (dmAgent ? go(`/agents/${dmAgent.id}`) : go(`/chats/${chatId}?info=1`))}>
-            <h3>{title}</h3>
-            <div className="sub">
-              {dmAgent
-                ? `${dmAgent.roleTitle || "Agent"} · ${statusLabel(dmAgent.status).toLowerCase()}`
-                : chat.kind === "agents"
-                  ? "Agents only · you can read and join"
-                  : memberNames}
+          {agentsHere.length > 0 && !dmAgent && <NowStrip agents={agentsHere} chatId={chat.id} onOpenBrowser={openBrowser} />}
+          {dmAgent && (["working", "waiting", "blocked"].includes(vis(dmAgent.status)) || dmBrowserLive) && (
+            <NowStrip agents={[dmAgent]} chatId={chat.id} onOpenBrowser={openBrowser} />
+          )}
+          {voiceMode && voiceAgent && (
+            <VoiceModeSheet chatId={chatId} agent={voiceAgent} onClose={() => setVoiceMode(false)} />
+          )}
+          {showThumb && liveThumbAgent && (
+            <div className="browser-thumb-pin">
+              <BrowserThumbnailCard
+                agent={liveThumbAgent}
+                collapsed={thumbDismissed}
+                onOpen={() => openBrowser(liveThumbAgent.id)}
+                onDismiss={() => setThumbDismissed(true)}
+              />
             </div>
-          </div>
-          <div className="right">
-            {dmAgent && (
-              <button className="btn sm soft" style={{ alignSelf: "center" }} onClick={() => go(`/agents/${dmAgent.id}/watch`)}>
-                <Icon n="monitor" size="sm" />
-                Watch
+          )}
+          <div className="thread" ref={threadRef} onScroll={onScroll}>
+            {more && (
+              <button className="btn sm ghost" style={{ alignSelf: "center" }} onClick={loadEarlier}>
+                Load earlier messages
               </button>
             )}
-            <button className="btn icon ghost" aria-label="Tasks" title="Tasks" onClick={() => go(`/tasks/${chatId}`)}>
-              <Icon n="board" />
-            </button>
-            <button className="btn icon ghost" aria-label="Memory" title="Memory" onClick={() => go(`/memory?f=chat&id=${chatId}`)}>
-              <Icon n="memory" />
-            </button>
-            <button className="btn icon ghost" aria-label="Info" title="Info" onClick={() => go(info ? `/chats/${chatId}` : `/chats/${chatId}?info=1`)}>
-              <Icon n="more" />
-            </button>
-          </div>
-        </div>
-        {agentsHere.length > 0 && !dmAgent && <NowStrip agents={agentsHere} />}
-        {dmAgent && ["working", "waiting", "blocked"].includes(vis(dmAgent.status)) && <NowStrip agents={[dmAgent]} />}
-        <div className="thread" ref={threadRef} onScroll={onScroll}>
-          {more && (
-            <button className="btn sm ghost" style={{ alignSelf: "center" }} onClick={loadEarlier}>
-              Load earlier messages
-            </button>
-          )}
-          {msgs.length === 0 && (
-            <div className="when" style={{ marginTop: 40 }}>
-              {dmAgent ? `Say hi to ${dmAgent.name}.` : agentsHere.length === 1 ? `Say hi to ${agentsHere[0].name}.` : agentsHere.length ? "Mention an agent with @ to get it started, or @all to ask everyone." : "No messages yet."}
-            </div>
-          )}
-          <Thread
-            msgs={msgs}
-            chat={chat}
-            approvals={approvals}
-            flashId={flashId}
-            openActionsId={openActionsId}
-            onToggleActions={(id) => setOpenActionsId((cur) => (cur === id ? "" : id))}
-            onReply={(target) => {
-              setReplyTo(target);
-              setOpenActionsId("");
-            }}
-            onReact={toggleReaction}
-            onJump={jumpToMessage}
-            onOpenLightbox={(images, index) => setLightbox({ images, index })}
-          />
-          {chat.kind !== "agents" && agentsHere.length > 0 && typing.size === 0 && !msgs.some((m) => m.authorType === "user") && (
-            <StartHere chatId={chat.id} agents={agentsHere} />
-          )}
-          {[...typing].map((id) => {
-            const a = agent(id);
-            return (
-              <div key={id} className="m gap" style={tintVars(a)}>
-                <AgentAv a={a} size={40} dot={false} />
-                <div className="stackm">
-                  <div className="typing-b" aria-label={`${a?.name ?? "Agent"} is typing`}>
-                    <i />
-                    <i />
-                    <i />
+            {msgs.length === 0 && (
+              <div className="when" style={{ marginTop: 40 }}>
+                {dmAgent ? `Say hi to ${dmAgent.name}.` : agentsHere.length === 1 ? `Say hi to ${agentsHere[0].name}.` : agentsHere.length ? "Mention an agent with @ to get it started, or @all to ask everyone." : "No messages yet."}
+              </div>
+            )}
+            <Thread
+              msgs={msgs}
+              chat={chat}
+              approvals={approvals}
+              flashId={flashId}
+              openActionsId={openActionsId}
+              speakingId={speakingId}
+              canSpeak={canSpeak}
+              onToggleActions={(id) => setOpenActionsId((cur) => (cur === id ? "" : id))}
+              onReply={(target) => {
+                setReplyTo(target);
+                setOpenActionsId("");
+              }}
+              onReact={toggleReaction}
+              onSpeak={toggleSpeak}
+              onJump={jumpToMessage}
+              onOpenLightbox={openLightbox}
+              onOpenBrowser={openBrowser}
+            />
+            {chat.kind !== "agents" && agentsHere.length > 0 && typing.size === 0 && !msgs.some((m) => m.authorType === "user") && (
+              <StartHere chatId={chat.id} agents={agentsHere} />
+            )}
+            {[...typing].map((id) => {
+              const a = agent(id);
+              return (
+                <div key={id} className="m gap" style={tintVars(a)}>
+                  <AgentAv a={a} size={40} dot={false} />
+                  <div className="stackm">
+                    <div className="typing-b" aria-label={`${a?.name ?? "Agent"} is typing`}>
+                      <i />
+                      <i />
+                      <i />
+                    </div>
                   </div>
                 </div>
-              </div>
-            );
-          })}
-        </div>
-        <Composer
-          chat={chat}
-          agents={agentsHere}
-          replyTo={replyTo}
-          onCancelReply={() => setReplyTo(null)}
-          onOpenInfo={() => go(`/chats/${chatId}?info=1`)}
-          addFilesRef={addFilesRef}
-          placeholder={
-            chat.kind === "agents"
-              ? phone
-                ? "Step in and reply"
-                : "Step in and reply…"
-              : dmAgent
+              );
+            })}
+          </div>
+          <Composer
+            chat={chat}
+            agents={agentsHere}
+            replyTo={replyTo}
+            onCancelReply={() => setReplyTo(null)}
+            onOpenInfo={() => go(`/chats/${chatId}?info=1`)}
+            addFilesRef={addFilesRef}
+            voiceModeOpen={voiceMode}
+            onDictationStart={() => setOpenActionsId("")}
+            placeholder={
+              chat.kind === "agents"
                 ? phone
-                  ? `Message ${dmAgent.name}`
-                  : `Message ${dmAgent.name}…`
-                : agentsHere.length === 1
+                  ? "Step in and reply"
+                  : "Step in and reply…"
+                : dmAgent
                   ? phone
-                    ? `Message ${agentsHere[0].name}`
-                    : `Message ${agentsHere[0].name}…`
-                  : agentsHere.length > 1
+                    ? `Message ${dmAgent.name}`
+                    : `Message ${dmAgent.name}…`
+                  : agentsHere.length === 1
                     ? phone
-                      ? "Message the group"
-                      : "Message the group. @name asks one agent, @all asks everyone…"
-                    : phone
-                      ? `Message ${title}`
-                      : `Message ${title}…`
-          }
-        />
+                      ? `Message ${agentsHere[0].name}`
+                      : `Message ${agentsHere[0].name}…`
+                    : agentsHere.length > 1
+                      ? phone
+                        ? "Message the group"
+                        : "Message the group. @name asks one agent, @all asks everyone…"
+                      : phone
+                        ? `Message ${title}`
+                        : `Message ${title}…`
+            }
+          />
+        </div>
+        {!phone && panelAgent && (
+          <>
+            <div
+              className={"browser-resizer" + (dragFraction !== null ? " dragging" : "")}
+              role="separator"
+              aria-orientation="vertical"
+              aria-label="Resize browser panel"
+              tabIndex={0}
+              onMouseDown={(e) => {
+                e.preventDefault();
+                startResize(e.clientX);
+              }}
+              onKeyDown={(e) => {
+                if (e.key === "ArrowLeft") {
+                  e.preventDefault();
+                  updateBrowserPrefs({ panelFraction: clampPanelFraction(browserPrefs.panelFraction + 0.04) });
+                } else if (e.key === "ArrowRight") {
+                  e.preventDefault();
+                  updateBrowserPrefs({ panelFraction: clampPanelFraction(browserPrefs.panelFraction - 0.04) });
+                }
+              }}
+            >
+              <span aria-hidden="true" />
+            </div>
+            {browserPanelEl}
+          </>
+        )}
       </div>
       {info && <GroupInfo chat={chat} onClose={() => go(`/chats/${chatId}`)} />}
       {lightbox && (
@@ -788,29 +1217,65 @@ function Conversation({ chatId, info }: { chatId: string; info: boolean }) {
   );
 }
 
-function NowStrip({ agents: raw }: { agents: Agent[] }) {
+function NowStrip({
+  agents: raw,
+  chatId,
+  onOpenBrowser,
+}: {
+  agents: Agent[];
+  chatId: string;
+  onOpenBrowser: (agentId: string, focusControl?: boolean) => void;
+}) {
   const { go, pending } = useStore();
   // a gateway approval doesn't change the agent's state, so look at what's pending too
   const agents = raw.map((a) =>
     pending.some((p) => p.agentId === a.id) && a.status.state !== "waiting_approval" ? { ...a, status: { ...a.status, state: "waiting_approval" as const } } : a,
   );
+  const isBrowsingHere = (a: Agent) =>
+    !!a.browser &&
+    (a.browser.state === "browsing" || a.browser.state === "starting" || a.browser.state === "control" || !!a.browser.needsPerson) &&
+    (!a.browser.chatId || a.browser.chatId === chatId || raw.length === 1);
   const order = { working: 0, waiting: 1, blocked: 2, idle: 3, sleeping: 4 };
-  const list = [...agents].sort((a, b) => order[vis(a.status)] - order[vis(b.status)]);
+  const list = [...agents].sort((a, b) => {
+    const ab = isBrowsingHere(a) ? -1 : order[vis(a.status)];
+    const bb = isBrowsingHere(b) ? -1 : order[vis(b.status)];
+    return ab - bb;
+  });
   return (
     <div className="now">
       <span className="muted">Now</span>
       {list.map((a) => {
         const v = vis(a.status);
-        const detail =
-          v === "working" ? a.status.detail || "working" : v === "waiting" ? "needs your OK" : v === "blocked" ? statusLabel(a.status).toLowerCase() : v === "idle" ? "ready" : statusLabel(a.status).toLowerCase();
+        const browsing = isBrowsingHere(a);
+        const needsBrowser = browsing && !!a.browser?.needsPerson;
+        const detail = needsBrowser
+          ? "needs you in browser"
+          : browsing
+            ? "browsing"
+            : v === "working"
+              ? a.status.detail || "working"
+              : v === "waiting"
+                ? "needs your OK"
+                : v === "blocked"
+                  ? statusLabel(a.status).toLowerCase()
+                  : v === "idle"
+                    ? "ready"
+                    : statusLabel(a.status).toLowerCase();
         return (
-          <span key={a.id} className="now-pill" onClick={() => go(v === "waiting" ? "/needs" : v === "working" ? `/agents/${a.id}/watch` : `/agents/${a.id}`)}>
+          <span
+            key={a.id}
+            className={"now-pill" + (browsing ? " is-browsing" : "")}
+            onClick={() => {
+              if (browsing) onOpenBrowser(a.id, needsBrowser);
+              else go(v === "waiting" ? "/needs" : v === "working" ? `/agents/${a.id}/watch` : `/agents/${a.id}`);
+            }}
+          >
             <AgentAv a={a} size={30} dot={false} />
             <b>{a.name}</b>
-            <span className="detail" style={v === "blocked" ? { color: "var(--blocked)" } : v === "waiting" ? { color: "var(--waiting)" } : undefined}>
+            <span className="detail" style={v === "blocked" ? { color: "var(--blocked)" } : v === "waiting" || needsBrowser ? { color: "var(--waiting)" } : undefined}>
               {detail}
             </span>
-            {v === "working" && <span className="go">Watch</span>}
+            {browsing ? <span className="go">Open</span> : v === "working" && <span className="go">Watch</span>}
           </span>
         );
       })}
@@ -833,22 +1298,30 @@ function Thread({
   approvals,
   flashId,
   openActionsId,
+  speakingId,
+  canSpeak,
   onToggleActions,
   onReply,
   onReact,
+  onSpeak,
   onJump,
   onOpenLightbox,
+  onOpenBrowser,
 }: {
   msgs: Message[];
   chat: Chat;
   approvals: Record<string, Approval>;
   flashId: string;
   openActionsId: string;
+  speakingId: string;
+  canSpeak: boolean;
   onToggleActions: (id: string) => void;
   onReply: (t: ReplyTarget) => void;
   onReact: (msgId: string, emoji: string, mine: boolean) => void;
+  onSpeak: (m: Message) => void;
   onJump: (id: string) => void;
   onOpenLightbox: (images: LightboxImage[], index: number) => void;
+  onOpenBrowser: (agentId: string, focusControl?: boolean) => void;
 }) {
   const { me } = useStore();
   const out: ReactNode[] = [];
@@ -881,11 +1354,15 @@ function Thread({
         approvals={approvals}
         flash={flashId === m.id}
         actionsOpen={openActionsId === m.id}
+        speaking={speakingId === m.id}
+        canSpeak={canSpeak}
         onToggleActions={() => onToggleActions(m.id)}
         onReply={onReply}
         onReact={onReact}
+        onSpeak={onSpeak}
         onJump={onJump}
         onOpenLightbox={onOpenLightbox}
+        onOpenBrowser={onOpenBrowser}
       />,
     );
   }
@@ -901,11 +1378,15 @@ function Bubble({
   approvals,
   flash,
   actionsOpen,
+  speaking,
+  canSpeak,
   onToggleActions,
   onReply,
   onReact,
+  onSpeak,
   onJump,
   onOpenLightbox,
+  onOpenBrowser,
 }: {
   m: Message;
   first: boolean;
@@ -915,124 +1396,384 @@ function Bubble({
   approvals: Record<string, Approval>;
   flash: boolean;
   actionsOpen: boolean;
+  speaking: boolean;
+  canSpeak: boolean;
   onToggleActions: () => void;
   onReply: (t: ReplyTarget) => void;
   onReact: (msgId: string, emoji: string, mine: boolean) => void;
+  onSpeak: (m: Message) => void;
   onJump: (id: string) => void;
   onOpenLightbox: (images: LightboxImage[], index: number) => void;
+  onOpenBrowser: (agentId: string, focusControl?: boolean) => void;
 }) {
-  const { agent, user, go } = useStore();
+  const { agent, user, go, toast } = useStore();
+  const phone = usePhone();
   const pressTimer = useRef<number | undefined>(undefined);
+  const leaveTimer = useRef<number | undefined>(undefined);
+  const bubAnchorRef = useRef<HTMLDivElement>(null);
+  const pillRef = useRef<HTMLDivElement>(null);
+  const [hovered, setHovered] = useState(false);
+  const [focused, setFocused] = useState(false);
+  const [moreEmojisOpen, setMoreEmojisOpen] = useState(false);
+  const [moreMenuOpen, setMoreMenuOpen] = useState(false);
+  const [compactEmojis, setCompactEmojis] = useState(phone);
+  const [flipBelow, setFlipBelow] = useState(false);
+  const [flipX, setFlipX] = useState(false);
+  const [pillShiftX, setPillShiftX] = useState(0);
   const ap = m.kind === "approval" ? approvals[m.meta.approvalId] : undefined;
   const agentId = m.authorType === "agent" ? m.authorId : ap?.agentId;
   const a = agentId ? agent(agentId) : undefined;
   const u = m.authorType === "user" ? user(m.authorId) : undefined;
   const name = a ? a.name : u ? u.name : (m.meta?.displayName ?? "CircleChat");
-  const showName = first && !mine && !(dm && a) && m.kind === "text";
-  const av = a ? <AgentAv a={a} size={40} dot={false} onClick={() => go(`/agents/${a.id}`)} /> : u ? <UserAv u={u} size={40} /> : <span className="spacer" />;
+  const guestSource = !a && !u && m.authorType === "user" ? String(m.meta?.source ?? "") : "";
+  const sourceLabel = guestSource === "telegram" ? "Telegram" : guestSource === "slack" ? "Slack" : guestSource === "email" ? "Email" : "";
+  const showName = first && !mine && !(dm && a) && (m.kind === "text" || m.kind === "email" || m.kind === "email_sent");
+  const av = a ? (
+    <AgentAv a={a} size={40} dot={false} onClick={() => go(`/agents/${a.id}`)} />
+  ) : u ? (
+    <UserAv u={u} size={40} />
+  ) : guestSource ? (
+    <PersonAv name={name} id={m.authorId} size={40} />
+  ) : (
+    <span className="spacer" />
+  );
   const rt = m.meta?.replyTo as { id: string; authorName: string; excerpt: string } | undefined;
   const reactions = m.reactions ?? [];
-  const files: MessageFile[] = Array.isArray(m.meta?.files) ? m.meta.files : [];
-  const images = files.filter((f) => isImageMime(f.mime));
-  const otherFiles = files.filter((f) => !isImageMime(f.mime));
-  const attLightboxImages: LightboxImage[] = images.map((f) => ({ src: `/api/files/${f.id}`, name: f.name, downloadUrl: `/api/files/${f.id}?download=1` }));
+  const files: MessageFile[] = useMemo(() => (Array.isArray(m.meta?.files) ? m.meta.files : []), [m.meta?.files]);
+  const images = useMemo(() => files.filter((f) => isImageMime(f.mime)), [files]);
+  const otherFiles = useMemo(() => files.filter((f) => !isImageMime(f.mime)), [files]);
+  const attLightboxImages: LightboxImage[] = useMemo(
+    () => images.map((f) => ({ src: `/api/files/${f.id}`, name: f.name, downloadUrl: `/api/files/${f.id}?download=1` })),
+    [images],
+  );
   const mdImages = useMemo(() => (a && m.body ? extractLocalMdImages(m.body) : []), [a, m.body]);
   const allLightboxImages = useMemo(() => [...mdImages, ...attLightboxImages], [mdImages, attLightboxImages]);
+  const allLightboxImagesRef = useRef(allLightboxImages);
+  allLightboxImagesRef.current = allLightboxImages;
   const openMdImage = useCallback(
     (img: LightboxImage) => {
-      const idx = allLightboxImages.findIndex((x) => x.src === img.src);
-      onOpenLightbox(idx >= 0 ? allLightboxImages : [img], idx >= 0 ? idx : 0);
+      const list = allLightboxImagesRef.current;
+      const idx = list.findIndex((x) => x.src === img.src);
+      onOpenLightbox(idx >= 0 ? list : [img], idx >= 0 ? idx : 0);
     },
-    [allLightboxImages, onOpenLightbox],
+    [onOpenLightbox],
   );
   const baseExcerpt = (a ? plainMd(m.body) : m.body).replace(/\s+/g, " ").trim();
   const excerpt = (baseExcerpt || files.map((f) => f.name).join(", ")).slice(0, 140);
-  const startPress = () => {
+  const startPress = (e: RTE) => {
     if (m.kind !== "text") return;
+    if (e.touches.length > 1) {
+      clearTimeout(pressTimer.current);
+      return;
+    }
+    if ((e.target as HTMLElement | null)?.closest("button, a, input, textarea")) return;
     clearTimeout(pressTimer.current);
     pressTimer.current = window.setTimeout(() => onToggleActions(), 450);
   };
   const endPress = () => clearTimeout(pressTimer.current);
 
-  const hasDiagram = /```mermaid\b/i.test(m.body);
+  const computePlacement = useCallback(() => {
+    const anchor = bubAnchorRef.current;
+    const pill = pillRef.current;
+    if (!anchor || !pill) return;
+    const thread = anchor.closest(".thread") as HTMLElement | null;
+    const tRect = thread?.getBoundingClientRect() ?? { top: 0, bottom: window.innerHeight, left: 0, right: window.innerWidth, width: window.innerWidth };
+    const bRect = anchor.getBoundingClientRect();
+    const pRect = pill.getBoundingClientRect();
+    const pillH = pRect.height || (phone ? 44 : 36);
+    const pillW = pRect.width || (phone ? 260 : 290);
+    const tight = phone || tRect.width < 480;
+    setCompactEmojis(tight);
+    // Flip below when the pill would clip against the thread header.
+    const clipsTop = phone ? bRect.top - pillH - 8 < tRect.top + 4 : bRect.top - pillH * 0.6 < tRect.top + 6;
+    const clipsBottom = phone ? bRect.bottom + pillH + 8 > tRect.bottom - 4 : bRect.bottom + pillH * 0.6 > tRect.bottom - 4;
+    setFlipBelow(clipsTop && !clipsBottom);
+    // Keep the pill strictly inside the thread column on narrow bubbles and narrow split views.
+    const pad = 6;
+    const nextFlipX = mine ? bRect.left + 8 + pillW > tRect.right - pad : bRect.right - 8 - pillW < tRect.left + pad;
+    setFlipX(nextFlipX);
+    const baseLeft = mine ? (nextFlipX ? bRect.right - 4 - pillW : bRect.left + 8) : nextFlipX ? bRect.left + 4 : bRect.right - 8 - pillW;
+    const baseRight = baseLeft + pillW;
+    let shift = 0;
+    if (baseRight > tRect.right - pad) shift += tRect.right - pad - baseRight;
+    if (baseLeft + shift < tRect.left + pad) shift += tRect.left + pad - (baseLeft + shift);
+    setPillShiftX(Math.round(shift));
+  }, [mine, phone]);
+
+  const actionsVisible = actionsOpen || hovered || focused || speaking || moreEmojisOpen || moreMenuOpen;
+
+  useEffect(() => {
+    if (!actionsVisible) {
+      setMoreEmojisOpen(false);
+      setMoreMenuOpen(false);
+      return;
+    }
+    computePlacement();
+    const raf = requestAnimationFrame(() => computePlacement());
+    const thread = bubAnchorRef.current?.closest(".thread") as HTMLElement | null;
+    const ro = thread && typeof ResizeObserver !== "undefined" ? new ResizeObserver(() => computePlacement()) : null;
+    if (ro && thread) ro.observe(thread);
+    const onResize = () => computePlacement();
+    window.addEventListener("resize", onResize);
+    return () => {
+      cancelAnimationFrame(raf);
+      ro?.disconnect();
+      window.removeEventListener("resize", onResize);
+    };
+  }, [actionsVisible, compactEmojis, computePlacement]);
+
+  useEffect(() => {
+    if (!moreEmojisOpen && !moreMenuOpen) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        setMoreEmojisOpen(false);
+        setMoreMenuOpen(false);
+      }
+    };
+    const onDoc = (e: MouseEvent) => {
+      if (!(e.target as HTMLElement | null)?.closest(".msg-actions, .msg-subpop")) {
+        setMoreEmojisOpen(false);
+        setMoreMenuOpen(false);
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    document.addEventListener("mousedown", onDoc);
+    return () => {
+      window.removeEventListener("keydown", onKey);
+      document.removeEventListener("mousedown", onDoc);
+    };
+  }, [moreEmojisOpen, moreMenuOpen]);
+
+  useEffect(() => {
+    return () => {
+      clearTimeout(pressTimer.current);
+      clearTimeout(leaveTimer.current);
+    };
+  }, []);
+
+  const onEnterMsg = () => {
+    if (phone) return;
+    clearTimeout(leaveTimer.current);
+    setHovered(true);
+    computePlacement();
+  };
+  const onLeaveMsg = () => {
+    if (phone) return;
+    clearTimeout(leaveTimer.current);
+    leaveTimer.current = window.setTimeout(() => {
+      setHovered(false);
+      setMoreEmojisOpen(false);
+      setMoreMenuOpen(false);
+    }, 180);
+  };
+
+  const copyText = async () => {
+    setMoreMenuOpen(false);
+    if (actionsOpen) onToggleActions();
+    try {
+      await navigator.clipboard.writeText(m.body);
+      toast("Copied");
+    } catch {
+      toast("Could not copy text", true);
+    }
+  };
+
+  const primaryEmojis = compactEmojis ? REACTION_EMOJIS.slice(0, 3) : REACTION_EMOJIS;
+  const overflowEmojis = compactEmojis ? REACTION_EMOJIS.slice(3) : [];
+
+  const hasDiagram = /```(?:mermaid|chart|callout)\b/i.test(m.body);
   const renderMd = !!a || hasDiagram;
   const hasBody = !!m.body.trim();
   let content: ReactNode;
   if (m.kind === "plan") content = <PlanCard m={m} />;
   else if (m.kind === "approval") content = <ApprovalCard m={m} ap={ap} />;
   else if (m.kind === "schedule") content = <ScheduleCard m={m} dm={dm} />;
+  else if (m.kind === "page") content = <PageCard m={m} />;
+  else if (m.kind === "email") content = <EmailCard m={m} onOpenLightbox={onOpenLightbox} />;
+  else if (m.kind === "email_sent") content = <EmailSentCard m={m} />;
+  else if (m.kind === "browser_help") content = <BrowserHelpCard m={m} onOpenBrowser={onOpenBrowser} />;
   else
     content = (
       <div className="bub-wrap" onTouchStart={startPress} onTouchEnd={endPress} onTouchMove={endPress} onTouchCancel={endPress}>
-        <div className={"bub" + (a ? " agent" : "") + (renderMd ? " md-bub" : "") + (hasDiagram ? " has-diagram" : "") + (files.length && !hasBody && !rt ? " files-only" : "") + (last ? " tail" : "")}>
-          {rt && (
-            <button type="button" className="reply-quote" onClick={() => onJump(rt.id)}>
-              <span className="rq-name">{rt.authorName}</span>
-              <span className="rq-text">{rt.excerpt}</span>
-            </button>
-          )}
-          {hasBody && (renderMd ? <Markdown text={m.body} onOpenImage={openMdImage} /> : withMentions(m.body))}
-          {images.length > 0 && (
-            <div className={"att-imgs" + (images.length === 1 ? " single" : " grid") + (hasBody || rt ? " after" : "")}>
-              {images.map((f, idx) => (
-                <button
-                  key={f.id}
-                  type="button"
-                  className="att-img-btn"
-                  aria-label={`View ${f.name}`}
-                  onClick={() => onOpenLightbox(allLightboxImages, mdImages.length + idx)}
-                >
-                  <img src={`/api/files/${f.id}`} alt={f.name} loading="lazy" width={f.width} height={f.height} />
-                </button>
-              ))}
-            </div>
-          )}
-          {otherFiles.length > 0 && (
-            <div className={"att-files" + (hasBody || rt || images.length ? " after" : "")}>
-              {otherFiles.map((f) => (
-                <a key={f.id} className="file-chip" href={`/api/files/${f.id}?download=1`} download={f.name} title={`Download ${f.name}`}>
-                  <span className="file-chip-ic">
-                    <Icon n="file" size="sm" />
-                  </span>
-                  <span className="file-chip-info">
-                    <span className="file-chip-name">{f.name}</span>
-                    <span className="file-chip-size">{formatBytes(f.size)}</span>
-                  </span>
-                  <span className="file-chip-dl" aria-hidden="true">
-                    <Icon n="download" size="sm" />
-                  </span>
-                </a>
-              ))}
-            </div>
-          )}
-        </div>
-        <div className="msg-actions" role="toolbar" aria-label="Message actions">
-          {REACTION_EMOJIS.map((em) => {
-            const mineHere = reactions.some((r) => r.emoji === em && r.mine);
-            return (
-              <button
-                key={em}
-                type="button"
-                className={"msg-act" + (mineHere ? " on" : "")}
-                aria-label={`React with ${em}`}
-                aria-pressed={mineHere}
-                title={`React with ${em}`}
-                onClick={() => onReact(m.id, em, mineHere)}
-              >
-                {em}
+        <div className="bub-anchor" ref={bubAnchorRef}>
+          <div className={"bub" + (a ? " agent" : "") + (renderMd ? " md-bub" : "") + (hasDiagram ? " has-diagram" : "") + (files.length && !hasBody && !rt ? " files-only" : "") + (last ? " tail" : "")}>
+            {rt && (
+              <button type="button" className="reply-quote" onClick={() => onJump(rt.id)}>
+                <span className="rq-name">{rt.authorName}</span>
+                <span className="rq-text">{rt.excerpt}</span>
               </button>
-            );
-          })}
-          <span className="msg-act-sep" aria-hidden="true" />
-          <button
-            type="button"
-            className="msg-act"
-            aria-label="Reply"
-            title="Reply"
-            onClick={() => onReply({ id: m.id, authorName: name, excerpt })}
+            )}
+            {hasBody && (renderMd ? <Markdown text={m.body} onOpenImage={openMdImage} /> : withMentions(m.body))}
+            {images.length > 0 && (
+              <div className={"att-imgs" + (images.length === 1 ? " single" : " grid") + (hasBody || rt ? " after" : "")}>
+                {images.map((f, idx) => (
+                  <button
+                    key={f.id}
+                    type="button"
+                    className="att-img-btn"
+                    aria-label={`View ${f.name}`}
+                    onClick={() => onOpenLightbox(allLightboxImages, mdImages.length + idx)}
+                  >
+                    <img src={`/api/files/${f.id}`} alt={f.name} loading="lazy" width={f.width} height={f.height} />
+                  </button>
+                ))}
+              </div>
+            )}
+            {otherFiles.length > 0 && (
+              <div className={"att-files" + (hasBody || rt || images.length ? " after" : "")}>
+                {otherFiles.map((f) => (
+                  <a key={f.id} className="file-chip" href={`/api/files/${f.id}?download=1`} download={f.name} title={`Download ${f.name}`}>
+                    <span className="file-chip-ic">
+                      <Icon n="file" size="sm" />
+                    </span>
+                    <span className="file-chip-info">
+                      <span className="file-chip-name">{f.name}</span>
+                      <span className="file-chip-size">{formatBytes(f.size)}</span>
+                    </span>
+                    <span className="file-chip-dl" aria-hidden="true">
+                      <Icon n="download" size="sm" />
+                    </span>
+                  </a>
+                ))}
+              </div>
+            )}
+          </div>
+          <div
+            ref={pillRef}
+            className={"msg-actions floating" + (flipBelow ? " flip-below" : "") + (flipX ? " flip-x" : "")}
+            style={pillShiftX ? ({ "--pill-x": `${pillShiftX}px` } as CSSProperties) : undefined}
+            role="toolbar"
+            aria-label="Message actions"
           >
-            <Icon n="reply" size="sm" />
-          </button>
+            {primaryEmojis.map((em) => {
+              const mineHere = reactions.some((r) => r.emoji === em && r.mine);
+              return (
+                <button
+                  key={em}
+                  type="button"
+                  className={"msg-act" + (mineHere ? " on" : "")}
+                  aria-label={`React with ${em}`}
+                  aria-pressed={mineHere}
+                  title={`React with ${em}`}
+                  onClick={() => {
+                    setMoreEmojisOpen(false);
+                    onReact(m.id, em, mineHere);
+                  }}
+                >
+                  {em}
+                </button>
+              );
+            })}
+            {overflowEmojis.length > 0 && (
+              <span className="msg-act-anchor">
+                <button
+                  type="button"
+                  className={"msg-act" + (moreEmojisOpen ? " on" : "")}
+                  aria-label="More reactions"
+                  aria-expanded={moreEmojisOpen}
+                  title="More reactions"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    setMoreMenuOpen(false);
+                    setMoreEmojisOpen((v) => !v);
+                  }}
+                >
+                  <Icon n="smile" size="sm" />
+                </button>
+                {moreEmojisOpen && (
+                  <div className="msg-subpop emoji-pop" role="group" aria-label="More reactions">
+                    {overflowEmojis.map((em) => {
+                      const mineHere = reactions.some((r) => r.emoji === em && r.mine);
+                      return (
+                        <button
+                          key={em}
+                          type="button"
+                          className={"msg-act" + (mineHere ? " on" : "")}
+                          aria-label={`React with ${em}`}
+                          aria-pressed={mineHere}
+                          title={`React with ${em}`}
+                          onClick={() => {
+                            setMoreEmojisOpen(false);
+                            onReact(m.id, em, mineHere);
+                          }}
+                        >
+                          {em}
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
+              </span>
+            )}
+            <span className="msg-act-sep" aria-hidden="true" />
+            <button
+              type="button"
+              className="msg-act"
+              aria-label="Reply"
+              title="Reply"
+              onClick={() => {
+                setMoreEmojisOpen(false);
+                setMoreMenuOpen(false);
+                onReply({ id: m.id, authorName: name, excerpt });
+              }}
+            >
+              <Icon n="reply" size="sm" />
+            </button>
+            {canSpeak && m.authorType === "agent" && m.kind === "text" && hasBody && (
+              <button
+                type="button"
+                className={"msg-act" + (speaking ? " on speaking-stop" : "")}
+                aria-label={speaking ? "Stop" : "Read aloud"}
+                aria-pressed={speaking}
+                title={speaking ? "Stop" : "Read aloud"}
+                onClick={() => {
+                  setMoreEmojisOpen(false);
+                  setMoreMenuOpen(false);
+                  onSpeak(m);
+                }}
+              >
+                <Icon n={speaking ? "stop" : "volume"} size="sm" />
+              </button>
+            )}
+            <span className="msg-act-anchor">
+              <button
+                type="button"
+                className={"msg-act" + (moreMenuOpen ? " on" : "")}
+                aria-label="More actions"
+                aria-expanded={moreMenuOpen}
+                title="More actions"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  setMoreEmojisOpen(false);
+                  setMoreMenuOpen((v) => !v);
+                }}
+              >
+                <Icon n="more" size="sm" />
+              </button>
+              {moreMenuOpen && (
+                <div className="msg-subpop more-pop" role="menu" aria-label="More message actions">
+                  {hasBody && (
+                    <button type="button" role="menuitem" className="row-menu-item" onClick={copyText}>
+                      <Icon n="copy" size="sm" />
+                      Copy text
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    role="menuitem"
+                    className="row-menu-item"
+                    onClick={() => {
+                      setMoreMenuOpen(false);
+                      onReply({ id: m.id, authorName: name, excerpt });
+                    }}
+                  >
+                    <Icon n="reply" size="sm" />
+                    Reply
+                  </button>
+                </div>
+              )}
+            </span>
+          </div>
         </div>
         <button
           type="button"
@@ -1049,10 +1790,40 @@ function Bubble({
       </div>
     );
   return (
-    <div data-msg-id={m.id} className={"m" + (mine ? " me" : "") + (first ? " gap" : "") + (flash ? " flash" : "") + (actionsOpen ? " actions-open" : "")} style={tintVars(a)}>
+    <div
+      data-msg-id={m.id}
+      className={
+        "m" +
+        (mine ? " me" : "") +
+        (first ? " gap" : "") +
+        (flash ? " flash" : "") +
+        (actionsOpen ? " actions-open" : "") +
+        (actionsVisible ? " actions-visible" : "") +
+        (speaking ? " is-speaking" : "")
+      }
+      style={tintVars(a)}
+      onMouseEnter={onEnterMsg}
+      onMouseLeave={onLeaveMsg}
+      onFocus={() => {
+        setFocused(true);
+        computePlacement();
+      }}
+      onBlur={(e) => {
+        if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+          setFocused(false);
+          setMoreEmojisOpen(false);
+          setMoreMenuOpen(false);
+        }
+      }}
+    >
       {!mine && (last ? av : <span className="spacer" />)}
       <div className="stackm">
-        {showName && <span className="name">{name}</span>}
+        {showName && (
+          <span className="name">
+            {name}
+            {sourceLabel && <span className={`source-mark ${guestSource}`}>{sourceLabel}</span>}
+          </span>
+        )}
         {content}
         {reactions.length > 0 && (
           <div className="rx-row">
@@ -1071,10 +1842,16 @@ function Bubble({
             ))}
           </div>
         )}
-        {last && (
+        {(last || speaking) && (
           <span className="meta">
-            <time>{hhmm(m.ts)}</time>
-            {m.meta?.handoff && " · handed over"}
+            {last && <time>{hhmm(m.ts)}</time>}
+            {last && m.meta?.handoff && " · handed over"}
+            {speaking && (
+              <span className="speaking-mark" role="status" aria-live="polite">
+                <i aria-hidden="true" />
+                Speaking
+              </span>
+            )}
           </span>
         )}
       </div>
@@ -1110,7 +1887,7 @@ function CentredNote({ m }: { m: Message }) {
   if (m.kind === "trigger")
     return (
       <div className="pill-c note">
-        <Icon n="zap" size="sm" className="ic-sm" />
+        <Icon n={m.meta?.watch ? "globe" : "zap"} size="sm" className="ic-sm" />
         {m.meta.replay ? "Replayed: " : ""}
         {m.body}
       </div>
@@ -1151,6 +1928,34 @@ function CentredNote({ m }: { m: Message }) {
       </div>
     );
   }
+  if (m.kind === "system" && m.meta.reason === "mailbox_paused" && m.meta.agentId) {
+    const resume = async () => {
+      setBusy(true);
+      try {
+        await api.post(`/api/agents/${m.meta.agentId}/mailbox/resume`);
+        toast("Mailbox resumed");
+      } catch (e) {
+        fail(e);
+      } finally {
+        setBusy(false);
+      }
+    };
+    return (
+      <div className="paused-note" role="status">
+        <Icon n="alert" size="sm" />
+        <span className="grow">{m.body}</span>
+        {m.meta.resumed ? (
+          <span className="status done">Resumed</span>
+        ) : (
+          isBuilder && (
+            <button className="btn sm primary" disabled={busy} onClick={resume}>
+              Resume
+            </button>
+          )
+        )}
+      </div>
+    );
+  }
   const guard = m.authorType === "agent" ? agent(m.authorId) : undefined;
   return (
     <div className={"pill-c" + (m.meta.reason === "hop_limit" ? " warn" : " note")}>
@@ -1175,6 +1980,36 @@ export function TaskBox({ t, onToggle }: { t: Pick<Task, "status">; onToggle?: (
     >
       {t.status === "done" && <Icon n="check" />}
     </span>
+  );
+}
+
+function BrowserHelpCard({ m, onOpenBrowser }: { m: Message; onOpenBrowser: (agentId: string, focusControl?: boolean) => void }) {
+  const { agent } = useStore();
+  const aid = String(m.meta?.agentId || m.authorId || "");
+  const ag = aid ? agent(aid) : undefined;
+  const name = ag?.name || m.meta?.agentName || "Agent";
+  const resolved = !!m.meta?.resolved;
+  return (
+    <div className="card browser-help-card">
+      <div className="card-h">
+        <Icon n="globe" size="sm" />
+        <span>{name} needs you in the browser</span>
+        {resolved && (
+          <span className="status done" style={{ marginLeft: "auto" }}>
+            Done
+          </span>
+        )}
+      </div>
+      <div className="card-b">{m.body}</div>
+      {!resolved && aid && (
+        <div className="card-f">
+          <button type="button" className="btn sm primary" onClick={() => onOpenBrowser(aid, true)}>
+            <Icon n="globe" size="sm" />
+            Open browser
+          </button>
+        </div>
+      )}
+    </div>
   );
 }
 
@@ -1232,12 +2067,58 @@ function PlanCard({ m }: { m: Message }) {
   );
 }
 
+function PageCard({ m }: { m: Message }) {
+  const { go } = useStore();
+  const meta = m.meta ?? {};
+  const pageId = String(meta.pageId ?? "");
+  const title = String(meta.title || m.body || "Untitled page");
+  const icon = String(meta.icon ?? "");
+  const updatedAt = Number(meta.updatedAt || m.ts);
+  const s = Math.max(0, Math.round((Date.now() - updatedAt) / 1000));
+  const when = s < 60 ? "Updated just now" : `Updated ${ago(updatedAt)}`;
+
+  return (
+    <div className="card page-card">
+      <div className="page-card-row">
+        <span className="pg-row-ic" aria-hidden="true">
+          {icon ? <span className="pg-emoji">{icon}</span> : <Icon n="doc" />}
+        </span>
+        <div className="grow" style={{ minWidth: 0 }}>
+          <div className="page-card-title">{title}</div>
+          <div className="small muted">{when}</div>
+        </div>
+        {pageId && (
+          <button type="button" className="btn sm primary" onClick={() => go(`/pages/${pageId}`)}>
+            Open
+          </button>
+        )}
+      </div>
+    </div>
+  );
+}
+
 function scheduleStatus(s: { enabled?: boolean; pausedReason?: string; deleted?: boolean }): { cls: string; label: string } {
   if (s.deleted) return { cls: "off", label: "Deleted" };
   if (s.enabled) return { cls: "done", label: "Active" };
   if (s.pausedReason === "failures") return { cls: "blocked", label: "Paused after 5 failed runs" };
   if (s.pausedReason === "ended") return { cls: "off", label: "Ended" };
   return { cls: "off", label: "Paused" };
+}
+
+function watchRelTime(ts: number): string {
+  if (!ts) return "not yet";
+  const s = Math.max(0, Math.round((Date.now() - ts) / 1000));
+  if (s < 60) return "just now";
+  if (s < 3600) {
+    const m = Math.round(s / 60);
+    return `${m} ${m === 1 ? "minute" : "minutes"} ago`;
+  }
+  if (s < 86400) {
+    const h = Math.round(s / 3600);
+    return `${h} ${h === 1 ? "hour" : "hours"} ago`;
+  }
+  const d = Math.round(s / 86400);
+  return `${d} ${d === 1 ? "day" : "days"} ago`;
 }
 
 function ScheduleCard({ m, dm }: { m: Message; dm: boolean }) {
@@ -1254,6 +2135,7 @@ function ScheduleCard({ m, dm }: { m: Message; dm: boolean }) {
   const tz = String(meta.tz ?? "");
   const nextRunAt = meta.nextRunAt ? Number(meta.nextRunAt) : null;
   const requestedBy = String(meta.requestedBy ?? "");
+  const watch = meta.watch as { url?: string; host?: string; every?: WatchInterval; lastCheckedAt?: number; lastChangedAt?: number; lastError?: string } | null | undefined;
   const canManage = !deleted && !!triggerId && (isBuilder || (!!requestedBy && requestedBy === me.id));
   const st = scheduleStatus({ enabled, pausedReason, deleted });
   const canResume = !enabled && !deleted && pausedReason !== "ended";
@@ -1273,7 +2155,7 @@ function ScheduleCard({ m, dm }: { m: Message; dm: boolean }) {
     setBusy(true);
     try {
       await api.del(`/api/chats/${m.chatId}/schedules/${triggerId}`);
-      toast("Schedule deleted");
+      toast(watch ? "Watch deleted" : "Schedule deleted");
     } catch (e) {
       fail(e);
     } finally {
@@ -1284,8 +2166,8 @@ function ScheduleCard({ m, dm }: { m: Message; dm: boolean }) {
   return (
     <div className={"card sched-card" + (deleted ? " dim" : "")}>
       <div className="card-h sched-head">
-        <Icon n={runAt > 0 ? "clock" : "calendar"} size="sm" style={{ color: "var(--ink-2)" }} />
-        <span className="grow ellip">{meta.name || m.body || "Schedule"}</span>
+        <Icon n={watch ? "globe" : runAt > 0 ? "clock" : "calendar"} size="sm" style={{ color: "var(--ink-2)" }} />
+        <span className="grow ellip">{meta.name || m.body || (watch ? "Page watch" : "Schedule")}</span>
         {!dm && ownerAgent && (
           <span className="sched-agent">
             <AgentAv a={ownerAgent} size={20} dot={false} />
@@ -1295,11 +2177,23 @@ function ScheduleCard({ m, dm }: { m: Message; dm: boolean }) {
         <span className={`status ${st.cls}`}>{st.label}</span>
       </div>
       <div className="card-b">
-        <div className="sched-meta">
-          <div>{meta.scheduleText || meta.schedule || "Schedule"}</div>
-          {enabled && !runAt && nextRunAt && <div className="small muted">Next run: {formatInZone(nextRunAt, tz)}</div>}
-          {!runAt && untilTs > 0 && pausedReason !== "ended" && <div className="small muted">Ends {formatDateInZone(untilTs, tz)}</div>}
-        </div>
+        {watch ? (
+          <div className="sched-meta">
+            <div>
+              <b>{watch.host || watch.url}</b> · {(watch.every && WATCH_CHECK_LABEL[watch.every]) || meta.scheduleText || "Checks every hour"}
+            </div>
+            <div className="small muted">
+              Last checked: {watchRelTime(Number(watch.lastCheckedAt ?? 0))} · Last changed: {watchRelTime(Number(watch.lastChangedAt ?? 0))}
+            </div>
+            {watch.lastError && <div className="err-msg" style={{ marginTop: 4 }}>{watch.lastError}</div>}
+          </div>
+        ) : (
+          <div className="sched-meta">
+            <div>{meta.scheduleText || meta.schedule || "Schedule"}</div>
+            {enabled && !runAt && nextRunAt && <div className="small muted">Next run: {formatInZone(nextRunAt, tz)}</div>}
+            {!runAt && untilTs > 0 && pausedReason !== "ended" && <div className="small muted">Ends {formatDateInZone(untilTs, tz)}</div>}
+          </div>
+        )}
         {meta.prompt && (
           <div className="sched-prompt">
             <span>{meta.prompt}</span>
@@ -1352,11 +2246,145 @@ export async function decide(id: string, decision: "allow_once" | "allow_always"
   return (await api.post(`/api/approvals/${id}/decide`, { decision })).approval;
 }
 
+function EmailCard({ m, onOpenLightbox }: { m: Message; onOpenLightbox: (images: LightboxImage[], index: number) => void }) {
+  const [expanded, setExpanded] = useState(false);
+  const meta = m.meta ?? {};
+  const subject = String(meta.subject || m.body || "(no subject)");
+  const fromName = String(meta.fromName || meta.displayName || "");
+  const fromAddr = String(meta.from || "");
+  const preview = String(meta.preview ?? "");
+  const fullText = String(meta.fullText ?? preview);
+  const truncated = !!meta.truncated && fullText.length > preview.length;
+  const shownText = expanded ? fullText : preview;
+  const receivedAt = Number(meta.receivedAt || m.ts);
+  const files: MessageFile[] = Array.isArray(meta.files) ? meta.files : [];
+  const images = files.filter((f) => isImageMime(f.mime));
+  const otherFiles = files.filter((f) => !isImageMime(f.mime));
+  const skipped: { name: string; size?: number; reason?: string }[] = Array.isArray(meta.skippedAttachments) ? meta.skippedAttachments : [];
+  const lightboxImages: LightboxImage[] = images.map((f) => ({ src: `/api/files/${f.id}`, name: f.name, downloadUrl: `/api/files/${f.id}?download=1` }));
+
+  return (
+    <div className="card email-card">
+      <div className="card-h email-head">
+        <span className="email-ic" aria-hidden="true">
+          <Icon n="mail" size="sm" />
+        </span>
+        <span className="grow ellip">{subject}</span>
+        <span className="muted">{hhmm(receivedAt)}</span>
+      </div>
+      <div className="card-b">
+        <div className="email-meta small muted">
+          <span>
+            <b>From:</b> {fromName && fromName !== fromAddr ? `${fromName} <${fromAddr}>` : fromAddr || "Unknown"}
+          </span>
+        </div>
+        {shownText && <div className="email-body">{shownText}</div>}
+        {truncated && (
+          <button type="button" className="btn sm soft email-expand" onClick={() => setExpanded((v) => !v)}>
+            {expanded ? "Hide full email" : "Show full email"}
+          </button>
+        )}
+        {images.length > 0 && (
+          <div className={"att-imgs" + (images.length === 1 ? " single" : " grid") + " after"}>
+            {images.map((f, idx) => (
+              <button
+                key={f.id}
+                type="button"
+                className="att-img-btn"
+                aria-label={`View ${f.name}`}
+                onClick={() => onOpenLightbox(lightboxImages, idx)}
+              >
+                <img src={`/api/files/${f.id}`} alt={f.name} loading="lazy" width={f.width} height={f.height} />
+              </button>
+            ))}
+          </div>
+        )}
+        {(otherFiles.length > 0 || skipped.length > 0) && (
+          <div className="att-files after">
+            {otherFiles.map((f) => (
+              <a key={f.id} className="file-chip" href={`/api/files/${f.id}?download=1`} download={f.name} title={`Download ${f.name}`}>
+                <span className="file-chip-ic">
+                  <Icon n="file" size="sm" />
+                </span>
+                <span className="file-chip-info">
+                  <span className="file-chip-name">{f.name}</span>
+                  <span className="file-chip-size">{formatBytes(f.size)}</span>
+                </span>
+                <span className="file-chip-dl" aria-hidden="true">
+                  <Icon n="download" size="sm" />
+                </span>
+              </a>
+            ))}
+            {skipped.map((s, i) => (
+              <span key={`${s.name}-${i}`} className="file-chip skipped">
+                <span className="file-chip-ic">
+                  <Icon n="file" size="sm" />
+                </span>
+                <span className="file-chip-info">
+                  <span className="file-chip-name">{s.name}</span>
+                  <span className="file-chip-size">{s.reason || "too large"}</span>
+                </span>
+              </span>
+            ))}
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
+
+function EmailSentCard({ m }: { m: Message }) {
+  const [expanded, setExpanded] = useState(false);
+  const meta = m.meta ?? {};
+  const toList: string[] = Array.isArray(meta.to) ? meta.to : meta.to ? [String(meta.to)] : [];
+  const subject = String(meta.subject || m.body || "(no subject)");
+  const body = String(meta.body ?? "");
+  const isLong = body.length > 500;
+  const shown = expanded || !isLong ? body : body.slice(0, 500).trimEnd() + "...";
+  const attachments: { name: string; size?: number }[] = Array.isArray(meta.attachments) ? meta.attachments : [];
+
+  return (
+    <div className="card email-sent-card">
+      <div className="card-h email-head">
+        <span className="email-sent-ic" aria-hidden="true">
+          <Icon n="check" size="sm" />
+        </span>
+        <span className="grow">Email sent</span>
+        <span className="muted">{hhmm(Number(meta.sentAt || m.ts))}</span>
+      </div>
+      <div className="card-b">
+        <div className="email-meta small">
+          {toList.length > 0 && (
+            <div>
+              <span className="muted">To:</span> {toList.join(", ")}
+            </div>
+          )}
+          <div>
+            <span className="muted">Subject:</span> <b>{subject}</b>
+          </div>
+        </div>
+        {shown && <div className="email-body">{shown}</div>}
+        {isLong && (
+          <button type="button" className="btn sm soft email-expand" onClick={() => setExpanded((v) => !v)}>
+            {expanded ? "Hide full email" : "Show full email"}
+          </button>
+        )}
+        {attachments.length > 0 && (
+          <div className="small muted" style={{ marginTop: 8 }}>
+            Attachments: {attachments.map((a) => a.name).join(", ")}
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
+
 function ApprovalCard({ m, ap }: { m: Message; ap?: Approval }) {
   const { user, fail, go, toast } = useStore();
   const [busy, setBusy] = useState(false);
   const state = (m.meta.state as Approval["state"]) ?? ap?.state ?? "pending";
   const d = ap?.detail ?? {};
+  const emailPreview = d.emailPreview as { to?: string[]; subject?: string; body?: string; attachments?: string[] } | undefined;
   const act = async (decision: "allow_once" | "allow_always" | "deny") => {
     setBusy(true);
     try {
@@ -1376,7 +2404,22 @@ function ApprovalCard({ m, ap }: { m: Message; ap?: Approval }) {
         {m.body}
       </div>
       <div className="card-b">
-        {d.tool || d.title ? (
+        {emailPreview ? (
+          <div className="email-ap-box">
+            <div className="small">
+              <span className="muted">To:</span> {(emailPreview.to ?? []).join(", ")}
+            </div>
+            <div className="small">
+              <span className="muted">Subject:</span> <b>{emailPreview.subject}</b>
+            </div>
+            {emailPreview.attachments && emailPreview.attachments.length > 0 && (
+              <div className="small">
+                <span className="muted">Attachments:</span> {emailPreview.attachments.join(", ")}
+              </div>
+            )}
+            <div className="email-ap-body">{emailPreview.body}</div>
+          </div>
+        ) : d.tool || d.title ? (
           <div style={{ background: "var(--bg)", borderRadius: 14, padding: "10px 12px" }}>
             <code className="tool" style={{ background: "none", padding: 0 }}>
               {d.tool ? `${d.tool}(${argsSummary(d.args)})` : d.title}
@@ -1547,6 +2590,8 @@ function Composer({
   placeholder,
   onOpenInfo,
   addFilesRef,
+  voiceModeOpen = false,
+  onDictationStart,
 }: {
   chat: Chat;
   agents: Agent[];
@@ -1555,18 +2600,30 @@ function Composer({
   placeholder: string;
   onOpenInfo: () => void;
   addFilesRef: MutableRefObject<((files: File[]) => void) | null>;
+  voiceModeOpen?: boolean;
+  onDictationStart?: () => void;
 }) {
-  const { fail, toast, drafts, setTypingDraftChatId, setDraft, clearDraft } = useStore();
+  const { me, fail, toast, drafts, setTypingDraftChatId, setDraft, clearDraft, voiceSettings } = useStore();
   const [text, setText] = useState(() => drafts[chat.id] ?? "");
   const [sending, setSending] = useState(false);
   const [mention, setMention] = useState<MentionQuery | null>(null);
   const [sel, setSel] = useState(0);
   const [attachments, setAttachments] = useState<PendingAttachment[]>([]);
+  const [dictSnap, setDictSnap] = useState<DictationSnapshot>({ phase: "idle", listening: false, transcribing: false, elapsedMs: 0, interim: "", error: "" });
+  const [micNotice, setMicNotice] = useState(false);
   const ta = useRef<HTMLTextAreaElement>(null);
+  const doneBtnRef = useRef<HTMLButtonElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const attachmentsRef = useRef(attachments);
   attachmentsRef.current = attachments;
+  const textRef = useRef(text);
+  textRef.current = text;
+  const selRef = useRef<{ start: number; end: number }>({ start: text.length, end: text.length });
+  const pendingFocusCaretRef = useRef<number | null>(null);
+  const dictRef = useRef<DictationController | null>(null);
+  const micMonitorRef = useRef<MicLevelMonitor | null>(null);
   const seqRef = useRef(0);
+  const canDictate = useMemo(() => isSpeechRecognitionSupported(), []);
 
   useEffect(() => {
     if (replyTo) ta.current?.focus();
@@ -1689,6 +2746,113 @@ function Composer({
     return () => setTypingDraftChatId("");
   }, [chat.id, setTypingDraftChatId]);
 
+  const recordSelection = useCallback(() => {
+    const el = ta.current;
+    if (!el) return;
+    selRef.current = { start: el.selectionStart ?? textRef.current.length, end: el.selectionEnd ?? textRef.current.length };
+  }, []);
+
+  const cancelDictation = useCallback((refocus = false) => {
+    micMonitorRef.current?.stop();
+    dictRef.current?.cancel();
+    if (refocus) {
+      requestAnimationFrame(() => ta.current?.focus());
+    }
+  }, []);
+
+  const finishDictation = useCallback(() => {
+    micMonitorRef.current?.stop();
+    dictRef.current?.finish();
+  }, []);
+
+  const stopDictation = useCallback(() => {
+    cancelDictation(false);
+  }, [cancelDictation]);
+
+  const toggleDictation = useCallback(() => {
+    if (!canDictate) return;
+    if (!dictRef.current) {
+      dictRef.current = new DictationController({
+        driver: createBrowserVoiceDriver(),
+        lang: resolveRecognitionLang(voiceSettings.recognitionLang),
+        onComplete: (transcript) => {
+          const cur = textRef.current;
+          const inserted = insertAtCursor(cur, transcript, cur.length, cur.length);
+          const capped = clampDraft(inserted.text);
+          const nextCaret = capped.length;
+          selRef.current = { start: nextCaret, end: nextCaret };
+          pendingFocusCaretRef.current = nextCaret;
+          updateText(capped);
+        },
+        onChange: (snap) => {
+          setDictSnap(snap);
+          if (snap.phase !== "recording") {
+            micMonitorRef.current?.stop();
+          }
+        },
+      });
+    }
+    if (dictRef.current.snapshot.phase === "recording") {
+      finishDictation();
+      return;
+    }
+    if (dictRef.current.snapshot.phase === "transcribing") return;
+    recordSelection();
+    setMention(null);
+    if (!hasSeenMicNotice(me.id)) {
+      markMicNoticeSeen(me.id);
+      setMicNotice(true);
+    }
+    if (!micMonitorRef.current) micMonitorRef.current = new MicLevelMonitor();
+    void micMonitorRef.current.start();
+    const ok = dictRef.current.start(resolveRecognitionLang(voiceSettings.recognitionLang));
+    if (!ok) {
+      micMonitorRef.current.stop();
+      return;
+    }
+    onDictationStart?.();
+    requestAnimationFrame(() => doneBtnRef.current?.focus());
+  }, [canDictate, finishDictation, me.id, onDictationStart, recordSelection, updateText, voiceSettings.recognitionLang]);
+
+  // Release microphone and stop dictation when chat changes, component unmounts, tab is hidden, or voice mode opens.
+  useEffect(() => {
+    return () => {
+      micMonitorRef.current?.stop();
+      micMonitorRef.current = null;
+      dictRef.current?.cancel();
+      dictRef.current = null;
+    };
+  }, [chat.id]);
+
+  useEffect(() => {
+    if (voiceModeOpen) stopDictation();
+  }, [voiceModeOpen, stopDictation]);
+
+  useEffect(() => {
+    const onVis = () => {
+      if (document.hidden) stopDictation();
+    };
+    document.addEventListener("visibilitychange", onVis);
+    return () => document.removeEventListener("visibilitychange", onVis);
+  }, [stopDictation]);
+
+  useEffect(() => {
+    if (!canDictate || voiceModeOpen) return;
+    const onKeyGlobal = (e: KeyboardEvent) => {
+      if (isDictationShortcut(e)) {
+        e.preventDefault();
+        toggleDictation();
+        return;
+      }
+      if (e.key === "Escape" && dictRef.current?.snapshot.phase === "recording") {
+        e.preventDefault();
+        cancelDictation(true);
+      }
+    };
+    window.addEventListener("keydown", onKeyGlobal);
+    return () => window.removeEventListener("keydown", onKeyGlobal);
+  }, [canDictate, voiceModeOpen, toggleDictation, cancelDictation]);
+
   // Warm the chat's agents when it opens and again when typing starts (at most once a minute),
   // so an agent that went to sleep is already up by the time the message is sent.
   const warmedAt = useRef(0);
@@ -1707,7 +2871,13 @@ function Composer({
     if (!el) return;
     el.style.height = "0px";
     el.style.height = Math.min(el.scrollHeight, 160) + "px";
-  }, [text]);
+    if (pendingFocusCaretRef.current !== null) {
+      const pos = Math.min(pendingFocusCaretRef.current, el.value.length);
+      pendingFocusCaretRef.current = null;
+      el.focus();
+      el.setSelectionRange(pos, pos);
+    }
+  }, [text, dictSnap.phase]);
 
   const matches = useMemo(() => (mention ? filterMentionAgents(agents, mention.q, chat.kind === "group") : []), [mention, agents, chat.kind]);
 
@@ -1737,6 +2907,7 @@ function Composer({
   const send = async () => {
     const body = text.trim();
     if (!canSend) return;
+    stopDictation();
     setSending(true);
     try {
       const payload: Record<string, unknown> = { body };
@@ -1778,6 +2949,11 @@ function Composer({
         setMention(null);
         return;
       }
+    }
+    if (e.key === "Escape" && dictSnap.listening) {
+      e.preventDefault();
+      stopDictation();
+      return;
     }
     if (e.key === "Escape" && replyTo) {
       e.preventDefault();
@@ -1867,67 +3043,144 @@ function Composer({
           ))}
         </div>
       )}
-      <div className="composer">
-        <div className="field" style={mention ? { background: "var(--surface)", boxShadow: "inset 0 0 0 1.5px var(--accent)" } : undefined}>
-          <input
-            ref={fileInputRef}
-            type="file"
-            multiple
-            style={{ display: "none" }}
-            aria-label="Choose files"
-            onChange={(e) => {
-              const picked = Array.from(e.target.files ?? []);
-              e.target.value = "";
-              if (picked.length) addFiles(picked);
-            }}
-          />
-          <button
-            type="button"
-            className="round"
-            aria-label="Attach files"
-            title="Attach files"
-            onClick={() => fileInputRef.current?.click()}
-          >
-            <Icon n="clip" />
-          </button>
-          <textarea
-            ref={ta}
-            rows={1}
-            value={text}
-            maxLength={MAX_DRAFT_LEN}
-            placeholder={placeholder}
-            aria-label="Message"
-            onChange={(e) => {
-              updateText(e.target.value);
-              warm();
-              detect(e.target.value, e.target.selectionStart);
-            }}
-            onKeyDown={onKey}
-            onPaste={onPaste}
-            onClick={(e) => detect(text, e.currentTarget.selectionStart)}
-            onBlur={() => {
-              setTypingDraftChatId("");
-              setTimeout(() => setMention(null), 150);
-            }}
-          />
-          <button
-            type="button"
-            className="round"
-            aria-label="Mention an agent"
-            title="Mention an agent"
-            onClick={() => {
-              const next = text + (text && !/\s$/.test(text) ? " @" : "@");
-              updateText(next);
-              setMention({ q: "", start: next.length - 1 });
-              ta.current?.focus();
-            }}
-          >
-            <Icon n="at" />
-          </button>
-          <button type="button" className="round send" aria-label="Send" onClick={send} disabled={!canSend}>
-            <Icon n="send" />
+      {micNotice && (
+        <div className="voice-notice" role="note">
+          <span className="grow">{MIC_PRIVACY_NOTICE}</span>
+          <button type="button" className="voice-bar-x" aria-label="Dismiss notice" onClick={() => setMicNotice(false)}>
+            <Icon n="x" size="sm" />
           </button>
         </div>
+      )}
+      {dictSnap.phase === "idle" && dictSnap.error && (
+        <div className="voice-err" role="status" aria-live="polite">
+          <span className="grow">{dictSnap.error}</span>
+          <button type="button" className="voice-bar-x" aria-label="Dismiss message" onClick={() => dictRef.current?.clearError()}>
+            <Icon n="x" size="sm" />
+          </button>
+        </div>
+      )}
+      <div className="composer">
+        {dictSnap.phase === "recording" ? (
+          <div className="field is-recording" role="region" aria-label="Recording dictation">
+            <button
+              type="button"
+              className="round voice-cancel"
+              aria-label="Cancel"
+              title="Cancel"
+              onClick={() => cancelDictation(true)}
+            >
+              <Icon n="x" />
+            </button>
+            <div className="voice-wave" role="status" aria-live="polite" aria-label="Recording">
+              <WaveformCanvas monitor={micMonitorRef.current} active={true} />
+              <span className="voice-elapsed num">{formatElapsedShort(dictSnap.elapsedMs)}</span>
+            </div>
+            <button
+              ref={doneBtnRef}
+              type="button"
+              className="round voice-done"
+              aria-label="Done"
+              title="Done"
+              onClick={finishDictation}
+            >
+              <Icon n="check" />
+            </button>
+          </div>
+        ) : dictSnap.phase === "transcribing" ? (
+          <div className="field is-transcribing" role="status" aria-live="polite">
+            <span className="voice-transcribing">
+              <span className="vm-state-dots" aria-hidden="true">
+                <i />
+                <i />
+                <i />
+              </span>
+              <span>Transcribing</span>
+            </span>
+          </div>
+        ) : (
+          <div
+            className="field"
+            style={mention ? { background: "var(--surface)", boxShadow: "inset 0 0 0 1.5px var(--accent)" } : undefined}
+          >
+            <input
+              ref={fileInputRef}
+              type="file"
+              multiple
+              style={{ display: "none" }}
+              aria-label="Choose files"
+              onChange={(e) => {
+                const picked = Array.from(e.target.files ?? []);
+                e.target.value = "";
+                if (picked.length) addFiles(picked);
+              }}
+            />
+            <button
+              type="button"
+              className="round"
+              aria-label="Attach files"
+              title="Attach files"
+              onClick={() => fileInputRef.current?.click()}
+            >
+              <Icon n="clip" />
+            </button>
+            <textarea
+              ref={ta}
+              rows={1}
+              value={text}
+              maxLength={MAX_DRAFT_LEN}
+              placeholder={placeholder}
+              aria-label="Message"
+              onChange={(e) => {
+                selRef.current = { start: e.target.selectionStart, end: e.target.selectionEnd };
+                updateText(e.target.value);
+                warm();
+                detect(e.target.value, e.target.selectionStart);
+              }}
+              onSelect={recordSelection}
+              onKeyUp={recordSelection}
+              onKeyDown={onKey}
+              onPaste={onPaste}
+              onClick={(e) => {
+                recordSelection();
+                detect(text, e.currentTarget.selectionStart);
+              }}
+              onBlur={() => {
+                recordSelection();
+                setTypingDraftChatId("");
+                setTimeout(() => setMention(null), 150);
+              }}
+            />
+            <button
+              type="button"
+              className="round"
+              aria-label="Mention an agent"
+              title="Mention an agent"
+              onClick={() => {
+                const next = text + (text && !/\s$/.test(text) ? " @" : "@");
+                updateText(next);
+                setMention({ q: "", start: next.length - 1 });
+                ta.current?.focus();
+              }}
+            >
+              <Icon n="at" />
+            </button>
+            {canDictate && (
+              <button
+                type="button"
+                className="round mic-btn"
+                aria-label="Dictate"
+                title={`Dictate (${DICTATION_SHORTCUT_LABEL})`}
+                onMouseDown={(e) => e.preventDefault()}
+                onClick={toggleDictation}
+              >
+                <Icon n="mic" />
+              </button>
+            )}
+            <button type="button" className="round send" aria-label="Send" onClick={send} disabled={!canSend}>
+              <Icon n="send" />
+            </button>
+          </div>
+        )}
       </div>
     </div>
   );
@@ -1981,6 +3234,7 @@ function GroupInfo({ chat, onClose }: { chat: Chat; onClose: () => void }) {
   };
   const agentMembers = chat.members.filter((m) => m.type === "agent");
   const userMembers = chat.members.filter((m) => m.type === "user");
+  const dmAgent = chat.kind === "dm" && agentMembers[0] ? agent(agentMembers[0].id) : undefined;
   const member = async (type: "agent" | "user", id: string, remove = false) => {
     try {
       await api.post(`/api/chats/${chat.id}/members`, { type, id, remove });
@@ -2107,10 +3361,16 @@ function GroupInfo({ chat, onClose }: { chat: Chat; onClose: () => void }) {
                   {!s.enabled && <span className={`status ${st.cls}`}>{st.label}</span>}
                 </div>
                 <div className="small muted" style={{ marginTop: 4 }}>
-                  {s.scheduleText}
+                  {s.watch ? `${s.watch.host} · ${s.scheduleText}` : s.scheduleText}
                 </div>
-                {s.enabled && !s.runAt && s.nextRunAt && (
-                  <div className="small muted">Next run: {formatInZone(s.nextRunAt, s.tz)}</div>
+                {s.watch ? (
+                  <div className="small muted">
+                    Last changed: {watchRelTime(s.watch.lastChangedAt)}
+                  </div>
+                ) : (
+                  s.enabled && !s.runAt && s.nextRunAt && (
+                    <div className="small muted">Next run: {formatInZone(s.nextRunAt, s.tz)}</div>
+                  )
                 )}
                 {canManage && (
                   <div className="row" style={{ gap: 6, marginTop: 8 }}>
@@ -2136,6 +3396,17 @@ function GroupInfo({ chat, onClose }: { chat: Chat; onClose: () => void }) {
         </div>
         <div className="sect">In this chat</div>
         <div className="group">
+          {dmAgent && (
+            <div className="it" style={{ cursor: "pointer" }} onClick={() => go(`/agents/${dmAgent.id}/watch`)}>
+              <span className="ic">
+                <Icon n="monitor" />
+              </span>
+              Watch {dmAgent.name}
+              <span className="right">
+                <Icon n="right" size="sm" />
+              </span>
+            </div>
+          )}
           <div className="it" style={{ cursor: "pointer" }} onClick={() => go(`/tasks/${chat.id}`)}>
             <span className="ic">
               <Icon n="board" />
@@ -2143,6 +3414,22 @@ function GroupInfo({ chat, onClose }: { chat: Chat; onClose: () => void }) {
             Tasks
             <span className="right">
               {open} open
+              <Icon n="right" size="sm" />
+            </span>
+          </div>
+          <div
+            className="it"
+            style={{ cursor: "pointer" }}
+            role="button"
+            tabIndex={0}
+            onClick={() => go(`/files?chat=${chat.id}`)}
+            onKeyDown={(e) => (e.key === "Enter" || e.key === " ") && (e.preventDefault(), go(`/files?chat=${chat.id}`))}
+          >
+            <span className="ic">
+              <Icon n="folder" />
+            </span>
+            Files
+            <span className="right">
               <Icon n="right" size="sm" />
             </span>
           </div>

@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-// Agent replies are Markdown. Render it safely: no raw HTML, links open in a new tab,
-// and @mentions stay highlighted.
-import { isValidElement, memo, useMemo, type ReactNode } from "react";
+// Agent replies and living pages are Markdown. Render safely: no raw HTML, links open in a new tab,
+// @mentions stay highlighted, and fenced mermaid, chart and callout blocks render natively.
+import { isValidElement, memo, useMemo, useState, type ReactNode } from "react";
 import ReactMarkdown, { defaultUrlTransform, type Components } from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { MermaidBlock } from "./Mermaid.tsx";
+import { ChartBlock, parseCallout } from "./chart.tsx";
 import type { LightboxImage } from "./Lightbox.tsx";
 import { isLocalFileImageSrc } from "./markdownImages.ts";
 export { isLocalFileImageSrc, extractLocalMdImages } from "./markdownImages.ts";
@@ -17,6 +18,45 @@ function markMentions(src: string): string {
     .split(/(```[\s\S]*?(?:```|$)|`[^`\n]*`)/g)
     .map((part, i) => (i % 2 ? part : part.replace(MENTION, (_, pre, h) => `${pre}[@${h}](mention:${h})`)))
     .join("");
+}
+
+const CALLOUT_LABELS = { info: "Note", good: "Good", warn: "Warning" } as const;
+
+function CalloutBlock({ source }: { source: string }) {
+  const { tone, body } = parseCallout(source);
+  return (
+    <div className={`callout callout-${tone}`} role="note" aria-label={CALLOUT_LABELS[tone]}>
+      <div className="callout-body">
+        <ReactMarkdown
+          remarkPlugins={[remarkGfm]}
+          urlTransform={urlTransform}
+          skipHtml
+          components={{
+            a: ({ href, children }) =>
+              href?.startsWith("mention:") ? (
+                <span className="mention">{children}</span>
+              ) : (
+                <a href={href} target="_blank" rel="noopener noreferrer nofollow">
+                  {children}
+                </a>
+              ),
+          }}
+        >
+          {markMentions(body)}
+        </ReactMarkdown>
+      </div>
+    </div>
+  );
+}
+
+function PublicScopedImage({ src, alt }: { src: string; alt: string }) {
+  const [failed, setFailed] = useState(false);
+  if (failed) return <span className="md-img-missing">Image not shared</span>;
+  return (
+    <span className="md-img-wrap">
+      <img src={src} alt={alt} loading="lazy" className="md-pub-img" onError={() => setFailed(true)} />
+    </span>
+  );
 }
 
 const baseComponents: Components = {
@@ -36,9 +76,15 @@ const baseComponents: Components = {
   pre: ({ children }) => {
     const child = isValidElement<{ className?: string; children?: ReactNode }>(children) ? children : null;
     const cls = child?.props?.className ?? "";
+    const raw = String(child?.props?.children ?? "").replace(/\n$/, "");
     if (/\blanguage-mermaid\b/i.test(cls)) {
-      const raw = String(child?.props?.children ?? "").replace(/\n$/, "");
       return <MermaidBlock source={raw} />;
+    }
+    if (/\blanguage-chart\b/i.test(cls)) {
+      return <ChartBlock source={raw} />;
+    }
+    if (/\blanguage-callout\b/i.test(cls)) {
+      return <CalloutBlock source={raw} />;
     }
     return <pre>{children}</pre>;
   },
@@ -46,13 +92,27 @@ const baseComponents: Components = {
 
 const urlTransform = (url: string) => (url.startsWith("mention:") ? url : defaultUrlTransform(url));
 
-export const Markdown = memo(function Markdown({ text, onOpenImage }: { text: string; onOpenImage?: (img: LightboxImage) => void }) {
+export const Markdown = memo(function Markdown({
+  text,
+  onOpenImage,
+  publicToken,
+}: {
+  text: string;
+  onOpenImage?: (img: LightboxImage) => void;
+  /** When rendering a public shared page, rewrite /api/files/<id> to the scoped public route. */
+  publicToken?: string;
+}) {
   const components = useMemo<Components>(
     () => ({
       ...baseComponents,
       img: ({ src, alt }) => {
         if (isLocalFileImageSrc(src)) {
           const name = (alt ?? "").trim() || "Image";
+          if (publicToken) {
+            const fid = src!.slice("/api/files/".length);
+            const pubSrc = `/api/public/pages/${encodeURIComponent(publicToken)}/files/${encodeURIComponent(fid)}`;
+            return <PublicScopedImage src={pubSrc} alt={name} />;
+          }
           return (
             <span className="md-img-wrap">
               <button
@@ -66,10 +126,10 @@ export const Markdown = memo(function Markdown({ text, onOpenImage }: { text: st
             </span>
           );
         }
-        return <span>{alt}</span>; // no remote images in chat
+        return <span>{alt}</span>; // no remote images in chat or pages
       },
     }),
-    [onOpenImage],
+    [onOpenImage, publicToken],
   );
   return (
     <div className="md">

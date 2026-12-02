@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // In-process event bus. The websocket layer forwards these to browsers.
 import { EventEmitter } from "node:events";
+import type { BrowserActionEvent, BrowserStatus } from "./browser/types.ts";
 
 export type BusEvent =
   | { type: "message"; chatId: string; message: unknown }
@@ -8,6 +9,8 @@ export type BusEvent =
   | { type: "reaction"; chatId: string; messageId: string; emoji: string; userId: string; added: boolean; reactions: { emoji: string; count: number; names: string[] }[] }
   | { type: "agent_status"; agentId: string; status: AgentStatus }
   | { type: "agent_activity"; agentId: string; chatId: string; entry: ActivityEntry; append?: boolean }
+  | { type: "browser_status"; agentId: string; chatId?: string; status: BrowserStatus }
+  | { type: "browser_action"; agentId: string; chatId?: string; action: BrowserActionEvent }
   | { type: "typing"; chatId: string; agentId: string; on: boolean }
   | { type: "approval"; approval: unknown }
   | { type: "task"; chatId: string; task: unknown }
@@ -16,7 +19,11 @@ export type BusEvent =
   | { type: "chat"; chat: unknown }
   | { type: "delivery"; delivery: unknown }
   | { type: "trigger"; chatId: string; trigger: unknown }
-  | { type: "trigger_deleted"; chatId: string; triggerId: string };
+  | { type: "trigger_deleted"; chatId: string; triggerId: string }
+  | { type: "page"; chatId: string; scope: "chat" | "workspace"; page?: unknown; pageId?: string; deleted?: boolean }
+  | { type: "page_comment"; chatId: string; scope: "chat" | "workspace"; pageId: string; comment?: unknown; commentId?: string; deleted?: boolean }
+  | { type: "telegram_link"; chatId: string; botId: string; code?: string; link?: unknown; removedBridgeId?: string }
+  | { type: "mailbox"; chatId: string; agentId: string; mailbox: unknown };
 
 export type AgentState = "stopped" | "starting" | "idle" | "working" | "waiting_approval" | "crashed" | "sleeping" | "budget";
 export interface AgentStatus {
@@ -39,6 +46,10 @@ export interface ActivityEntry {
 }
 
 export class Bus extends EventEmitter {
+  constructor() {
+    super();
+    this.setMaxListeners(0);
+  }
   emitEvent(e: BusEvent): void {
     this.emit("event", e);
   }

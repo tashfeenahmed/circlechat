@@ -14,6 +14,7 @@ import { inspectAgentFolder, copySkills, readAgentSkills, writeAgentSkills, vali
 import { slug } from "./gateway.ts";
 import { MENTION_ALL, looksSecret, isValidPriority, REACTION_SET, toMessageFileMeta } from "./services.ts";
 import {
+  FILE_TYPE_BUCKETS,
   INLINE_IMAGE_MIMES,
   MAX_AVATAR_BYTES,
   FileTooLargeError,
@@ -28,19 +29,44 @@ import {
   saveAgentAvatar,
   saveStreamToFile,
   sniffFile,
+  type FileSortField,
+  type FileTypeBucket,
+  type SortDir,
 } from "./files.ts";
-import { APP_CATALOG, preset, presetConfig, checkPreset } from "./apps.ts";
+import { APP_CATALOG, preset, presetConfig, checkPreset, isOAuthAppPreset, describeGrantedScopes } from "./apps.ts";
 import { AGENT_TEMPLATES, templateById } from "./templates.ts";
 import { requestIsHttps, requestOrigin, exportWorkspace, eraseWorkspace, hosting, useSsoToken, hostingFetch } from "./hosting.ts";
-import { describeTriggerSchedule, isValidTimeZone, nextTriggerRunAt } from "./triggers.ts";
+import { describeTriggerSchedule, isValidTimeZone, nextTriggerRunAt, watchSummary } from "./triggers.ts";
+import { getMailSettings, saveMailSettings, deleteMailSettings, mailConfigured, sendMail, renderEmail } from "./mail.ts";
+import { normalizeProviderId } from "./bridges/mailAdvice.ts";
+import { extractPageFileIds, type Page } from "./pages.ts";
+import {
+  OAUTH_STATE_TTL_MS,
+  buildAuthorizationUrl,
+  deleteOAuthProvider,
+  exchangeAuthorizationCode,
+  generateCodeVerifier,
+  getDecryptedOAuthProvider,
+  getOAuthProvider,
+  isOAuthProvider,
+  listOAuthProviders,
+  providerDisplayName,
+  revokeProviderToken,
+  upsertOAuthProvider,
+  verifyIdToken,
+  type OAuthProviderId,
+} from "./oauth.ts";
+import { safeEqual } from "./crypto.ts";
 
-type Role = "owner" | "admin" | "builder" | "member";
+export type Role = "owner" | "admin" | "builder" | "member";
 interface User {
   id: string;
   email: string;
   name: string;
   role: Role;
   tz: string;
+  hasPassword: boolean;
+  authProviders: OAuthProviderId[];
 }
 type Env = { Variables: { user: User; authKind: "session" | "key" } };
 
@@ -59,6 +85,21 @@ export function authenticateApiKey(db: DB, raw: string): { userId: string; keyId
 const STYLES = ["classic", "twin", "curly", "spring", "heart", "leafy", "bulb", "trio", "stubby", "halo", "nightlight", "huggy", "feelers"];
 const COLOURS = ["coral", "peach", "butter", "mint", "green", "sky", "lilac", "pink", "cloud", "midnight"];
 const RANK: Record<Role, number> = { member: 0, builder: 1, admin: 2, owner: 3 };
+
+/** Builders and up can always view/control an agent's browser; members only while the agent is working in a chat they can see. */
+export function canViewAgentBrowser(app: App, user: { id: string; role: Role }, agentId: string): boolean {
+  if (RANK[user.role] >= RANK.builder) return true;
+  const activeChats = new Set<string>();
+  const workerChat = app.runtime.statusOf(agentId).chatId;
+  if (workerChat) activeChats.add(workerChat);
+  const bChat = app.browser.statusOf(agentId).chatId;
+  if (bChat) activeChats.add(bChat);
+  for (const cid of activeChats) {
+    const ch = app.svc.chat(cid);
+    if (ch && (ch.kind === "agents" || app.svc.isMember(cid, "user", user.id))) return true;
+  }
+  return false;
+}
 
 export class HttpError extends Error {
   status: number;
@@ -110,7 +151,14 @@ export class FailureLimiter {
 export function buildApi(app: App): Hono<Env> {
   const loginLimiter = new FailureLimiter({ ip: 20, acct: 10 });
   const inviteLimiter = new FailureLimiter({ ip: 20 });
-  const { db, svc, gateway } = app;
+  const resetLimiter = new FailureLimiter({ ip: 20 });
+  const forgotLimiter = new FailureLimiter({ ip: 20 });
+  const mailTestLimiter = new FailureLimiter({ user: 5, ip: 10 }, 15 * 60_000);
+  const pushTestLimiter = new FailureLimiter({ user: 5, ip: 15 }, 15 * 60_000);
+  const watchCheckLimiter = new FailureLimiter({ trg: 5, user: 20 }, 60_000);
+  const publicPageMissLimiter = new FailureLimiter({ ip: 30 }, 15 * 60_000);
+  const publicPageReqLimiter = new FailureLimiter({ ip: 180 }, 60_000);
+  const { db, svc, gateway, pages } = app;
   const api = new Hono<Env>();
 
   api.onError((err, c) => {
@@ -120,7 +168,24 @@ export function buildApi(app: App): Hono<Env> {
   });
 
   // ---------------------------------------------------------------- auth
-  const userById = (uid: string): User | undefined => db.prepare("SELECT id, email, name, role, tz FROM users WHERE id = ?").get(uid) as any;
+  const userProviders = (uid: string): OAuthProviderId[] =>
+    (db.prepare("SELECT DISTINCT provider FROM user_identities WHERE user_id = ? ORDER BY provider").all(uid) as { provider: OAuthProviderId }[]).map(
+      (r) => r.provider,
+    );
+  const userById = (uid: string): User | undefined => {
+    const r = db.prepare("SELECT id, email, name, role, tz, pass_hash FROM users WHERE id = ?").get(uid) as any;
+    if (!r) return undefined;
+    return {
+      id: r.id,
+      email: r.email,
+      name: r.name,
+      role: r.role,
+      tz: r.tz,
+      hasPassword: !!r.pass_hash,
+      authProviders: userProviders(r.id),
+    };
+  };
+  const oauthOrigin = (c: Context) => requestOrigin(c.req.url, (n) => c.req.header(n), !!app.cfg.trustProxy);
   const authUser = (c: Context): { user: User; kind: "session" | "key" } | undefined => {
     const cookieTok = getCookie(c, "cc_session");
     if (cookieTok) {
@@ -171,9 +236,23 @@ export function buildApi(app: App): Hono<Env> {
       workspace: getSetting(db, "workspace_name") ?? "",
       user: u ?? null,
       version: "2.0.0",
+      emailReset: mailConfigured(db, app.vault),
       // hosted installs: where to sign in (the control plane), never the secret
       hosted: h ? { signInUrl: `${h.consoleUrl}/login` } : null,
     });
+  });
+
+  api.get("/api/auth/options", (c) => {
+    const users = (db.prepare("SELECT COUNT(*) AS n FROM users").get() as any).n;
+    const providers: OAuthProviderId[] =
+      users === 0
+        ? []
+        : (
+            db
+              .prepare("SELECT id FROM oauth_providers WHERE enabled_login = 1 AND client_id != '' AND client_secret_enc != '' ORDER BY id")
+              .all() as { id: OAuthProviderId }[]
+          ).map((r) => r.id);
+    return c.json({ emailReset: mailConfigured(db, app.vault), providers });
   });
 
   api.post("/api/setup", async (c) => {
@@ -318,6 +397,605 @@ export function buildApi(app: App): Hono<Env> {
     return c.json({ user: userById(uid) });
   });
 
+  // Public password reset routes: rate-limited per IP, generic 404, no user enumeration.
+  const RESET_DEAD = "This reset link is no longer valid.";
+  const SELF_RESET_TTL_MS = 3600_000;
+  const ADMIN_RESET_TTL_MS = 24 * 3600_000;
+  const MAX_SELF_RESETS_PER_HOUR = 3;
+
+  const createResetToken = (userId: string, createdBy: string, ttlMs: number): { rawTok: string; expiresAt: number } => {
+    const t = now();
+    const rawTok = token(32);
+    const rid = id("rst_");
+    const expiresAt = t + ttlMs;
+    db.exec("BEGIN IMMEDIATE");
+    try {
+      db.prepare("UPDATE password_resets SET expires_at = 0 WHERE user_id = ? AND used_at IS NULL AND expires_at > ?").run(userId, t);
+      db.prepare("INSERT INTO password_resets(id, user_id, token_hash, created_by, created_at, expires_at) VALUES(?,?,?,?,?,?)").run(
+        rid,
+        userId,
+        sha256(rawTok),
+        createdBy,
+        t,
+        expiresAt,
+      );
+      db.exec("COMMIT");
+    } catch (e) {
+      try {
+        db.exec("ROLLBACK");
+      } catch {}
+      throw e;
+    }
+    return { rawTok, expiresAt };
+  };
+
+  // ---------------------------------------------------------------- OAuth sign-in / callback
+  const OAUTH_BIND_COOKIE = "cc_oauth_bind";
+  const clearOAuthBind = (c: Context) => deleteCookie(c, OAUTH_BIND_COOKIE, { path: "/" });
+  const setOAuthBind = (c: Context, raw: string) =>
+    setCookie(c, OAUTH_BIND_COOKIE, raw, { httpOnly: true, sameSite: "Lax", path: "/", maxAge: 600, secure: isHttps(c) });
+
+  const createOAuthState = (
+    c: Context,
+    opts: { provider: OAuthProviderId; purpose: "login" | "invite" | "connect"; meta?: Record<string, unknown>; withNonce?: boolean },
+  ) => {
+    const t = now();
+    db.prepare("DELETE FROM oauth_states WHERE expires_at <= ?").run(t);
+    const state = token(32);
+    const verifier = generateCodeVerifier();
+    const nonce = opts.withNonce ? token(24) : "";
+    const bindRaw = token(24);
+    db.prepare(
+      "INSERT INTO oauth_states(state, provider, purpose, verifier, nonce, browser_hash, meta, expires_at) VALUES(?,?,?,?,?,?,?,?)",
+    ).run(state, opts.provider, opts.purpose, verifier, nonce, sha256(bindRaw), JSON.stringify(opts.meta ?? {}), t + OAUTH_STATE_TTL_MS);
+    setOAuthBind(c, bindRaw);
+    return { state, verifier, nonce };
+  };
+
+  const consumeOAuthState = (c: Context, provider: OAuthProviderId, rawState: string) => {
+    const bindCookie = getCookie(c, OAUTH_BIND_COOKIE) ?? "";
+    clearOAuthBind(c);
+    if (!rawState || rawState.length > 200) return { error: "state_invalid" as const };
+    const t = now();
+    let row: any;
+    db.exec("BEGIN IMMEDIATE");
+    try {
+      db.prepare("DELETE FROM oauth_states WHERE expires_at <= ?").run(t);
+      row = db.prepare("SELECT * FROM oauth_states WHERE state = ?").get(rawState) as any;
+      if (row) db.prepare("DELETE FROM oauth_states WHERE state = ?").run(rawState);
+      db.exec("COMMIT");
+    } catch (e) {
+      try {
+        db.exec("ROLLBACK");
+      } catch {}
+      throw e;
+    }
+    if (!row || row.provider !== provider || row.expires_at <= t) return { error: "state_invalid" as const };
+    if (!bindCookie || !safeEqual(sha256(bindCookie), row.browser_hash)) {
+      return { error: "state_invalid" as const, purpose: row.purpose as "login" | "invite" | "connect", meta: json<any>(row.meta, {}) };
+    }
+    return {
+      row: {
+        state: row.state as string,
+        provider: row.provider as OAuthProviderId,
+        purpose: row.purpose as "login" | "invite" | "connect",
+        verifier: row.verifier as string,
+        nonce: row.nonce as string,
+        meta: json<any>(row.meta, {}),
+      },
+    };
+  };
+
+  api.get("/api/oauth/:provider/login", (c) => {
+    const pid = c.req.param("provider");
+    if (!isOAuthProvider(pid)) return c.redirect("/?oauth_error=provider_disabled", 302);
+    const users = (db.prepare("SELECT COUNT(*) AS n FROM users").get() as any).n;
+    if (users === 0) return c.redirect("/?oauth_error=setup_needed", 302);
+    const prov = getDecryptedOAuthProvider(db, app.vault, pid);
+    if (!prov || !prov.enabledLogin) return c.redirect("/?oauth_error=provider_disabled", 302);
+
+    const inviteTok = c.req.query("invite") ?? "";
+    let purpose: "login" | "invite" = "login";
+    const meta: Record<string, unknown> = {};
+    if (inviteTok) {
+      const ipKey = `ip:${clientIp(c)}`;
+      if (inviteLimiter.blocked([ipKey])) return c.redirect(`/invite/${encodeURIComponent(inviteTok)}?oauth_error=rate_limited`, 302);
+      const inv = inviteTok.length <= 200 ? (db.prepare("SELECT * FROM invites WHERE token_hash = ?").get(sha256(inviteTok)) as any) : null;
+      if (!inv || inv.used_at || inv.revoked_at || inv.expires_at <= now()) {
+        inviteLimiter.fail([ipKey]);
+        return c.redirect(`/invite/${encodeURIComponent(inviteTok)}?oauth_error=invite_invalid`, 302);
+      }
+      purpose = "invite";
+      meta.inviteToken = inviteTok;
+    }
+
+    const { state, verifier, nonce } = createOAuthState(c, { provider: pid, purpose, meta, withNonce: true });
+    const redirectUri = `${oauthOrigin(c)}/api/oauth/${pid}/callback`;
+    const url = buildAuthorizationUrl({
+      provider: pid,
+      clientId: prov.clientId,
+      tenant: prov.tenant,
+      redirectUri,
+      scopes: ["openid", "email", "profile"],
+      state,
+      verifier,
+      nonce,
+      offline: false,
+    });
+    return c.redirect(url, 302);
+  });
+
+  const oauthErrorRedirect = (c: Context, purpose: string | undefined, meta: any, code: string) => {
+    if (purpose === "connect") return `/settings/apps?oauth_error=${encodeURIComponent(code)}`;
+    if (purpose === "invite" && meta?.inviteToken) return `/invite/${encodeURIComponent(String(meta.inviteToken))}?oauth_error=${encodeURIComponent(code)}`;
+    if (!purpose && authUser(c)) return `/settings/apps?oauth_error=${encodeURIComponent(code)}`;
+    return `/?oauth_error=${encodeURIComponent(code)}`;
+  };
+
+  api.get("/api/oauth/:provider/callback", async (c) => {
+    const pid = c.req.param("provider");
+    if (!isOAuthProvider(pid)) return c.redirect(oauthErrorRedirect(c, undefined, {}, "failed"), 302);
+
+    const rawState = c.req.query("state") ?? "";
+    const providerErr = c.req.query("error") ?? "";
+    if (providerErr) {
+      const consumed = consumeOAuthState(c, pid, rawState);
+      const purpose = "row" in consumed && consumed.row ? consumed.row.purpose : consumed.purpose;
+      const meta = "row" in consumed && consumed.row ? consumed.row.meta : consumed.meta;
+      const code = providerErr === "access_denied" ? "cancelled" : "failed";
+      return c.redirect(oauthErrorRedirect(c, purpose, meta, code), 302);
+    }
+
+    const code = c.req.query("code") ?? "";
+    const consumed = consumeOAuthState(c, pid, rawState);
+    if (!("row" in consumed) || !consumed.row) {
+      return c.redirect(oauthErrorRedirect(c, consumed.purpose, consumed.meta, "state_invalid"), 302);
+    }
+    const { purpose, verifier, nonce, meta } = consumed.row;
+    if (!code || code.length > 4000) {
+      return c.redirect(oauthErrorRedirect(c, purpose, meta, "failed"), 302);
+    }
+
+    const prov = getDecryptedOAuthProvider(db, app.vault, pid);
+    if (!prov) {
+      return c.redirect(oauthErrorRedirect(c, purpose, meta, "provider_disabled"), 302);
+    }
+
+    const redirectUri = `${oauthOrigin(c)}/api/oauth/${pid}/callback`;
+    let tok;
+    try {
+      tok = await exchangeAuthorizationCode(
+        {
+          provider: pid,
+          clientId: prov.clientId,
+          clientSecret: prov.clientSecret,
+          tenant: prov.tenant,
+          code,
+          redirectUri,
+          verifier,
+        },
+        app.oauthFetch,
+      );
+    } catch {
+      return c.redirect(oauthErrorRedirect(c, purpose, meta, "failed"), 302);
+    }
+
+    if (purpose === "connect") {
+      const p = meta?.app ? preset(String(meta.app)) : undefined;
+      if (!p || !isOAuthAppPreset(p) || p.provider !== pid) {
+        return c.redirect("/settings/apps?oauth_error=failed", 302);
+      }
+      if (!tok.refreshToken) {
+        return c.redirect("/settings/apps?oauth_error=no_refresh_token", 302);
+      }
+      let accountEmail = "";
+      if (tok.idToken) {
+        try {
+          const idClaims = await verifyIdToken(
+            {
+              idToken: tok.idToken,
+              provider: pid,
+              clientId: prov.clientId,
+              tenant: prov.tenant,
+              expectedNonce: nonce || undefined,
+              jwksCache: app.jwksCache,
+            },
+            app.oauthFetch,
+          );
+          if (idClaims.email) accountEmail = idClaims.email;
+        } catch {
+          // Fall back to provider profile check below
+        }
+      }
+      if (!accountEmail) {
+        try {
+          const chk = await checkPreset(p, { baseUrl: p.baseUrl }, tok.accessToken, app.oauthFetch);
+          if (chk.ok && chk.detail.startsWith("Connected: ")) {
+            accountEmail = chk.detail.slice("Connected: ".length).trim();
+          }
+        } catch {
+          // accountEmail stays empty if profile check fails
+        }
+      }
+      const grantedScopes = tok.scope
+        ? tok.scope
+            .split(/\s+/)
+            .map((s) => s.trim())
+            .filter(Boolean)
+        : [...(p.scopes ?? [])];
+      const scopeSummary = describeGrantedScopes(p, grantedScopes);
+      const ts = now();
+      const expiresAt = ts + tok.expiresIn * 1000;
+      const secretPayload = JSON.stringify({
+        accessToken: tok.accessToken,
+        refreshToken: tok.refreshToken,
+        expiresAt,
+        tokenType: tok.tokenType || "Bearer",
+      });
+      const cfg = {
+        preset: p.id,
+        provider: pid,
+        baseUrl: p.baseUrl,
+        accountEmail,
+        grantedScopes,
+        scopeSummary,
+        expiresAt,
+      };
+      const reconnectId = typeof meta.reconnectId === "string" ? meta.reconnectId : "";
+      const existing = reconnectId
+        ? (db.prepare("SELECT * FROM connections WHERE id = ? AND app = 'oauth'").get(reconnectId) as any)
+        : null;
+      if (existing && json<any>(existing.config, {}).preset === p.id) {
+        const newSid = gateway.putSecret(`connection:${existing.id}`, secretPayload);
+        const oldSid = existing.secret_id;
+        db.prepare("UPDATE connections SET secret_id = ?, config = ?, status = 'ok' WHERE id = ?").run(newSid, JSON.stringify(cfg), existing.id);
+        if (oldSid && oldSid !== newSid) gateway.deleteSecret(oldSid);
+        return c.redirect(`/settings/apps?connected=${encodeURIComponent(existing.id)}&reconnected=1`, 302);
+      }
+      const cid = id("conn_");
+      const secretId = gateway.putSecret(`connection:${cid}`, secretPayload);
+      const identity = meta.identity === "user" ? "user" : "agent";
+      const ownerUserId = identity === "user" && typeof meta.userId === "string" ? meta.userId : "";
+      db.prepare("INSERT INTO connections(id, app, name, identity, owner_user_id, secret_id, config, status, created_at) VALUES(?,?,?,?,?,?,?,'ok',?)").run(
+        cid,
+        "oauth",
+        p.name,
+        identity,
+        ownerUserId,
+        secretId,
+        JSON.stringify(cfg),
+        ts,
+      );
+      if (identity === "user") gateway.setGrants("connection", cid, [{ type: "workspace" }]);
+      return c.redirect(`/settings/apps?connected=${encodeURIComponent(cid)}`, 302);
+    }
+
+    if (!prov.enabledLogin) {
+      return c.redirect(oauthErrorRedirect(c, purpose, meta, "provider_disabled"), 302);
+    }
+
+    let claims;
+    try {
+      claims = await verifyIdToken(
+        {
+          idToken: tok.idToken,
+          provider: pid,
+          clientId: prov.clientId,
+          tenant: prov.tenant,
+          expectedNonce: nonce,
+          jwksCache: app.jwksCache,
+        },
+        app.oauthFetch,
+      );
+    } catch {
+      return c.redirect(oauthErrorRedirect(c, purpose, meta, "failed"), 302);
+    }
+
+    if (!claims.emailVerified || !claims.email) {
+      return c.redirect(oauthErrorRedirect(c, purpose, meta, "unverified_email"), 302);
+    }
+
+    const ts = now();
+    if (purpose === "invite") {
+      const invTok = String(meta.inviteToken ?? "");
+      const inv = invTok ? (db.prepare("SELECT * FROM invites WHERE token_hash = ?").get(sha256(invTok)) as any) : null;
+      if (!inv || inv.used_at || inv.revoked_at || inv.expires_at <= ts) {
+        return c.redirect(oauthErrorRedirect(c, purpose, meta, "invite_invalid"), 302);
+      }
+      if (inv.email && inv.email.toLowerCase() !== claims.email) {
+        return c.redirect(oauthErrorRedirect(c, purpose, meta, "email_mismatch"), 302);
+      }
+      const existingBySub = db.prepare("SELECT user_id FROM user_identities WHERE provider = ? AND subject = ?").get(pid, claims.subject) as any;
+      const existingByEmail = db.prepare("SELECT id FROM users WHERE email = ?").get(claims.email) as any;
+      if (existingBySub || existingByEmail) {
+        return c.redirect(oauthErrorRedirect(c, purpose, meta, "account_exists"), 302);
+      }
+      const uid = id("u_");
+      const displayName = (inv.name || claims.name || claims.email.split("@")[0]).slice(0, 60);
+      const chatIds = json<string[]>(inv.chats, []);
+      const joined: string[] = [];
+      db.exec("BEGIN IMMEDIATE");
+      try {
+        const claimed = db
+          .prepare("UPDATE invites SET used_at = ?, used_by = ? WHERE id = ? AND used_at IS NULL AND revoked_at IS NULL AND expires_at > ?")
+          .run(ts, uid, inv.id, ts);
+        if (claimed.changes !== 1) {
+          db.exec("ROLLBACK");
+          return c.redirect(oauthErrorRedirect(c, purpose, meta, "invite_invalid"), 302);
+        }
+        db.prepare("INSERT INTO users(id, email, name, pass_hash, role, created_at) VALUES(?,?,?,'',?,?)").run(uid, claims.email, displayName, inv.role, ts);
+        db.prepare("INSERT INTO user_identities(user_id, provider, subject, email, created_at) VALUES(?,?,?,?,?)").run(
+          uid,
+          pid,
+          claims.subject,
+          claims.email,
+          ts,
+        );
+        const addMem = db.prepare("INSERT OR IGNORE INTO chat_members(chat_id, member_type, member_id) VALUES(?, 'user', ?)");
+        for (const cid of chatIds) {
+          const ch = svc.chat(cid);
+          if (ch && ch.kind !== "dm") {
+            addMem.run(cid, uid);
+            joined.push(cid);
+          }
+        }
+        db.exec("COMMIT");
+      } catch {
+        try {
+          db.exec("ROLLBACK");
+        } catch {}
+        return c.redirect(oauthErrorRedirect(c, purpose, meta, "account_exists"), 302);
+      }
+      for (const cid of joined) app.bus.emitEvent({ type: "chat", chat: svc.chat(cid) });
+      login(c, uid);
+      return c.redirect("/chats", 302);
+    }
+
+    // Standard login: match by (provider, subject) first
+    const bySub = db.prepare("SELECT user_id, email FROM user_identities WHERE provider = ? AND subject = ?").get(pid, claims.subject) as any;
+    if (bySub) {
+      const existingUser = userById(bySub.user_id);
+      if (existingUser) {
+        if (bySub.email !== claims.email) {
+          db.prepare("UPDATE user_identities SET email = ? WHERE provider = ? AND subject = ?").run(claims.email, pid, claims.subject);
+        }
+        login(c, existingUser.id);
+        return c.redirect("/chats", 302);
+      }
+    }
+
+    // Match by verified email (safe for owner too because email is verified and the owner/admin explicitly enabled this provider)
+    const byEmail = db.prepare("SELECT id FROM users WHERE email = ?").get(claims.email) as any;
+    if (byEmail) {
+      db.prepare("INSERT OR IGNORE INTO user_identities(user_id, provider, subject, email, created_at) VALUES(?,?,?,?,?)").run(
+        byEmail.id,
+        pid,
+        claims.subject,
+        claims.email,
+        ts,
+      );
+      login(c, byEmail.id);
+      return c.redirect("/chats", 302);
+    }
+
+    // No user exists: allow auto-join only when enabled and email domain is in allowed_domains
+    const domain = claims.email.split("@")[1] ?? "";
+    if (prov.autoJoin && domain && prov.allowedDomains.includes(domain)) {
+      const uid = id("u_");
+      const displayName = (claims.name || claims.email.split("@")[0]).slice(0, 60);
+      db.exec("BEGIN IMMEDIATE");
+      try {
+        db.prepare("INSERT INTO users(id, email, name, pass_hash, role, created_at) VALUES(?,?,?,'','member',?)").run(uid, claims.email, displayName, ts);
+        db.prepare("INSERT INTO user_identities(user_id, provider, subject, email, created_at) VALUES(?,?,?,?,?)").run(
+          uid,
+          pid,
+          claims.subject,
+          claims.email,
+          ts,
+        );
+        db.exec("COMMIT");
+      } catch {
+        try {
+          db.exec("ROLLBACK");
+        } catch {}
+        return c.redirect("/?oauth_error=failed", 302);
+      }
+      login(c, uid);
+      return c.redirect("/chats", 302);
+    }
+
+    return c.redirect("/?oauth_error=invite_required", 302);
+  });
+
+  const lookupReset = (c: Context) => {
+    const ipKey = `ip:${clientIp(c)}`;
+    const wait = resetLimiter.blocked([ipKey]);
+    if (wait) throw new HttpError(429, `Too many tries. Wait ${Math.ceil(wait / 60_000)} minutes and try again.`);
+    const raw = c.req.param("token") ?? "";
+    if (!raw || raw.length > 200) {
+      resetLimiter.fail([ipKey]);
+      throw new HttpError(404, RESET_DEAD);
+    }
+    const row = db
+      .prepare(
+        `SELECT r.id, r.user_id, r.expires_at, r.used_at, u.name, u.email
+           FROM password_resets r
+           JOIN users u ON u.id = r.user_id
+          WHERE r.token_hash = ?`,
+      )
+      .get(sha256(raw)) as any;
+    if (!row || row.used_at || row.expires_at <= now()) {
+      resetLimiter.fail([ipKey]);
+      throw new HttpError(404, RESET_DEAD);
+    }
+    return { row, ipKey };
+  };
+
+  api.post("/api/auth/forgot", async (c) => {
+    const ipKey = `ip:${clientIp(c)}`;
+    const wait = forgotLimiter.blocked([ipKey]);
+    if (wait) throw new HttpError(429, `Too many tries. Wait ${Math.ceil(wait / 60_000)} minutes and try again.`);
+    forgotLimiter.fail([ipKey]);
+    const start = Date.now();
+    let email = "";
+    try {
+      const b = await c.req.json();
+      email = String(b?.email ?? "").trim().toLowerCase().slice(0, 254);
+    } catch {}
+    if (email && mailConfigured(db, app.vault)) {
+      const u = db.prepare("SELECT id, email, name FROM users WHERE email = ?").get(email) as { id: string; email: string; name: string } | undefined;
+      if (u) {
+        const recent = (
+          db.prepare("SELECT COUNT(*) AS n FROM password_resets WHERE user_id = ? AND created_by = '' AND created_at > ?").get(u.id, now() - 3600_000) as any
+        ).n;
+        if (recent < MAX_SELF_RESETS_PER_HOUR) {
+          const { rawTok } = createResetToken(u.id, "", SELF_RESET_TTL_MS);
+          const origin = requestOrigin(c.req.url, (n) => c.req.header(n), !!app.cfg.trustProxy);
+          const link = `${origin}/reset/${rawTok}`;
+          const workspace = getSetting(db, "workspace_name") || "CircleChat";
+          const rendered = renderEmail({
+            heading: `Reset your ${workspace} password`,
+            body: `Hi ${u.name}, click the button below to choose a new password. This link works once and ends in 1 hour.`,
+            ctaLabel: "Reset password",
+            ctaUrl: link,
+            footer: "If you did not ask for this, you can ignore this email.",
+          });
+          void sendMail(db, app.vault, {
+            to: u.email,
+            subject: `Reset your ${workspace} password`,
+            text: rendered.text,
+            html: rendered.html,
+          }).catch((err) => {
+            console.warn(`[mail] password reset send failed: ${(err as Error).message}`);
+          });
+        }
+      }
+    }
+    const pad = Math.max(0, 40 - (Date.now() - start));
+    if (pad > 0) await new Promise((r) => setTimeout(r, pad));
+    return c.json({ ok: true });
+  });
+
+  api.get("/api/auth/reset/:token", (c) => {
+    const { row } = lookupReset(c);
+    return c.json({
+      name: row.name,
+      email: row.email,
+      workspace: getSetting(db, "workspace_name") ?? "",
+    });
+  });
+
+  api.post("/api/auth/reset/:token", async (c) => {
+    const { row, ipKey } = lookupReset(c);
+    const b = await c.req.json();
+    const pw = String(b.password ?? "");
+    if (pw.length < 8) throw bad("password needs at least 8 characters");
+    if (pw.length > 1000) throw bad("password is too long");
+    const passHash = hashPassword(pw);
+    const ts = now();
+    db.exec("BEGIN IMMEDIATE");
+    try {
+      const claimed = db
+        .prepare("UPDATE password_resets SET used_at = ? WHERE id = ? AND used_at IS NULL AND expires_at > ?")
+        .run(ts, row.id, ts);
+      if (claimed.changes !== 1) {
+        db.exec("ROLLBACK");
+        resetLimiter.fail([ipKey]);
+        throw new HttpError(404, RESET_DEAD);
+      }
+      db.prepare("UPDATE users SET pass_hash = ? WHERE id = ?").run(passHash, row.user_id);
+      db.prepare("DELETE FROM sessions WHERE user_id = ?").run(row.user_id);
+      db.exec("COMMIT");
+    } catch (e) {
+      try {
+        db.exec("ROLLBACK");
+      } catch {}
+      throw e;
+    }
+    loginLimiter.clear(`acct:${row.email}`);
+    login(c, row.user_id);
+    return c.json({ user: userById(row.user_id) });
+  });
+
+  // Public shared pages: rate-limited per IP, generic 404, strict minimal payload.
+  const PUBLIC_PAGE_DEAD = "Page not found";
+  const publicSharingEnabled = () => getSetting(db, "public_pages_enabled") !== "0";
+  const lookupPublicPage = (c: Context): Page => {
+    const ipKey = `ip:${clientIp(c)}`;
+    const waitMiss = publicPageMissLimiter.blocked([ipKey]);
+    const waitReq = publicPageReqLimiter.blocked([ipKey]);
+    const wait = Math.max(waitMiss, waitReq);
+    if (wait) throw new HttpError(429, `Too many requests. Wait ${Math.ceil(wait / 60_000)} minutes and try again.`);
+    publicPageReqLimiter.fail([ipKey]);
+    if (!publicSharingEnabled()) {
+      publicPageMissLimiter.fail([ipKey]);
+      throw new HttpError(404, PUBLIC_PAGE_DEAD);
+    }
+    const raw = c.req.param("token") ?? "";
+    const page = pages.getByShareToken(raw);
+    if (!page || page.archivedAt) {
+      publicPageMissLimiter.fail([ipKey]);
+      throw new HttpError(404, PUBLIC_PAGE_DEAD);
+    }
+    return page;
+  };
+  api.get("/api/public/pages/:token", (c) => {
+    const page = lookupPublicPage(c);
+    return new Response(
+      JSON.stringify({
+        title: page.title,
+        icon: page.icon,
+        body: page.body,
+        updatedAt: page.updatedAt,
+        workspace: getSetting(db, "workspace_name") ?? "",
+      }),
+      {
+        status: 200,
+        headers: {
+          "content-type": "application/json; charset=utf-8",
+          "cache-control": "no-store",
+          "x-content-type-options": "nosniff",
+          "x-robots-tag": "noindex, nofollow",
+        },
+      },
+    );
+  });
+  api.get("/api/public/pages/:token/files/:fid", (c) => {
+    const page = lookupPublicPage(c);
+    const fid = c.req.param("fid");
+    const referenced = extractPageFileIds(page.body);
+    if (!referenced.has(fid)) throw new HttpError(404, PUBLIC_PAGE_DEAD);
+    const f = svc.file(fid);
+    if (!f || !INLINE_IMAGE_MIMES.has(f.mime)) throw new HttpError(404, PUBLIC_PAGE_DEAD);
+    // Only allow images from the page's own chat, or (for workspace pages without a chat) chats the sharer can see.
+    if (page.chatId) {
+      if (f.chatId !== page.chatId) throw new HttpError(404, PUBLIC_PAGE_DEAD);
+    } else {
+      const sharer = page.shareCreatedBy ? userById(page.shareCreatedBy) : undefined;
+      if (!sharer || !seesChat(sharer, f.chatId)) throw new HttpError(404, PUBLIC_PAGE_DEAD);
+    }
+    let diskPath: string;
+    try {
+      diskPath = fileDiskPath(app.cfg.dataDir, f.id);
+    } catch {
+      throw new HttpError(404, PUBLIC_PAGE_DEAD);
+    }
+    if (!existsSync(diskPath)) throw new HttpError(404, PUBLIC_PAGE_DEAD);
+    const st = statSync(diskPath);
+    const stream = Readable.toWeb(createReadStream(diskPath)) as unknown as ReadableStream;
+    return new Response(stream, {
+      status: 200,
+      headers: {
+        "content-type": f.mime,
+        "content-disposition": contentDisposition("inline", f.name),
+        "content-length": String(st.size),
+        "x-content-type-options": "nosniff",
+        "cache-control": "no-store",
+        "x-robots-tag": "noindex, nofollow",
+      },
+    });
+  });
+
   // everything below needs a session or personal API key
   api.use("/api/*", async (c, next) => {
     const a = authUser(c);
@@ -326,6 +1004,12 @@ export function buildApi(app: App): Hono<Env> {
     c.set("authKind", a.kind);
     await next();
   });
+
+  const noPasswordMessage = (providers: OAuthProviderId[]) => {
+    if (providers.length === 1) return `You sign in with ${providerDisplayName(providers[0])}. Ask a workspace admin for a reset link if you want to set a password.`;
+    if (providers.length > 1) return "You sign in with Google or Microsoft. Ask a workspace admin for a reset link if you want to set a password.";
+    return "Your account does not have a password yet. Ask a workspace admin for a reset link.";
+  };
 
   api.get("/api/me", (c) => c.json({ user: c.get("user") }));
   api.patch("/api/me", async (c) => {
@@ -340,6 +1024,7 @@ export function buildApi(app: App): Hono<Env> {
     if (b.password !== undefined) {
       requireSession(c);
       const row = db.prepare("SELECT pass_hash FROM users WHERE id = ?").get(u.id) as any;
+      if (!row.pass_hash) throw bad(noPasswordMessage(u.authProviders));
       if (!verifyPassword(String(b.currentPassword ?? ""), row.pass_hash)) throw new HttpError(403, "Your current password is wrong");
       if (String(b.password).length < 8) throw bad("password needs at least 8 characters");
       db.prepare("UPDATE users SET pass_hash = ? WHERE id = ?").run(hashPassword(String(b.password)), u.id);
@@ -387,6 +1072,51 @@ export function buildApi(app: App): Hono<Env> {
       .run(now(), c.req.param("id"), c.get("user").id);
     if (!res.changes) throw new HttpError(404, "not found");
     return c.json({ ok: true });
+  });
+
+  // ---------------------------------------------------------------- push notifications (session only)
+  api.get("/api/push/key", (c) => {
+    requireSession(c);
+    return c.json({ publicKey: app.push.publicKey() });
+  });
+  api.get("/api/push", (c) => {
+    requireSession(c);
+    return c.json({ devices: app.push.listDevices(c.get("user").id) });
+  });
+  api.post("/api/push/subscribe", async (c) => {
+    requireSession(c);
+    const u = c.get("user");
+    const b = await c.req.json();
+    try {
+      const device = app.push.subscribe(u.id, b, c.req.header("user-agent") ?? "");
+      return c.json({ device });
+    } catch (e) {
+      throw bad((e as Error).message);
+    }
+  });
+  api.delete("/api/push/:id", (c) => {
+    requireSession(c);
+    const ok = app.push.unsubscribe(c.get("user").id, c.req.param("id"));
+    if (!ok) throw new HttpError(404, "not found");
+    return c.json({ ok: true });
+  });
+  api.post("/api/push/test", async (c) => {
+    requireSession(c);
+    const u = c.get("user");
+    const devices = app.push.listDevices(u.id);
+    if (devices.length === 0) throw bad("No devices are subscribed yet");
+    const keys = [`user:${u.id}`, `ip:${clientIp(c)}`];
+    const wait = pushTestLimiter.blocked(keys);
+    if (wait) throw new HttpError(429, `Too many test alerts. Wait ${Math.ceil(wait / 60_000)} minutes and try again.`);
+    pushTestLimiter.fail(keys);
+    const workspace = getSetting(db, "workspace_name") || "CircleChat";
+    const r = await app.push.sendToUser(u.id, {
+      chatId: "test",
+      title: workspace,
+      body: "Notifications are on",
+      url: "/settings/server",
+    });
+    return c.json({ ok: true, sent: r.sent, failed: r.failed });
   });
 
   // ---------------------------------------------------------------- people
@@ -440,6 +1170,17 @@ export function buildApi(app: App): Hono<Env> {
     if (!res.changes) throw new HttpError(404, "not found");
     return c.json({ ok: true });
   });
+  api.post("/api/users/:id/reset-link", (c) => {
+    requireSession(c);
+    const me = c.get("user");
+    requireRole(me, "admin");
+    const target = userById(c.req.param("id"));
+    if (!target) throw new HttpError(404, "not found");
+    if (target.role === "owner" && me.role !== "owner") throw new HttpError(403, "Only the owner can create a reset link for the owner");
+    if (RANK[target.role] > RANK[me.role]) throw new HttpError(403, "You can't create a reset link for someone with a higher role");
+    const { rawTok, expiresAt } = createResetToken(target.id, me.id, ADMIN_RESET_TTL_MS);
+    return c.json({ link: `${oauthOrigin(c)}/reset/${rawTok}`, expiresAt });
+  });
 
   // ---------------------------------------------------------------- invites
   const INVITE_TTL_MS = 7 * 86400_000;
@@ -461,6 +1202,7 @@ export function buildApi(app: App): Hono<Env> {
       usedBy: r.used_by ?? null,
       usedByName: r.used_by ? (userById(r.used_by)?.name ?? "") : "",
       revokedAt: r.revoked_at ?? null,
+      emailedAt: r.emailed_at ?? null,
       status,
     };
   };
@@ -480,9 +1222,14 @@ export function buildApi(app: App): Hono<Env> {
     const role = roleRaw as Role;
     const name = typeof b.name === "string" ? b.name.trim().slice(0, 60) : "";
     const email = typeof b.email === "string" ? b.email.trim().toLowerCase().slice(0, 120) : "";
+    const send = b.send === true;
     if (email) {
-      if (!/^[^@\s]+@[^@\s]+$/.test(email)) throw bad("that email doesn't look right");
+      if (!/^[^@\s<>,"]+@[^@\s<>,"]+$/.test(email)) throw bad("that email doesn't look right");
       if (db.prepare("SELECT 1 FROM users WHERE email = ?").get(email)) throw bad("someone with that email already exists");
+    }
+    if (send) {
+      if (!email) throw bad("An email address is required to send an invite email");
+      if (!mailConfigured(db, app.vault)) throw bad("Email is not set up yet. Configure it in Settings, Email first.");
     }
     const rawChats = Array.isArray(b.chats) ? b.chats.slice(0, 50) : [];
     const chats: string[] = [];
@@ -497,6 +1244,8 @@ export function buildApi(app: App): Hono<Env> {
     if (pendingCount >= MAX_PENDING_INVITES) throw bad(`At most ${MAX_PENDING_INVITES} pending invites are allowed. Revoke one first.`);
     const rawTok = token(32);
     const iid = id("inv_");
+    const origin = requestOrigin(c.req.url, (n) => c.req.header(n), !!app.cfg.trustProxy);
+    const link = `${origin}/invite/${rawTok}`;
     db.prepare("INSERT INTO invites(id, token_hash, role, name, email, chats, created_by, created_at, expires_at) VALUES(?,?,?,?,?,?,?,?,?)").run(
       iid,
       sha256(rawTok),
@@ -508,9 +1257,30 @@ export function buildApi(app: App): Hono<Env> {
       t,
       t + INVITE_TTL_MS,
     );
-    const origin = requestOrigin(c.req.url, (n) => c.req.header(n), !!app.cfg.trustProxy);
+    if (send) {
+      const workspace = getSetting(db, "workspace_name") || "CircleChat";
+      const greeting = name ? `Hi ${name}, ` : "";
+      const rendered = renderEmail({
+        heading: `Join ${workspace} on CircleChat`,
+        body: `${greeting}${me.name} invited you to join ${workspace}. Use the link below to create your account. It works once and ends in 7 days.`,
+        ctaLabel: `Join ${workspace}`,
+        ctaUrl: link,
+      });
+      try {
+        await sendMail(db, app.vault, {
+          to: email,
+          subject: `${me.name} invited you to ${workspace}`,
+          text: rendered.text,
+          html: rendered.html,
+        });
+        db.prepare("UPDATE invites SET emailed_at = ? WHERE id = ?").run(now(), iid);
+      } catch (e) {
+        db.prepare("DELETE FROM invites WHERE id = ?").run(iid);
+        throw new HttpError(502, `Could not send invite email: ${(e as Error).message}`);
+      }
+    }
     const row = db.prepare("SELECT * FROM invites WHERE id = ?").get(iid);
-    return c.json({ invite: inviteOut(row), link: `${origin}/invite/${rawTok}` });
+    return c.json({ invite: inviteOut(row), link });
   });
   api.delete("/api/invites/:id", (c) => {
     requireSession(c);
@@ -523,9 +1293,18 @@ export function buildApi(app: App): Hono<Env> {
   });
 
   // ---------------------------------------------------------------- agents
-  const agentOut = (a: any) => ({ ...a, status: app.runtime.statusOf(a.id), monthCostMicros: svc.monthCostMicros(a.id) });
+  const HIDDEN_BROWSER = { state: "stopped", url: "", title: "", controlBy: null, viewers: 0, lastActiveAt: 0 };
+  const agentOut = (a: any, u?: User) => ({
+    ...a,
+    status: app.runtime.statusOf(a.id),
+    browser: !u || canViewAgentBrowser(app, u, a.id) ? app.browser.statusOf(a.id) : HIDDEN_BROWSER,
+    monthCostMicros: svc.monthCostMicros(a.id),
+  });
   api.get("/api/agent-templates", (c) => c.json({ templates: AGENT_TEMPLATES }));
-  api.get("/api/agents", (c) => c.json({ agents: svc.agents().map(agentOut) }));
+  api.get("/api/agents", (c) => {
+    const u = c.get("user");
+    return c.json({ agents: svc.agents().map((a) => agentOut(a, u)) });
+  });
   api.get("/api/agents/:id", (c) => {
     const a = svc.agent(c.req.param("id"));
     if (!a) throw new HttpError(404, "no such agent");
@@ -536,7 +1315,7 @@ export function buildApi(app: App): Hono<Env> {
       .filter((r) => seesChat(u, r.chat_id, ids))
       .map((r) => svc.chat(r.chat_id));
     return c.json({
-      agent: agentOut(a),
+      agent: agentOut(a, u),
       chats,
       memories: svc
         .memoriesFor(a.id, "")
@@ -747,7 +1526,10 @@ export function buildApi(app: App): Hono<Env> {
     requireRole(c.get("user"), "admin");
     const a = svc.agent(c.req.param("id"));
     if (!a) throw new HttpError(404, "no such agent");
+    await app.browser.removeAgent(a.id);
     await app.runtime.worker(a.id).stop();
+    const mb = app.mailboxes.getByAgent(a.id);
+    if (mb) app.mailboxes.pause(a.id);
     db.prepare("UPDATE agents SET archived = 1, handle = handle || '-archived-' || ? WHERE id = ?").run(Date.now(), a.id);
     return c.json({ ok: true });
   });
@@ -777,6 +1559,64 @@ export function buildApi(app: App): Hono<Env> {
     const scopes = chatId ? [String(chatId)] : (db.prepare("SELECT scope FROM agent_sessions WHERE agent_id = ?").all(a.id) as any[]).map((r) => r.scope);
     for (const s of scopes) await app.runtime.worker(a.id).newSession(s);
     return c.json({ ok: true });
+  });
+  api.get("/api/agents/:id/browser", async (c) => {
+    const a = svc.agent(c.req.param("id"));
+    if (!a) throw new HttpError(404, "no such agent");
+    const u = c.get("user");
+    if (!canViewAgentBrowser(app, u, a.id)) throw new HttpError(403, "You can only view an agent's browser while it is working in one of your chats");
+    const availability = await app.browser.availability();
+    const logins = app.logins.listForAgent(a.id).map((l) => ({
+      id: l.id,
+      name: l.name,
+      host: l.host,
+      username: l.username,
+      hasTotp: l.hasTotp,
+      lastUsedAt: l.lastUsedAt,
+    }));
+    return c.json({ status: app.browser.statusOf(a.id), availability, logins, actions: app.browser.recentActionsOf(a.id) });
+  });
+  api.post("/api/agents/:id/browser/start", async (c) => {
+    const a = svc.agent(c.req.param("id"));
+    if (!a) throw new HttpError(404, "no such agent");
+    const u = c.get("user");
+    if (!canViewAgentBrowser(app, u, a.id)) throw new HttpError(403, "Builders and up can start an agent's browser");
+    try {
+      const status = await app.browser.startForPerson(a.id);
+      return c.json({ status });
+    } catch (e) {
+      throw bad((e as Error).message);
+    }
+  });
+  api.post("/api/agents/:id/browser/stop", async (c) => {
+    requireRole(c.get("user"), "builder");
+    const a = svc.agent(c.req.param("id"));
+    if (!a) throw new HttpError(404, "no such agent");
+    await app.browser.stop(a.id);
+    return c.json({ status: app.browser.statusOf(a.id) });
+  });
+  api.post("/api/agents/:id/browser/clear", async (c) => {
+    requireRole(c.get("user"), "builder");
+    const a = svc.agent(c.req.param("id"));
+    if (!a) throw new HttpError(404, "no such agent");
+    await app.browser.clearData(a.id);
+    return c.json({ status: app.browser.statusOf(a.id) });
+  });
+  api.post("/api/agents/:id/browser/control", async (c) => {
+    const a = svc.agent(c.req.param("id"));
+    if (!a) throw new HttpError(404, "no such agent");
+    const u = c.get("user");
+    if (!canViewAgentBrowser(app, u, a.id)) throw new HttpError(403, "You can't control this agent's browser");
+    const b = await c.req.json();
+    const action = String(b.action ?? "");
+    try {
+      if (action === "take") return c.json({ status: app.browser.takeControl(a.id, u.id, u.name) });
+      if (action === "release") return c.json({ status: app.browser.releaseControl(a.id, RANK[u.role] >= RANK.admin ? undefined : u.id) });
+      throw bad("action must be take or release");
+    } catch (e) {
+      if (e instanceof HttpError) throw e;
+      throw new HttpError(409, (e as Error).message);
+    }
   });
   api.get("/api/agents/:id/activity", (c) => {
     const a = svc.agent(c.req.param("id"));
@@ -1054,7 +1894,7 @@ export function buildApi(app: App): Hono<Env> {
   });
   api.get("/api/chats/:id", (c) => {
     const chat = canSee(c.get("user"), c.req.param("id"));
-    return c.json({ chat, agents: svc.chatAgents(chat.id).map(agentOut) });
+    return c.json({ chat, agents: svc.chatAgents(chat.id).map((a) => agentOut(a, c.get("user"))) });
   });
   api.patch("/api/chats/:id", async (c) => {
     const chat = canSee(c.get("user"), c.req.param("id"));
@@ -1140,6 +1980,129 @@ export function buildApi(app: App): Hono<Env> {
       sha256: saved.sha256,
     });
     return c.json({ file });
+  });
+  api.get("/api/files", (c) => {
+    const u = c.get("user");
+    const chat = (c.req.query("chat") ?? "").trim();
+    if (chat) canSee(u, chat);
+    const kindRaw = (c.req.query("kind") ?? "").trim();
+    if (kindRaw && !["image", "document", "other"].includes(kindRaw)) {
+      throw bad("kind must be image, document or other");
+    }
+    const typeRaw = (c.req.query("type") ?? "").trim();
+    if (typeRaw && !(FILE_TYPE_BUCKETS as readonly string[]).includes(typeRaw)) {
+      throw bad("type must be image, document, spreadsheet, pdf, archive or other");
+    }
+    const fromRaw = (c.req.query("from") ?? "").trim();
+    if (fromRaw && !["user", "agent"].includes(fromRaw)) {
+      throw bad("from must be user or agent");
+    }
+    const senderRaw = (c.req.query("sender") ?? "").trim();
+    let senderType: "user" | "agent" | undefined;
+    let senderId: string | undefined;
+    if (senderRaw) {
+      const m = /^(user|agent):([A-Za-z0-9_-]{1,80})$/.exec(senderRaw);
+      if (!m) throw bad("invalid sender");
+      senderType = m[1] as "user" | "agent";
+      senderId = m[2];
+    }
+    const sinceRaw = (c.req.query("since") ?? "").trim();
+    let sinceTs: number | undefined;
+    if (sinceRaw) {
+      if (/^\d{1,16}$/.test(sinceRaw)) {
+        const n = Number(sinceRaw);
+        if (!Number.isSafeInteger(n) || n < 0) throw bad("invalid since");
+        sinceTs = n;
+      } else if (sinceRaw === "today") {
+        const d = new Date();
+        d.setHours(0, 0, 0, 0);
+        sinceTs = d.getTime();
+      } else if (sinceRaw === "7d") {
+        sinceTs = Date.now() - 7 * 86400_000;
+      } else if (sinceRaw === "30d") {
+        sinceTs = Date.now() - 30 * 86400_000;
+      } else if (sinceRaw === "year") {
+        sinceTs = new Date(new Date().getFullYear(), 0, 1).getTime();
+      } else {
+        throw bad("invalid since");
+      }
+    }
+    const sortRaw = (c.req.query("sort") ?? "").trim();
+    if (sortRaw && !["modified", "name", "size"].includes(sortRaw)) {
+      throw bad("sort must be modified, name or size");
+    }
+    const sort: FileSortField = (sortRaw || "modified") as FileSortField;
+    const dirRaw = (c.req.query("dir") ?? "").trim();
+    if (dirRaw && !["asc", "desc"].includes(dirRaw)) {
+      throw bad("dir must be asc or desc");
+    }
+    const dir: SortDir = (dirRaw || (sort === "name" ? "asc" : "desc")) as SortDir;
+    const q = (c.req.query("q") ?? "").trim().slice(0, 200);
+    const limitRaw = (c.req.query("limit") ?? "").trim();
+    let limit = 40;
+    if (limitRaw) {
+      const n = Number(limitRaw);
+      if (!Number.isFinite(n) || n < 1) throw bad("limit must be a positive number");
+      limit = Math.min(60, Math.floor(n));
+    }
+    const beforeRaw = (c.req.query("before") ?? "").trim().slice(0, 460);
+    let beforeTs: number | undefined;
+    let beforeSize: number | undefined;
+    let beforeName: string | undefined;
+    let beforeId: string | undefined;
+    if (beforeRaw) {
+      if (sort === "modified") {
+        const sep = beforeRaw.indexOf(":");
+        const tsStr = sep >= 0 ? beforeRaw.slice(0, sep) : beforeRaw;
+        const idStr = sep >= 0 ? beforeRaw.slice(sep + 1) : "";
+        const ts = Number(tsStr);
+        if (!Number.isFinite(ts) || ts < 0 || !Number.isInteger(ts)) throw bad("invalid cursor");
+        if (sep >= 0 && !/^f_[A-Za-z0-9_-]+$/.test(idStr)) throw bad("invalid cursor");
+        beforeTs = ts;
+        if (idStr) beforeId = idStr;
+      } else if (sort === "size") {
+        const sep = beforeRaw.indexOf(":");
+        if (sep < 1) throw bad("invalid cursor");
+        const sizeStr = beforeRaw.slice(0, sep);
+        const idStr = beforeRaw.slice(sep + 1);
+        const sz = Number(sizeStr);
+        if (!Number.isFinite(sz) || sz < 0 || !Number.isInteger(sz)) throw bad("invalid cursor");
+        if (!/^f_[A-Za-z0-9_-]+$/.test(idStr)) throw bad("invalid cursor");
+        beforeSize = sz;
+        beforeId = idStr;
+      } else {
+        const sep = beforeRaw.indexOf(":");
+        if (sep < 1) throw bad("invalid cursor");
+        const idStr = beforeRaw.slice(0, sep);
+        const nameB64 = beforeRaw.slice(sep + 1);
+        if (!/^f_[A-Za-z0-9_-]+$/.test(idStr)) throw bad("invalid cursor");
+        if (!/^[A-Za-z0-9_-]*$/.test(nameB64) || nameB64.length > 400) throw bad("invalid cursor");
+        const decoded = Buffer.from(nameB64, "base64url").toString("utf8");
+        if (decoded.length > 250) throw bad("invalid cursor");
+        beforeName = decoded;
+        beforeId = idStr;
+      }
+    }
+    return c.json(
+      svc.listLibraryFiles({
+        userId: u.id,
+        chatId: chat || undefined,
+        kind: (kindRaw || undefined) as "image" | "document" | "other" | undefined,
+        type: (typeRaw || undefined) as FileTypeBucket | undefined,
+        from: (fromRaw || undefined) as "user" | "agent" | undefined,
+        senderType,
+        senderId,
+        sinceTs,
+        q: q || undefined,
+        sort,
+        dir,
+        beforeTs,
+        beforeSize,
+        beforeName,
+        beforeId,
+        limit,
+      }),
+    );
   });
   api.get("/api/files/:id", (c) => {
     const u = c.get("user");
@@ -1394,6 +2357,173 @@ export function buildApi(app: App): Hono<Env> {
     return c.json({ ok: true, task: svc.task(t.id) });
   });
 
+  // ---------------------------------------------------------------- pages
+  const seesPage = (u: User, p: Page, ids?: Set<string>): boolean => {
+    if (p.scope === "workspace") return true;
+    if (isAdmin(u)) return true;
+    if (p.chatId) return seesChat(u, p.chatId, ids);
+    return p.createdByType === "user" && p.createdById === u.id;
+  };
+  const requireVisiblePage = (u: User, pid: string): Page => {
+    const p = pages.get(pid);
+    if (!p || !seesPage(u, p)) throw new HttpError(404, "no such page");
+    return p;
+  };
+  const canSharePage = (u: User, p: Page): boolean => RANK[u.role] >= RANK.builder || (p.createdByType === "user" && p.createdById === u.id);
+
+  api.get("/api/pages", (c) => {
+    const u = c.get("user");
+    const chat = c.req.query("chat") || undefined;
+    if (chat) {
+      if (!isAdmin(u)) canSee(u, chat);
+      else if (!svc.chat(chat)) throw new HttpError(404, "no such chat");
+    }
+    const q = c.req.query("q") || undefined;
+    const archRaw = c.req.query("archived");
+    const archived: "0" | "1" | "all" = archRaw === "1" || archRaw === "true" ? "1" : archRaw === "all" ? "all" : "0";
+    const ids = chatIdsFor(u);
+    const list = pages
+      .list({ chatId: chat, query: q, archived })
+      .filter((p) => seesPage(u, p, ids))
+      .map((p) => pages.toSummary(p));
+    return c.json({ pages: list, publicPagesEnabled: publicSharingEnabled() });
+  });
+  api.post("/api/pages", async (c) => {
+    const u = c.get("user");
+    const b = await c.req.json();
+    let chatId: string | null = null;
+    if (b.chatId !== undefined && b.chatId !== null && b.chatId !== "") {
+      chatId = String(b.chatId);
+      if (!isAdmin(u)) canSee(u, chatId);
+      else if (!svc.chat(chatId)) throw new HttpError(404, "no such chat");
+    }
+    if (b.scope !== undefined && b.scope !== "chat" && b.scope !== "workspace") throw bad("scope must be chat or workspace");
+    try {
+      const page = pages.create({
+        title: String(need(b.title, "title")),
+        body: b.body !== undefined ? String(b.body) : "",
+        icon: b.icon !== undefined ? String(b.icon) : "",
+        chatId,
+        scope: b.scope,
+        authorType: "user",
+        authorId: u.id,
+        note: b.note !== undefined ? String(b.note) : "",
+      });
+      return c.json({ page });
+    } catch (e) {
+      throw bad((e as Error).message);
+    }
+  });
+  api.get("/api/pages/:id", (c) => {
+    const page = requireVisiblePage(c.get("user"), c.req.param("id"));
+    return c.json({ page, comments: pages.comments(page.id), publicPagesEnabled: publicSharingEnabled() });
+  });
+  api.patch("/api/pages/:id", async (c) => {
+    const u = c.get("user");
+    const existing = requireVisiblePage(u, c.req.param("id"));
+    const b = await c.req.json();
+    if (b.baseVersion !== undefined && (!Number.isInteger(Number(b.baseVersion)) || Number(b.baseVersion) < 1)) {
+      throw bad("baseVersion must be a positive integer");
+    }
+    let res: ReturnType<typeof pages.update>;
+    try {
+      res = pages.update(existing.id, {
+        title: b.title !== undefined ? String(b.title) : undefined,
+        icon: b.icon !== undefined ? String(b.icon) : undefined,
+        body: b.body !== undefined ? String(b.body) : undefined,
+        scope: b.scope,
+        archived: b.archived !== undefined ? !!b.archived : undefined,
+        baseVersion: b.baseVersion !== undefined ? Number(b.baseVersion) : undefined,
+        note: b.note !== undefined ? String(b.note) : undefined,
+        coalesce: true,
+        authorType: "user",
+        authorId: u.id,
+      });
+    } catch (e) {
+      throw bad((e as Error).message);
+    }
+    if ("conflict" in res) {
+      return c.json({ error: `${res.conflict.updatedByName} changed this page while you were editing.`, current: res.conflict }, 409);
+    }
+    return c.json({ page: res.page });
+  });
+  api.delete("/api/pages/:id", (c) => {
+    const u = c.get("user");
+    const page = requireVisiblePage(u, c.req.param("id"));
+    const isCreator = page.createdByType === "user" && page.createdById === u.id;
+    if (!isCreator && !isAdmin(u)) throw new HttpError(403, "Only the creator or an admin can delete this page");
+    pages.remove(page.id);
+    return c.json({ ok: true });
+  });
+  api.get("/api/pages/:id/versions", (c) => {
+    const page = requireVisiblePage(c.get("user"), c.req.param("id"));
+    return c.json({ versions: pages.versions(page.id) });
+  });
+  api.get("/api/pages/:id/versions/:n", (c) => {
+    const page = requireVisiblePage(c.get("user"), c.req.param("id"));
+    const n = Number(c.req.param("n"));
+    if (!Number.isInteger(n) || n < 1) throw bad("version number must be a positive integer");
+    const version = pages.version(page.id, n);
+    if (!version) throw new HttpError(404, "no such version");
+    return c.json({ version });
+  });
+  api.post("/api/pages/:id/restore", async (c) => {
+    const u = c.get("user");
+    const page = requireVisiblePage(u, c.req.param("id"));
+    const b = await c.req.json();
+    const n = Number(b.n);
+    if (!Number.isInteger(n) || n < 1) throw bad("version number n is required");
+    if (!pages.version(page.id, n)) throw new HttpError(404, "no such version");
+    return c.json({ page: pages.restore(page.id, n, "user", u.id) });
+  });
+  api.post("/api/pages/:id/comments", async (c) => {
+    const u = c.get("user");
+    const page = requireVisiblePage(u, c.req.param("id"));
+    const b = await c.req.json();
+    try {
+      const comment = pages.addComment({ pageId: page.id, authorType: "user", authorId: u.id, body: String(need(b.body, "comment")) });
+      return c.json({ comment, page: pages.get(page.id) });
+    } catch (e) {
+      throw bad((e as Error).message);
+    }
+  });
+  api.patch("/api/pages/:id/comments/:cid", async (c) => {
+    const u = c.get("user");
+    const page = requireVisiblePage(u, c.req.param("id"));
+    const cm = pages.comment(c.req.param("cid"));
+    if (!cm || cm.pageId !== page.id) throw new HttpError(404, "no such comment");
+    const b = await c.req.json();
+    if (typeof b.resolved !== "boolean") throw bad("resolved must be true or false");
+    return c.json({ comment: pages.setCommentResolved(cm.id, b.resolved) });
+  });
+  api.delete("/api/pages/:id/comments/:cid", (c) => {
+    const u = c.get("user");
+    const page = requireVisiblePage(u, c.req.param("id"));
+    const cm = pages.comment(c.req.param("cid"));
+    if (!cm || cm.pageId !== page.id) throw new HttpError(404, "no such comment");
+    if (!(cm.authorType === "user" && cm.authorId === u.id) && !isAdmin(u)) throw new HttpError(403, "You can only delete your own comments");
+    pages.deleteComment(cm.id);
+    return c.json({ ok: true, page: pages.get(page.id) });
+  });
+  api.post("/api/pages/:id/share", (c) => {
+    const u = c.get("user");
+    const page = requireVisiblePage(u, c.req.param("id"));
+    if (!canSharePage(u, page)) throw new HttpError(403, "Only builders and up, or the page creator, can share a page");
+    if (!publicSharingEnabled()) throw new HttpError(403, "Public share links are turned off by an admin");
+    if (page.archivedAt) throw bad("Unarchive this page before sharing it");
+    const rawTok = token(32);
+    const updated = pages.setShare(page.id, sha256(rawTok), u.id);
+    const origin = requestOrigin(c.req.url, (n) => c.req.header(n), !!app.cfg.trustProxy);
+    return c.json({ url: `${origin}/p/${rawTok}`, token: rawTok, page: updated });
+  });
+  api.delete("/api/pages/:id/share", (c) => {
+    const u = c.get("user");
+    const page = requireVisiblePage(u, c.req.param("id"));
+    if (!canSharePage(u, page)) throw new HttpError(403, "Only builders and up, or the page creator, can change sharing");
+    const updated = pages.setShare(page.id, null, null);
+    return c.json({ ok: true, page: updated });
+  });
+
   // ---------------------------------------------------------------- integrations: connections
   const connOut = (r: any) => ({
     id: r.id,
@@ -1409,27 +2539,82 @@ export function buildApi(app: App): Hono<Env> {
     policies: gateway.policies("connection", r.id),
   });
   // The app catalog for Settings > Apps (no secrets, no code: just what the form needs)
-  api.get("/api/apps/catalog", (c) =>
-    c.json({
+  api.get("/api/apps/catalog", (c) => {
+    const configuredProviders = new Set<OAuthProviderId>();
+    for (const pid of ["google", "microsoft"] as const) {
+      const p = getOAuthProvider(db, pid);
+      if (p?.clientId && p.hasSecret) configuredProviders.add(pid);
+    }
+    return c.json({
       apps: APP_CATALOG.map((p) => ({
         id: p.id,
         name: p.name,
         category: p.category,
         blurb: p.blurb,
+        auth: isOAuthAppPreset(p) ? "oauth" : "token",
+        ...(p.provider ? { provider: p.provider, providerConfigured: configuredProviders.has(p.provider) } : {}),
+        ...(p.actions ? { actions: p.actions.map((a) => ({ tool: a.tool, label: a.label, category: a.category })) } : {}),
+        ...(p.scopeLabels ? { scopeSummary: Object.values(p.scopeLabels) } : {}),
         fields: (p.fields ?? []).map((f) => ({ key: f.key, label: f.label, placeholder: f.placeholder, hint: f.hint })),
         secretLabel: p.secretLabel,
         secretPlaceholder: p.secretPlaceholder,
         howTo: p.howTo,
         howToUrl: p.howToUrl,
       })),
-    }),
-  );
+    });
+  });
+  api.post("/api/connections/oauth/start", async (c) => {
+    const u = c.get("user");
+    requireRole(u, "builder");
+    const b = await c.req.json();
+    const appId = String(need(b.app, "app"));
+    const p = preset(appId);
+    if (!p || !isOAuthAppPreset(p) || !p.provider) throw bad("unknown OAuth app");
+    const prov = getDecryptedOAuthProvider(db, app.vault, p.provider);
+    if (!prov) {
+      return c.json(
+        {
+          error: `${providerDisplayName(p.provider)} OAuth is not set up yet. Ask an admin to add the client ID in Settings.`,
+          needsSetup: true,
+          provider: p.provider,
+        },
+        400,
+      );
+    }
+    const reconnectId = typeof b.reconnectId === "string" ? b.reconnectId.trim() : "";
+    if (reconnectId) {
+      const existing = db.prepare("SELECT * FROM connections WHERE id = ? AND app = 'oauth'").get(reconnectId) as any;
+      if (!existing || json<any>(existing.config, {}).preset !== p.id) throw new HttpError(404, "connection not found");
+    }
+    const identity = b.identity === "user" ? "user" : "agent";
+    const { state, verifier, nonce } = createOAuthState(c, {
+      provider: p.provider,
+      purpose: "connect",
+      withNonce: true,
+      meta: { app: p.id, userId: u.id, identity, reconnectId },
+    });
+    const redirectUri = `${oauthOrigin(c)}/api/oauth/${p.provider}/callback`;
+    const scopes = ["openid", "email", ...(p.scopes ?? [])];
+    const url = buildAuthorizationUrl({
+      provider: p.provider,
+      clientId: prov.clientId,
+      tenant: prov.tenant,
+      redirectUri,
+      scopes,
+      state,
+      verifier,
+      nonce,
+      offline: true,
+    });
+    return c.json({ url });
+  });
   api.get("/api/connections", (c) => c.json({ connections: (db.prepare("SELECT * FROM connections ORDER BY created_at").all() as any[]).map(connOut) }));
   api.post("/api/connections", async (c) => {
     const u = c.get("user");
     const b = await c.req.json();
     const p = b.preset ? preset(String(b.preset)) : undefined;
     if (b.preset && !p) throw bad("unknown app");
+    if (p && isOAuthAppPreset(p)) throw bad(`${p.name} connects with OAuth. Use /api/connections/oauth/start.`);
     const appKind = p ? "http" : String(need(b.app, "app"));
     if (!["github", "http"].includes(appKind)) throw bad("app must be github or http");
     const identity = b.identity === "user" ? "user" : "agent";
@@ -1493,10 +2678,21 @@ export function buildApi(app: App): Hono<Env> {
       if (["allow", "ask", "block"].includes(String(d))) gateway.setPolicy("connection", r.id, tool, d as any);
     return c.json({ connection: connOut(r) });
   });
-  api.delete("/api/connections/:id", (c) => {
+  api.delete("/api/connections/:id", async (c) => {
     requireRole(c.get("user"), "builder");
     const r = db.prepare("SELECT * FROM connections WHERE id = ?").get(c.req.param("id")) as any;
     if (!r) throw new HttpError(404, "not found");
+    if (r.app === "oauth" && r.secret_id) {
+      try {
+        const cfg = json<any>(r.config, {});
+        const stored = json<{ refreshToken?: string; accessToken?: string }>(gateway.getSecret(r.secret_id), {});
+        if (isOAuthProvider(String(cfg.provider ?? ""))) {
+          await revokeProviderToken({ provider: cfg.provider, token: stored.refreshToken || stored.accessToken || "" }, app.oauthFetch);
+        }
+      } catch {
+        // Best effort revocation; always remove locally.
+      }
+    }
     if (r.secret_id) gateway.deleteSecret(r.secret_id);
     db.prepare("DELETE FROM grants WHERE resource_type = 'connection' AND resource_id = ?").run(r.id);
     db.prepare("DELETE FROM policies WHERE resource_type = 'connection' AND resource_id = ?").run(r.id);
@@ -1510,7 +2706,10 @@ export function buildApi(app: App): Hono<Env> {
     if (r.identity === "user" ? r.owner_user_id !== u.id : RANK[u.role] < RANK.builder) throw new HttpError(403, "You can't change this connection");
     const b = await c.req.json();
     const cfg = json<any>(r.config, {});
-    if (b.name) db.prepare("UPDATE connections SET name = ? WHERE id = ?").run(String(b.name).slice(0, 60), r.id);
+    if (b.name !== undefined && String(b.name) !== r.name) {
+      if (r.app === "oauth") throw bad("OAuth connections can't be renamed");
+      if (b.name) db.prepare("UPDATE connections SET name = ? WHERE id = ?").run(String(b.name).slice(0, 60), r.id);
+    }
     if (r.app === "github" && Array.isArray(b.repos)) cfg.repos = b.repos.map(String);
     if (r.app === "http" && b.baseUrl) {
       // a catalog app's address is fixed: its token only ever goes to that service
@@ -1524,11 +2723,14 @@ export function buildApi(app: App): Hono<Env> {
       cfg.baseUrl = String(b.baseUrl).replace(/\/+$/, "");
     }
     db.prepare("UPDATE connections SET config = ? WHERE id = ?").run(JSON.stringify(cfg), r.id);
-    if (typeof b.secret === "string" && b.secret) {
+    if (typeof b.secret === "string" && b.secret && r.app !== "oauth") {
       if (r.secret_id) gateway.deleteSecret(r.secret_id);
       db.prepare("UPDATE connections SET secret_id = ?, status = 'ok' WHERE id = ?").run(gateway.putSecret(`connection:${r.id}`, b.secret), r.id);
     }
-    if (b.enabled !== undefined) db.prepare("UPDATE connections SET status = ? WHERE id = ?").run(b.enabled ? "ok" : "disabled", r.id);
+    if (b.enabled !== undefined) {
+      const nextStatus = b.enabled ? (r.status === "needs_reconnect" ? "needs_reconnect" : "ok") : "disabled";
+      db.prepare("UPDATE connections SET status = ? WHERE id = ?").run(nextStatus, r.id);
+    }
     return c.json({ connection: connOut(db.prepare("SELECT * FROM connections WHERE id = ?").get(r.id)) });
   });
   api.post("/api/connections/:id/test", async (c) => {
@@ -1539,6 +2741,12 @@ export function buildApi(app: App): Hono<Env> {
     if (!(r.identity === "user" && r.owner_user_id === tu.id)) requireRole(tu, "builder");
     const cfg = json<any>(r.config, {});
     try {
+      if (r.app === "oauth") {
+        const p = cfg.preset ? preset(cfg.preset) : undefined;
+        if (!p) return c.json({ ok: false, detail: "Unknown app" });
+        const accessToken = await gateway.getOAuthAccessToken(r.id);
+        return c.json(await checkPreset(p, cfg, accessToken, app.oauthFetch));
+      }
       if (r.app === "github") {
         const res = await fetch((cfg.apiBase || "https://api.github.com") + "/user", {
           headers: { authorization: `Bearer ${gateway.getSecret(r.secret_id)}`, "user-agent": "circlechat" },
@@ -1555,6 +2763,60 @@ export function buildApi(app: App): Hono<Env> {
     } catch (e) {
       return c.json({ ok: false, detail: (e as Error).message });
     }
+  });
+
+  // ---------------------------------------------------------------- website logins (vault, write-only secrets)
+  api.get("/api/logins", (c) => {
+    requireRole(c.get("user"), "builder");
+    return c.json({ logins: app.logins.list() });
+  });
+  api.post("/api/logins", async (c) => {
+    const u = c.get("user");
+    requireRole(u, "builder");
+    const b = await c.req.json();
+    try {
+      const login = app.logins.create(
+        {
+          name: b.name,
+          host: b.host,
+          username: b.username,
+          password: b.password,
+          totpSecret: b.totpSecret,
+          notes: b.notes,
+          agents: b.agents,
+        },
+        u.id,
+      );
+      return c.json({ login });
+    } catch (e) {
+      throw bad((e as Error).message);
+    }
+  });
+  api.patch("/api/logins/:id", async (c) => {
+    requireRole(c.get("user"), "builder");
+    const lid = c.req.param("id");
+    if (!app.logins.get(lid)) throw new HttpError(404, "not found");
+    const b = await c.req.json();
+    try {
+      const login = app.logins.update(lid, {
+        name: b.name,
+        host: b.host,
+        username: b.username,
+        password: b.password,
+        totpSecret: b.totpSecret,
+        clearTotp: !!b.clearTotp,
+        notes: b.notes,
+        agents: b.agents,
+      });
+      return c.json({ login });
+    } catch (e) {
+      throw bad((e as Error).message);
+    }
+  });
+  api.delete("/api/logins/:id", (c) => {
+    requireRole(c.get("user"), "builder");
+    if (!app.logins.remove(c.req.param("id"))) throw new HttpError(404, "not found");
+    return c.json({ ok: true });
   });
 
   // ---------------------------------------------------------------- integrations: MCP servers
@@ -1656,8 +2918,12 @@ export function buildApi(app: App): Hono<Env> {
   const trgOut = (t: any) => ({
     ...t,
     secret: undefined,
+    watchUrl: undefined,
+    watchConfig: undefined,
+    watchState: undefined,
     hasSecret: !!t.secret,
     url: `/hooks/${t.id}`,
+    watch: watchSummary(t),
     scheduleText: describeTriggerSchedule(t),
     nextRunAt: nextTriggerRunAt(t),
     runs: app.triggers.runs(t.id, 5),
@@ -1724,8 +2990,10 @@ export function buildApi(app: App): Hono<Env> {
     try {
       const untilTs = b.untilTs !== undefined && b.untilTs !== null && b.untilTs !== "" ? Number(b.untilTs) : 0;
       const runAt = b.runAt !== undefined && b.runAt !== null && b.runAt !== "" ? Number(b.runAt) : 0;
+      const hasWatch = b.watch !== undefined && b.watch !== null;
+      const kind = hasWatch || b.kind === "schedule" ? "schedule" : "webhook";
       const t = app.triggers.create({
-        kind: b.kind === "schedule" ? "schedule" : "webhook",
+        kind,
         name: String(need(b.name, "name")).slice(0, 80),
         secret: String(b.secret ?? "").slice(0, 200),
         schedule: String(b.schedule ?? "").slice(0, 100),
@@ -1737,6 +3005,7 @@ export function buildApi(app: App): Hono<Env> {
         agentId: svc.agent(need(b.agentId, "agentId"))?.id ?? b.agentId,
         prompt: String(need(b.prompt, "prompt")).slice(0, 4000),
         enabled: b.enabled,
+        watch: hasWatch ? b.watch : undefined,
       });
       return c.json({ trigger: trgOut(t) });
     } catch (e) {
@@ -1758,11 +3027,26 @@ export function buildApi(app: App): Hono<Env> {
     if (b.agentId !== undefined) patch.agentId = svc.agent(String(b.agentId))?.id ?? String(b.agentId);
     if (b.prompt !== undefined) patch.prompt = String(need(b.prompt, "prompt")).slice(0, 4000);
     if (b.enabled !== undefined) patch.enabled = !!b.enabled;
+    if (b.watch !== undefined && b.watch !== null) patch.watch = b.watch;
     try {
       return c.json({ trigger: trgOut(app.triggers.update(c.req.param("id"), patch)) });
     } catch (e) {
       throw bad((e as Error).message);
     }
+  });
+  api.post("/api/triggers/:id/check", async (c) => {
+    const u = c.get("user");
+    requireRole(u, "builder");
+    const t = app.triggers.get(c.req.param("id"));
+    if (!t || !t.watchUrl) throw new HttpError(404, "no such page watch");
+    if (!seesChat(u, t.chatId)) throw new HttpError(404, "no such page watch");
+    const keys = [`trg:${t.id}`, `user:${u.id}`];
+    const wait = watchCheckLimiter.blocked(keys);
+    if (wait) throw new HttpError(429, `Too many checks. Wait ${Math.max(1, Math.ceil(wait / 1000))} seconds and try again.`);
+    watchCheckLimiter.fail(keys);
+    const result = await app.triggers.checkWatch(t.id, { manual: true });
+    const latest = app.triggers.get(t.id);
+    return c.json({ result, trigger: latest ? trgOut(latest) : null });
   });
   api.delete("/api/triggers/:id", (c) => {
     requireRole(c.get("user"), "builder");
@@ -1882,28 +3166,130 @@ export function buildApi(app: App): Hono<Env> {
       .all(month + "%");
     return c.json({ month, total: svc.monthCostMicros(), limitCents: Number(getSetting(db, "monthly_limit_cents") ?? 0), byAgent: rows });
   });
-  api.get("/api/settings", (c) =>
-    c.json({
+  api.get("/api/settings", async (c) => {
+    const br = await app.browser.availability();
+    return c.json({
       workspace: getSetting(db, "workspace_name") ?? "",
       monthlyLimitCents: Number(getSetting(db, "monthly_limit_cents") ?? 0),
       memoryPaused: svc.memoryPaused(),
       sandboxMemory: getSetting(db, "sandbox_memory") ?? "2g",
-    }),
-  );
+      publicPagesEnabled: publicSharingEnabled(),
+      browserEnabled: br.enabled,
+      browserIdleMin: br.idleMin,
+      browserMax: br.maxBrowsers,
+      browserAvailable: br.available,
+      browserReason: br.reason,
+      browserEgressMode: br.egressMode,
+      browserDockerAvailable: br.dockerAvailable,
+    });
+  });
   api.put("/api/settings", async (c) => {
     requireRole(c.get("user"), "admin");
     const b = await c.req.json();
     if (b.workspace) setSetting(db, "workspace_name", String(b.workspace).slice(0, 60));
     if (b.monthlyLimitCents !== undefined) setSetting(db, "monthly_limit_cents", String(Math.max(0, Math.round(Number(b.monthlyLimitCents) || 0))));
     if (b.sandboxMemory && /^\d+[mg]$/.test(b.sandboxMemory)) setSetting(db, "sandbox_memory", b.sandboxMemory);
+    if (b.publicPagesEnabled !== undefined) setSetting(db, "public_pages_enabled", b.publicPagesEnabled ? "1" : "0");
+    if (b.browserEnabled !== undefined || b.browserIdleMin !== undefined || b.browserMax !== undefined) {
+      app.browser.updateSettings({
+        enabled: b.browserEnabled !== undefined ? !!b.browserEnabled : undefined,
+        idleMin: b.browserIdleMin !== undefined ? Number(b.browserIdleMin) : undefined,
+        maxBrowsers: b.browserMax !== undefined ? Number(b.browserMax) : undefined,
+      });
+    }
     return c.json({ ok: true });
+  });
+
+  // ---------------------------------------------------------------- outgoing email
+  api.get("/api/mail", (c) => {
+    requireRole(c.get("user"), "admin");
+    return c.json(getMailSettings(db, app.vault));
+  });
+  api.put("/api/mail", async (c) => {
+    const u = c.get("user");
+    requireRole(u, "admin");
+    const b = await c.req.json();
+    try {
+      return c.json(await saveMailSettings(db, app.vault, b, u.id));
+    } catch (e) {
+      throw bad((e as Error).message);
+    }
+  });
+  api.delete("/api/mail", (c) => {
+    requireRole(c.get("user"), "admin");
+    deleteMailSettings(db);
+    return c.json(getMailSettings(db, app.vault));
+  });
+  api.post("/api/mail/test", async (c) => {
+    const u = c.get("user");
+    requireRole(u, "admin");
+    if (!mailConfigured(db, app.vault)) throw bad("Email is not set up yet");
+    const keys = [`user:${u.id}`, `ip:${clientIp(c)}`];
+    const wait = mailTestLimiter.blocked(keys);
+    if (wait) throw new HttpError(429, `Too many test emails. Wait ${Math.ceil(wait / 60_000)} minutes and try again.`);
+    mailTestLimiter.fail(keys);
+    const workspace = getSetting(db, "workspace_name") || "CircleChat";
+    const origin = requestOrigin(c.req.url, (n) => c.req.header(n), !!app.cfg.trustProxy);
+    const rendered = renderEmail({
+      heading: "Email is working",
+      body: `This is a test email from ${workspace}. CircleChat can now send password resets and team invites.`,
+      ctaLabel: `Open ${workspace}`,
+      ctaUrl: origin,
+    });
+    try {
+      await sendMail(db, app.vault, {
+        to: u.email,
+        subject: `Test email from ${workspace}`,
+        text: rendered.text,
+        html: rendered.html,
+      });
+      return c.json({ ok: true, to: u.email });
+    } catch (e) {
+      return c.json({ ok: false, error: (e as Error).message || "Could not send test email" });
+    }
+  });
+
+  // ---------------------------------------------------------------- OAuth providers (admin)
+  api.get("/api/oauth/providers", (c) => {
+    requireRole(c.get("user"), "admin");
+    return c.json({ providers: listOAuthProviders(db, oauthOrigin(c)) });
+  });
+  api.put("/api/oauth/providers/:provider", async (c) => {
+    const me = c.get("user");
+    requireRole(me, "admin");
+    const pid = c.req.param("provider");
+    if (!isOAuthProvider(pid)) throw bad("provider must be google or microsoft");
+    const b = await c.req.json();
+    try {
+      upsertOAuthProvider(db, app.vault, {
+        id: pid,
+        clientId: b.clientId,
+        clientSecret: b.clientSecret,
+        tenant: b.tenant,
+        enabledLogin: b.enabledLogin,
+        allowedDomains: b.allowedDomains,
+        autoJoin: b.autoJoin,
+        updatedBy: me.id,
+      });
+    } catch (e) {
+      throw bad((e as Error).message);
+    }
+    const providers = listOAuthProviders(db, oauthOrigin(c));
+    return c.json({ provider: providers.find((p) => p.id === pid), providers });
+  });
+  api.delete("/api/oauth/providers/:provider", (c) => {
+    requireRole(c.get("user"), "admin");
+    const pid = c.req.param("provider");
+    if (!isOAuthProvider(pid)) throw bad("provider must be google or microsoft");
+    deleteOAuthProvider(db, pid);
+    return c.json({ ok: true, providers: listOAuthProviders(db, oauthOrigin(c)) });
   });
 
   // ---------------------------------------------------------------- bridges
   api.get("/api/bridges", (c) => {
     requireRole(c.get("user"), "admin");
     return c.json({
-      bridges: (db.prepare("SELECT id, kind, chat_id AS chatId, external_id AS channel, enabled FROM bridges").all() as any[]).map((b) => ({
+      bridges: (db.prepare("SELECT id, kind, chat_id AS chatId, external_id AS channel, enabled FROM bridges WHERE kind = 'slack'").all() as any[]).map((b) => ({
         ...b,
         status: app.bridges.get(b.id)?.status ?? "stopped",
         error: app.bridges.get(b.id)?.lastError ?? "",
@@ -1934,7 +3320,7 @@ export function buildApi(app: App): Hono<Env> {
 
   api.delete("/api/bridges/:id", (c) => {
     requireRole(c.get("user"), "admin");
-    const r = db.prepare("SELECT * FROM bridges WHERE id = ?").get(c.req.param("id")) as any;
+    const r = db.prepare("SELECT * FROM bridges WHERE id = ? AND kind = 'slack'").get(c.req.param("id")) as any;
     if (!r) throw new HttpError(404, "not found");
     app.bridges.get(r.id)?.stop();
     app.bridges.delete(r.id);
@@ -1944,12 +3330,205 @@ export function buildApi(app: App): Hono<Env> {
   });
   api.patch("/api/bridges/:id", async (c) => {
     requireRole(c.get("user"), "admin");
-    const r = db.prepare("SELECT * FROM bridges WHERE id = ?").get(c.req.param("id")) as any;
+    const r = db.prepare("SELECT * FROM bridges WHERE id = ? AND kind = 'slack'").get(c.req.param("id")) as any;
     if (!r) throw new HttpError(404, "not found");
     const on = !!(await c.req.json()).enabled;
     db.prepare("UPDATE bridges SET enabled = ? WHERE id = ?").run(on ? 1 : 0, r.id);
     if (on) await app.startBridge(r.id).catch(() => {});
     else app.bridges.get(r.id)?.stop();
+    return c.json({ ok: true });
+  });
+
+  // ---------------------------------------------------------------- telegram bridge
+  api.get("/api/telegram/bots", (c) => {
+    const u = c.get("user");
+    const ids = chatIdsFor(u);
+    return c.json({ bots: app.telegram.listBots((cid) => seesChat(u, cid, ids)) });
+  });
+  api.post("/api/telegram/bots", async (c) => {
+    const u = c.get("user");
+    requireRole(u, "builder");
+    const b = await c.req.json();
+    try {
+      const bot = await app.telegram.addBot({
+        token: String(need(b.token, "token")),
+        apiBase: typeof b.apiBase === "string" ? b.apiBase : undefined,
+        createdBy: u.id,
+      });
+      const ids = chatIdsFor(u);
+      return c.json({ bot: app.telegram.botView(bot.id, (cid) => seesChat(u, cid, ids)) ?? bot });
+    } catch (e) {
+      throw bad((e as Error).message);
+    }
+  });
+  api.delete("/api/telegram/bots/:id", (c) => {
+    requireRole(c.get("user"), "builder");
+    try {
+      app.telegram.removeBot(c.req.param("id"));
+      return c.json({ ok: true });
+    } catch (e) {
+      throw new HttpError(404, (e as Error).message);
+    }
+  });
+  api.post("/api/telegram/bots/:id/link-code", async (c) => {
+    const u = c.get("user");
+    requireRole(u, "builder");
+    const b = await c.req.json();
+    const chatId = String(need(b.chatId, "chatId"));
+    if (!seesChat(u, chatId)) throw new HttpError(403, "You're not in that chat");
+    if (!svc.chat(chatId)) throw new HttpError(404, "no such chat");
+    try {
+      return c.json(app.telegram.createLinkCode(c.req.param("id"), chatId, u.id));
+    } catch (e) {
+      throw bad((e as Error).message);
+    }
+  });
+  api.get("/api/telegram/link-codes/:code", (c) => {
+    const u = c.get("user");
+    requireRole(u, "builder");
+    const info = app.telegram.getLinkCode(c.req.param("code"));
+    if (!info || !seesChat(u, info.chatId)) throw new HttpError(404, "not found");
+    return c.json(info);
+  });
+  api.delete("/api/telegram/links/:id", (c) => {
+    const u = c.get("user");
+    requireRole(u, "builder");
+    const r = db.prepare("SELECT chat_id FROM bridges WHERE id = ? AND kind = 'telegram'").get(c.req.param("id")) as { chat_id: string } | undefined;
+    if (!r) throw new HttpError(404, "not found");
+    if (!seesChat(u, r.chat_id)) throw new HttpError(403, "You're not in that chat");
+    app.telegram.unlinkChat(c.req.param("id"));
+    return c.json({ ok: true });
+  });
+
+  // ---------------------------------------------------------------- agent mailbox
+  const mailboxOut = (agentId: string) => {
+    const mailbox = app.mailboxes.getByAgent(agentId);
+    if (!mailbox) return { mailbox: null, policies: {} };
+    return { mailbox, policies: gateway.policies("mailbox", mailbox.id) };
+  };
+  api.get("/api/agents/:id/mailbox", (c) => {
+    const u = c.get("user");
+    const a = svc.agent(c.req.param("id"));
+    if (!a) throw new HttpError(404, "no such agent");
+    const out = mailboxOut(a.id);
+    if (out.mailbox && !seesChat(u, out.mailbox.chatId) && RANK[u.role] < RANK.builder) {
+      return c.json({ mailbox: null, policies: {} });
+    }
+    return c.json(out);
+  });
+  api.put("/api/agents/:id/mailbox", async (c) => {
+    const u = c.get("user");
+    requireRole(u, "builder");
+    const a = svc.agent(c.req.param("id"));
+    if (!a) throw new HttpError(404, "no such agent");
+    const b = await c.req.json();
+    const chatId = String(need(b.chatId, "chatId"));
+    if (!seesChat(u, chatId)) throw new HttpError(403, "You're not in that chat");
+    try {
+      await app.mailboxes.upsert({
+        agentId: a.id,
+        chatId,
+        address: String(need(b.address, "address")),
+        imapHost: String(need(b.imapHost, "imapHost")),
+        imapPort: Number(b.imapPort ?? 993),
+        imapSecure: b.imapSecure !== false,
+        smtpHost: String(need(b.smtpHost, "smtpHost")),
+        smtpPort: Number(b.smtpPort ?? 465),
+        smtpSecure: b.smtpSecure !== false,
+        username: String(b.username ?? b.address ?? ""),
+        password: typeof b.password === "string" && b.password ? b.password : undefined,
+        folder: typeof b.folder === "string" ? b.folder : undefined,
+        mode: b.mode === "unread_only" ? "unread_only" : "all",
+        allowFrom: typeof b.allowFrom === "string" ? b.allowFrom : undefined,
+        markRead: !!b.markRead,
+        allowNewEmail: !!b.allowNewEmail,
+        allowPrivateNet: !!b.allowPrivateNet,
+        allowInsecure: !!b.allowInsecure,
+        instruction: typeof b.instruction === "string" ? b.instruction : undefined,
+        filterFrom: typeof b.filterFrom === "string" ? b.filterFrom : undefined,
+        filterSubject: typeof b.filterSubject === "string" ? b.filterSubject : undefined,
+        createdBy: u.id,
+      });
+      return c.json(mailboxOut(a.id));
+    } catch (e) {
+      throw bad((e as Error).message);
+    }
+  });
+  api.post("/api/agents/:id/mailbox/test", async (c) => {
+    const u = c.get("user");
+    requireRole(u, "builder");
+    const a = svc.agent(c.req.param("id"));
+    if (!a) throw new HttpError(404, "no such agent");
+    const b = await c.req.json();
+    try {
+      const result = await app.mailboxes.testConnection(a.id, {
+        address: typeof b.address === "string" ? b.address : undefined,
+        imapHost: typeof b.imapHost === "string" ? b.imapHost : undefined,
+        imapPort: b.imapPort !== undefined ? Number(b.imapPort) : undefined,
+        imapSecure: b.imapSecure !== undefined ? !!b.imapSecure : undefined,
+        smtpHost: typeof b.smtpHost === "string" ? b.smtpHost : undefined,
+        smtpPort: b.smtpPort !== undefined ? Number(b.smtpPort) : undefined,
+        smtpSecure: b.smtpSecure !== undefined ? !!b.smtpSecure : undefined,
+        username: typeof b.username === "string" ? b.username : undefined,
+        password: typeof b.password === "string" && b.password ? b.password : undefined,
+        folder: typeof b.folder === "string" ? b.folder : undefined,
+        allowPrivateNet: b.allowPrivateNet !== undefined ? !!b.allowPrivateNet : undefined,
+        allowInsecure: b.allowInsecure !== undefined ? !!b.allowInsecure : undefined,
+        provider: normalizeProviderId(b.provider),
+      });
+      return c.json(result);
+    } catch (e) {
+      throw bad((e as Error).message);
+    }
+  });
+  api.post("/api/agents/:id/mailbox/pause", (c) => {
+    const u = c.get("user");
+    requireRole(u, "builder");
+    const a = svc.agent(c.req.param("id"));
+    if (!a) throw new HttpError(404, "no such agent");
+    const mb = app.mailboxes.getByAgent(a.id);
+    if (!mb) throw new HttpError(404, "no mailbox connected");
+    if (!seesChat(u, mb.chatId)) throw new HttpError(403, "You're not in that chat");
+    app.mailboxes.pause(a.id);
+    return c.json(mailboxOut(a.id));
+  });
+  api.post("/api/agents/:id/mailbox/resume", (c) => {
+    const u = c.get("user");
+    requireRole(u, "builder");
+    const a = svc.agent(c.req.param("id"));
+    if (!a) throw new HttpError(404, "no such agent");
+    const mb = app.mailboxes.getByAgent(a.id);
+    if (!mb) throw new HttpError(404, "no mailbox connected");
+    if (!seesChat(u, mb.chatId)) throw new HttpError(403, "You're not in that chat");
+    app.mailboxes.resume(a.id);
+    return c.json(mailboxOut(a.id));
+  });
+  api.put("/api/agents/:id/mailbox/policies", async (c) => {
+    const u = c.get("user");
+    requireRole(u, "builder");
+    const a = svc.agent(c.req.param("id"));
+    if (!a) throw new HttpError(404, "no such agent");
+    const mb = app.mailboxes.getByAgent(a.id);
+    if (!mb) throw new HttpError(404, "no mailbox connected");
+    if (!seesChat(u, mb.chatId)) throw new HttpError(403, "You're not in that chat");
+    const allowedTools = new Set(["email_reply", "email_send", "email_list", "email_get"]);
+    for (const [tool, d] of Object.entries((await c.req.json()).policies ?? {})) {
+      const baseTool = tool.split("@chat:")[0];
+      if (allowedTools.has(baseTool) && ["allow", "ask", "block"].includes(String(d))) {
+        gateway.setPolicy("mailbox", mb.id, tool, d as any);
+      }
+    }
+    return c.json(mailboxOut(a.id));
+  });
+  api.delete("/api/agents/:id/mailbox", (c) => {
+    const u = c.get("user");
+    requireRole(u, "builder");
+    const a = svc.agent(c.req.param("id"));
+    if (!a) throw new HttpError(404, "no such agent");
+    const mb = app.mailboxes.getByAgent(a.id);
+    if (!mb) throw new HttpError(404, "no mailbox connected");
+    if (!seesChat(u, mb.chatId)) throw new HttpError(403, "You're not in that chat");
+    app.mailboxes.remove(a.id);
     return c.json({ ok: true });
   });
 
@@ -2024,7 +3603,7 @@ export function buildApi(app: App): Hono<Env> {
       agents: svc
         .agents()
         .filter((a) => (a.name + " " + a.handle + " " + a.roleTitle).toLowerCase().includes(q.toLowerCase()))
-        .map(agentOut),
+        .map((a) => agentOut(a, u)),
       chats: visibleChats.filter((x: any) => x.name.toLowerCase().includes(q.toLowerCase())),
       messages,
       tasks: svc.tasks().filter((t) => visible.has(t.chatId) && t.title.toLowerCase().includes(q.toLowerCase())),

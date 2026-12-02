@@ -6,6 +6,23 @@ import type { DB } from "./db.ts";
 import { json, now } from "./db.ts";
 import { id, hmac, safeEqual } from "./crypto.ts";
 import type { Services, Delivery } from "./services.ts";
+import {
+  MAX_ACTIVE_WATCHES,
+  MAX_WATCH_STORED_TEXT,
+  WATCH_CHECK_LABEL,
+  WATCH_INTERVAL_CRON,
+  buildWatchPrompt,
+  diffWatchText,
+  fetchAndExtractWatch,
+  intervalFromCron,
+  validateWatchConfig,
+  validateWatchUrl,
+  watchHost,
+  type WatchConfig,
+  type WatchDeps,
+  type WatchInterval,
+  type WatchState,
+} from "./watch.ts";
 
 export type PausedReason = "" | "failures" | "ended" | "user";
 export const MAX_FAIL_STREAK = 5;
@@ -13,6 +30,42 @@ export const MAX_AGENT_SCHEDULES_PER_CHAT = 20;
 export const MAX_AGENT_SCHEDULES_PER_WORKSPACE = 100;
 export const MIN_AGENT_CRON_MINUTES = 5;
 export const MAX_ONE_OFF_MS = 366 * 86400_000;
+
+export interface WatchInput {
+  url: string;
+  every: WatchInterval;
+  after?: string;
+  before?: string;
+  ignoreNumbers?: boolean;
+}
+
+export interface WatchPatch {
+  url?: string;
+  every?: WatchInterval;
+  after?: string;
+  before?: string;
+  ignoreNumbers?: boolean;
+}
+
+export interface WatchSummary {
+  url: string;
+  host: string;
+  every: WatchInterval;
+  after: string;
+  before: string;
+  ignoreNumbers: boolean;
+  lastCheckedAt: number;
+  lastChangedAt: number;
+  lastError: string;
+  hasBaseline: boolean;
+}
+
+export interface WatchCheckResult {
+  status: "baseline" | "unchanged" | "changed" | "error";
+  checkedAt: number;
+  changedAt?: number;
+  error?: string;
+}
 
 export interface Trigger {
   id: string;
@@ -33,9 +86,22 @@ export interface Trigger {
   createdByType: "user" | "agent";
   createdById: string;
   requestedBy: string;
+  watchUrl: string;
+  watchConfig: WatchConfig | null;
+  watchState: WatchState;
   createdAt: number;
 }
 function row(r: any): Trigger {
+  const watchUrl = String(r.watch_url ?? "");
+  const rawCfg = watchUrl ? json<Partial<WatchConfig>>(r.watch_config, {}) : null;
+  const watchConfig: WatchConfig | null = watchUrl
+    ? {
+        every: (rawCfg?.every && WATCH_INTERVAL_CRON[rawCfg.every] ? rawCfg.every : intervalFromCron(r.schedule ?? "") ?? "1h") as WatchInterval,
+        ...(rawCfg?.after ? { after: String(rawCfg.after) } : {}),
+        ...(rawCfg?.before ? { before: String(rawCfg.before) } : {}),
+        ...(rawCfg?.ignoreNumbers ? { ignoreNumbers: true } : {}),
+      }
+    : null;
   return {
     id: r.id,
     kind: r.kind,
@@ -55,18 +121,41 @@ function row(r: any): Trigger {
     createdByType: r.created_by_type === "agent" ? "agent" : "user",
     createdById: r.created_by_id ?? "",
     requestedBy: r.requested_by ?? "",
+    watchUrl,
+    watchConfig,
+    watchState: watchUrl ? json<WatchState>(r.watch_state, {}) : {},
     createdAt: r.created_at,
+  };
+}
+
+export function watchSummary(t: Pick<Trigger, "watchUrl" | "watchConfig" | "watchState">): WatchSummary | null {
+  if (!t.watchUrl) return null;
+  const every = t.watchConfig?.every ?? "1h";
+  return {
+    url: t.watchUrl,
+    host: watchHost(t.watchUrl),
+    every,
+    after: t.watchConfig?.after ?? "",
+    before: t.watchConfig?.before ?? "",
+    ignoreNumbers: !!t.watchConfig?.ignoreNumbers,
+    lastCheckedAt: Number(t.watchState?.lastCheckedAt ?? 0),
+    lastChangedAt: Number(t.watchState?.lastChangedAt ?? 0),
+    lastError: String(t.watchState?.lastError ?? ""),
+    hasBaseline: !!t.watchState?.lastHash,
   };
 }
 
 export class Triggers {
   private timer?: NodeJS.Timeout;
   private unsub?: () => void;
+  private inFlightWatches = new Set<string>();
   private db: DB;
   private svc: Services;
-  constructor(db: DB, svc: Services) {
+  watchDeps: WatchDeps;
+  constructor(db: DB, svc: Services, watchDeps: WatchDeps = {}) {
     this.db = db;
     this.svc = svc;
+    this.watchDeps = watchDeps;
     this.unsub = this.svc.bus.onEvent((e) => {
       if (e.type !== "delivery") return;
       const d = e.delivery as Delivery;
@@ -75,6 +164,17 @@ export class Triggers {
       if (!run) return;
       this.onRunOutcome(run.id, run.trigger_id, d.state === "answered", d.error || "turn failed");
     });
+  }
+
+  private checkWatchQuota(excludeId = ""): void {
+    const active = (
+      this.db
+        .prepare("SELECT COUNT(*) AS n FROM triggers WHERE watch_url != '' AND enabled = 1 AND id != ?")
+        .get(excludeId) as { n: number }
+    ).n;
+    if (active >= MAX_ACTIVE_WATCHES) {
+      throw new Error(`This workspace already has ${MAX_ACTIVE_WATCHES} active page watches. Pause or delete one first.`);
+    }
   }
 
   list(): Trigger[] {
@@ -88,7 +188,10 @@ export class Triggers {
     return r ? row(r) : undefined;
   }
   create(
-    t: Omit<Trigger, "id" | "createdAt" | "enabled" | "tz" | "untilTs" | "pausedReason" | "failStreak" | "runAt" | "createdByType" | "createdById" | "requestedBy"> & {
+    t: Omit<
+      Trigger,
+      "id" | "createdAt" | "enabled" | "tz" | "untilTs" | "pausedReason" | "failStreak" | "runAt" | "createdByType" | "createdById" | "requestedBy" | "watchUrl" | "watchConfig" | "watchState"
+    > & {
       enabled?: boolean;
       tz?: string;
       untilTs?: number;
@@ -97,6 +200,7 @@ export class Triggers {
       createdByType?: "user" | "agent";
       createdById?: string;
       requestedBy?: string;
+      watch?: WatchInput;
     },
   ): Trigger {
     const tz = (t.tz ?? "").trim();
@@ -105,21 +209,32 @@ export class Triggers {
     if (!Number.isFinite(untilTs) || untilTs < 0) throw new Error("invalid end date");
     const runAt = t.runAt ? Math.round(Number(t.runAt)) : 0;
     if (!Number.isFinite(runAt) || runAt < 0) throw new Error("invalid run time");
-    if (t.kind === "schedule") {
-      if (runAt > 0 && t.schedule?.trim()) throw new Error("provide either a cron schedule or a one-off time, not both");
+    let watchUrl = "";
+    let watchConfig: WatchConfig | null = null;
+    let schedule = t.schedule ?? "";
+    const enabled = t.enabled !== false;
+
+    if (t.watch) {
+      if (t.kind !== "schedule") throw new Error("page watches must use schedule kind");
+      if (runAt > 0) throw new Error("page watches cannot use a one-off run time");
+      watchUrl = validateWatchUrl(t.watch.url, this.watchDeps).href;
+      watchConfig = validateWatchConfig(t.watch);
+      schedule = WATCH_INTERVAL_CRON[watchConfig.every];
+      if (enabled) this.checkWatchQuota();
+    } else if (t.kind === "schedule") {
+      if (runAt > 0 && schedule.trim()) throw new Error("provide either a cron schedule or a one-off time, not both");
       if (runAt > 0) {
         if (untilTs > 0) throw new Error("end date cannot be combined with a one-off time");
         const current = now();
         if (runAt <= current) throw new Error("one-off time must be in the future");
         if (runAt > current + MAX_ONE_OFF_MS) throw new Error("one-off time must be within 1 year from now");
       } else {
-        parseCron(t.schedule); // throws if invalid
+        parseCron(schedule); // throws if invalid
       }
     }
     if (!this.svc.agent(t.agentId)) throw new Error("unknown agent");
     if (!this.svc.chat(t.chatId)) throw new Error("unknown chat");
     if (!this.svc.isMember(t.chatId, "agent", t.agentId)) throw new Error("that agent is not in that chat");
-    const enabled = t.enabled !== false;
     const pausedReason: PausedReason = t.pausedReason ?? (enabled ? "" : "user");
     const createdByType = t.createdByType === "agent" ? "agent" : "user";
     const createdById = t.createdById ?? "";
@@ -127,14 +242,14 @@ export class Triggers {
     const tid = id("trg_");
     this.db
       .prepare(
-        "INSERT INTO triggers(id, kind, name, secret, schedule, tz, filter, chat_id, agent_id, prompt, enabled, until_ts, paused_reason, fail_streak, run_at, created_by_type, created_by_id, requested_by, created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,0,?,?,?,?,?)",
+        "INSERT INTO triggers(id, kind, name, secret, schedule, tz, filter, chat_id, agent_id, prompt, enabled, until_ts, paused_reason, fail_streak, run_at, created_by_type, created_by_id, requested_by, watch_url, watch_config, watch_state, created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,0,?,?,?,?,?,?,?,?)",
       )
       .run(
         tid,
         t.kind,
         t.name,
         t.secret ?? "",
-        t.kind === "schedule" && runAt > 0 ? "" : (t.schedule ?? ""),
+        t.kind === "schedule" && runAt > 0 ? "" : schedule,
         tz,
         JSON.stringify(t.filter ?? {}),
         t.chatId,
@@ -147,29 +262,68 @@ export class Triggers {
         createdByType,
         createdById,
         requestedBy,
+        watchUrl,
+        watchConfig ? JSON.stringify(watchConfig) : "{}",
+        "{}",
         now(),
       );
     const created = this.get(tid)!;
     this.svc.bus.emitEvent({ type: "trigger", chatId: created.chatId, trigger: created });
     return created;
   }
-  update(tid: string, patch: Partial<Trigger>): Trigger {
+  update(tid: string, patch: Partial<Trigger> & { watch?: WatchPatch | null }): Trigger {
     const t = this.get(tid);
     if (!t) throw new Error("no such trigger");
     const tz = patch.tz !== undefined ? String(patch.tz).trim() : t.tz;
     if (!isValidTimeZone(tz)) throw new Error(`unknown time zone "${tz}"`);
     const untilTs = patch.untilTs !== undefined ? Math.round(Number(patch.untilTs) || 0) : t.untilTs;
     if (!Number.isFinite(untilTs) || untilTs < 0) throw new Error("invalid end date");
-    const runAt = patch.runAt !== undefined ? Math.round(Number(patch.runAt) || 0) : t.runAt;
+    let runAt = patch.runAt !== undefined ? Math.round(Number(patch.runAt) || 0) : t.runAt;
     if (!Number.isFinite(runAt) || runAt < 0) throw new Error("invalid run time");
-    if (t.kind === "schedule" && patch.runAt !== undefined && runAt > 0) {
+
+    let watchUrl = t.watchUrl;
+    let watchConfig = t.watchConfig;
+    let watchState = t.watchState;
+    let schedule = patch.schedule !== undefined ? String(patch.schedule) : t.schedule;
+
+    if (patch.watch !== undefined && patch.watch !== null) {
+      if (t.kind !== "schedule") throw new Error("page watches must use schedule kind");
+      const rawUrl = patch.watch.url !== undefined ? patch.watch.url : t.watchUrl;
+      const nextUrl = validateWatchUrl(rawUrl, this.watchDeps).href;
+      const nextCfg = validateWatchConfig({
+        every: patch.watch.every !== undefined ? patch.watch.every : t.watchConfig?.every ?? "1h",
+        after: patch.watch.after !== undefined ? patch.watch.after : t.watchConfig?.after,
+        before: patch.watch.before !== undefined ? patch.watch.before : t.watchConfig?.before,
+        ignoreNumbers: patch.watch.ignoreNumbers !== undefined ? patch.watch.ignoreNumbers : t.watchConfig?.ignoreNumbers,
+      });
+      const resetBaseline =
+        nextUrl !== t.watchUrl ||
+        (nextCfg.after ?? "") !== (t.watchConfig?.after ?? "") ||
+        (nextCfg.before ?? "") !== (t.watchConfig?.before ?? "") ||
+        !!nextCfg.ignoreNumbers !== !!t.watchConfig?.ignoreNumbers;
+      watchUrl = nextUrl;
+      watchConfig = nextCfg;
+      if (resetBaseline) {
+        watchState = { ...watchState, lastHash: "", lastText: "", lastError: "" };
+      }
+      schedule = WATCH_INTERVAL_CRON[nextCfg.every];
+      runAt = 0;
+    } else if (watchUrl) {
+      if (runAt > 0) throw new Error("page watches cannot use a one-off run time");
+      if (patch.schedule !== undefined) {
+        const iv = intervalFromCron(schedule);
+        if (!iv) throw new Error("Watch frequency must be 15m, 30m, 1h, 6h or 24h (shortest allowed is 15 minutes).");
+        watchConfig = { ...(watchConfig ?? { every: iv }), every: iv };
+        schedule = WATCH_INTERVAL_CRON[iv];
+      }
+    } else if (t.kind === "schedule" && patch.runAt !== undefined && runAt > 0) {
       if (patch.schedule !== undefined && String(patch.schedule).trim()) throw new Error("provide either a cron schedule or a one-off time, not both");
       if (patch.untilTs !== undefined && untilTs > 0) throw new Error("end date cannot be combined with a one-off time");
       const current = now();
       if (runAt <= current) throw new Error("one-off time must be in the future");
       if (runAt > current + MAX_ONE_OFF_MS) throw new Error("one-off time must be within 1 year from now");
     }
-    let schedule = patch.schedule !== undefined ? String(patch.schedule) : t.schedule;
+
     if (runAt > 0) schedule = "";
     let enabled = patch.enabled !== undefined ? !!patch.enabled : t.enabled;
     let pausedReason: PausedReason = patch.pausedReason !== undefined ? patch.pausedReason : t.pausedReason;
@@ -187,22 +341,57 @@ export class Triggers {
       if (runAt > 0 && runAt <= now() && t.pausedReason === "ended") throw new Error("this one-off reminder has already ended; set a new future time");
       pausedReason = "";
       failStreak = 0;
+      if (watchUrl && watchState.lastError) watchState = { ...watchState, lastError: "" };
     } else if (patch.enabled === false && patch.pausedReason === undefined) {
       pausedReason = "user";
     }
-    const n = { ...t, ...patch, tz, schedule, runAt: t.kind === "schedule" ? runAt : 0, untilTs: t.kind === "schedule" && runAt === 0 ? untilTs : 0, enabled, pausedReason, failStreak };
+    if (watchUrl && enabled && (!t.enabled || !t.watchUrl)) {
+      this.checkWatchQuota(tid);
+    }
+    const n = {
+      ...t,
+      ...patch,
+      tz,
+      schedule,
+      runAt: t.kind === "schedule" ? runAt : 0,
+      untilTs: t.kind === "schedule" && runAt === 0 ? untilTs : 0,
+      enabled,
+      pausedReason,
+      failStreak,
+      watchUrl,
+      watchConfig,
+      watchState,
+    };
     if (n.kind === "schedule" && n.runAt === 0) parseCron(n.schedule);
     if (patch.chatId !== undefined || patch.agentId !== undefined) {
       if (!this.svc.agent(n.agentId)) throw new Error("unknown agent");
       if (!this.svc.chat(n.chatId)) throw new Error("unknown chat");
       if (!this.svc.isMember(n.chatId, "agent", n.agentId)) throw new Error("that agent is not in that chat");
     }
-    const clearLast = patch.schedule !== undefined || patch.tz !== undefined || patch.runAt !== undefined;
+    const clearLast = patch.schedule !== undefined || patch.tz !== undefined || patch.runAt !== undefined || patch.watch !== undefined;
     this.db
       .prepare(
-        `UPDATE triggers SET name = ?, secret = ?, schedule = ?, tz = ?, filter = ?, chat_id = ?, agent_id = ?, prompt = ?, enabled = ?, until_ts = ?, paused_reason = ?, fail_streak = ?, run_at = ?${clearLast ? ", last_run_minute = ''" : ""} WHERE id = ?`,
+        `UPDATE triggers SET name = ?, secret = ?, schedule = ?, tz = ?, filter = ?, chat_id = ?, agent_id = ?, prompt = ?, enabled = ?, until_ts = ?, paused_reason = ?, fail_streak = ?, run_at = ?, watch_url = ?, watch_config = ?, watch_state = ?${clearLast ? ", last_run_minute = ''" : ""} WHERE id = ?`,
       )
-      .run(n.name, n.secret, n.schedule, n.tz, JSON.stringify(n.filter ?? {}), n.chatId, n.agentId, n.prompt, n.enabled ? 1 : 0, n.untilTs, n.pausedReason, n.failStreak, n.runAt, tid);
+      .run(
+        n.name,
+        n.secret,
+        n.schedule,
+        n.tz,
+        JSON.stringify(n.filter ?? {}),
+        n.chatId,
+        n.agentId,
+        n.prompt,
+        n.enabled ? 1 : 0,
+        n.untilTs,
+        n.pausedReason,
+        n.failStreak,
+        n.runAt,
+        n.watchUrl,
+        n.watchConfig ? JSON.stringify(n.watchConfig) : "{}",
+        JSON.stringify(n.watchState ?? {}),
+        tid,
+      );
     const updated = this.get(tid)!;
     if (!t.enabled && updated.enabled) this.markPauseNoticesResumed(updated.id, updated.chatId);
     this.refreshScheduleCards(updated.id);
@@ -244,6 +433,7 @@ export class Triggers {
     prompt: string;
     cron?: string;
     at?: string;
+    watch?: WatchInput;
     tz?: string;
     until?: string;
   }): Trigger {
@@ -254,28 +444,54 @@ export class Triggers {
     const prompt = String(input.prompt ?? "").trim();
     if (!prompt) throw new Error("prompt is required");
     if (prompt.length > 4000) throw new Error("prompt must be at most 4000 characters");
-    const cron = String(input.cron ?? "").trim();
+    const rawCron = String(input.cron ?? "").trim();
     const atStr = String(input.at ?? "").trim();
-    if ((cron && atStr) || (!cron && !atStr)) throw new Error("provide exactly one of cron (repeating) or at (one-off ISO date-time)");
-    const tz = String(input.tz ?? "").trim();
-    if (!isValidTimeZone(tz)) throw new Error(`unknown time zone "${tz}". Use an IANA name like Europe/Dublin or America/New_York.`);
+    const hasWatch = input.watch !== undefined && input.watch !== null;
+    const modeCount = (rawCron ? 1 : 0) + (atStr ? 1 : 0) + (hasWatch ? 1 : 0);
+    if (modeCount !== 1) {
+      throw new Error(
+        'provide exactly one of cron (5-field repeating, e.g. "0 9 * * 1-5"), at (one-off, e.g. "2026-12-02T15:30:00", "tomorrow 15:30", or "9am"), or watch (page change watch)',
+      );
+    }
+    const tz = normalizeAgentTimeZone(String(input.tz ?? ""));
+    let cron = "";
     let runAt = 0;
     let untilTs = 0;
-    if (cron) {
+    if (hasWatch) {
+      if (input.until && String(input.until).trim()) {
+        untilTs = parseAgentAt(String(input.until), tz);
+        if (!Number.isFinite(untilTs) || untilTs <= now()) {
+          throw new Error(`until must be a valid future ISO date-time (e.g. "2026-12-31T23:59:00") in ${tz || "server time"}`);
+        }
+      }
+    } else if (rawCron) {
+      cron = normalizeAgentCron(rawCron);
       const parsed = parseCron(cron);
       if (minIntervalMinutes(parsed) < MIN_AGENT_CRON_MINUTES) {
         throw new Error(`Schedule repeats too often. The shortest allowed interval is ${MIN_AGENT_CRON_MINUTES} minutes.`);
       }
       if (input.until && String(input.until).trim()) {
-        untilTs = parseIsoInZone(String(input.until), tz);
-        if (!Number.isFinite(untilTs) || untilTs <= now()) throw new Error("until must be a valid future ISO date-time");
+        untilTs = parseAgentAt(String(input.until), tz);
+        if (!Number.isFinite(untilTs) || untilTs <= now()) {
+          throw new Error(`until must be a valid future ISO date-time (e.g. "2026-12-31T23:59:00") in ${tz || "server time"}`);
+        }
       }
     } else {
       if (input.until && String(input.until).trim()) throw new Error("until cannot be combined with a one-off at reminder");
-      runAt = parseIsoInZone(atStr, tz);
-      if (!Number.isFinite(runAt)) throw new Error("at must be a valid ISO date-time, e.g. 2026-12-01T17:00:00Z");
       const current = now();
-      if (runAt <= current) throw new Error("at must be in the future");
+      runAt = parseAgentAt(atStr, tz, current);
+      const zoneLabel = tz || "server time";
+      const exampleFuture = formatLocalIso(current + 3600_000, tz);
+      if (!Number.isFinite(runAt)) {
+        throw new Error(
+          `Could not parse at="${atStr}". Send an ISO date-time like "${exampleFuture}" (${zoneLabel}), or a time like "15:30", "9am", or "tomorrow 15:30".`,
+        );
+      }
+      if (runAt <= current) {
+        throw new Error(
+          `at="${atStr}" must be in the future (current time in ${zoneLabel} is ${formatInZone(current, tz)}). Send a future ISO date-time like "${exampleFuture}".`,
+        );
+      }
       if (runAt > current + MAX_ONE_OFF_MS) throw new Error("at must be within 1 year from now");
     }
     this.checkAgentQuota(input.chatId);
@@ -295,6 +511,7 @@ export class Triggers {
       createdByType: "agent",
       createdById: input.agentId,
       requestedBy: input.requestedBy,
+      watch: hasWatch ? input.watch : undefined,
     });
     this.svc.insertMessage({
       chatId: t.chatId,
@@ -311,16 +528,15 @@ export class Triggers {
     agentId: string,
     chatId: string,
     tid: string,
-    input: { name?: string; prompt?: string; cron?: string; at?: string; tz?: string; until?: string; enabled?: boolean },
+    input: { name?: string; prompt?: string; cron?: string; at?: string; watch?: WatchPatch; tz?: string; until?: string; enabled?: boolean },
   ): Trigger {
     const t = this.get(tid);
     if (!t || t.chatId !== chatId || t.createdByType !== "agent" || t.createdById !== agentId) {
-      throw new Error("You can only change schedules you created in this chat.");
+      throw new Error("You can only change schedules you created in this chat. Call schedule_list to see valid schedule ids.");
     }
-    const patch: Partial<Trigger> = {};
-    const tz = input.tz !== undefined ? String(input.tz).trim() : t.tz;
+    const patch: Partial<Trigger> & { watch?: WatchPatch } = {};
+    const tz = input.tz !== undefined ? normalizeAgentTimeZone(String(input.tz)) : t.tz;
     if (input.tz !== undefined) {
-      if (!isValidTimeZone(tz)) throw new Error(`unknown time zone "${tz}"`);
       patch.tz = tz;
     }
     if (input.name !== undefined) {
@@ -335,11 +551,15 @@ export class Triggers {
       if (prompt.length > 4000) throw new Error("prompt must be at most 4000 characters");
       patch.prompt = prompt;
     }
-    if (input.cron !== undefined && input.at !== undefined && String(input.cron).trim() && String(input.at).trim()) {
-      throw new Error("provide either cron or at, not both");
+    const modeCount = (input.cron && String(input.cron).trim() ? 1 : 0) + (input.at && String(input.at).trim() ? 1 : 0) + (input.watch ? 1 : 0);
+    if (modeCount > 1) {
+      throw new Error("provide at most one of cron, at, or watch");
+    }
+    if (input.watch !== undefined && input.watch !== null) {
+      patch.watch = input.watch;
     }
     if (input.cron !== undefined && String(input.cron).trim()) {
-      const cron = String(input.cron).trim();
+      const cron = normalizeAgentCron(String(input.cron));
       const parsed = parseCron(cron);
       if (minIntervalMinutes(parsed) < MIN_AGENT_CRON_MINUTES) {
         throw new Error(`Schedule repeats too often. The shortest allowed interval is ${MIN_AGENT_CRON_MINUTES} minutes.`);
@@ -348,9 +568,21 @@ export class Triggers {
       patch.runAt = 0;
     }
     if (input.at !== undefined && String(input.at).trim()) {
-      const runAt = parseIsoInZone(String(input.at), tz);
+      const atStr = String(input.at).trim();
       const current = now();
-      if (!Number.isFinite(runAt) || runAt <= current) throw new Error("at must be a valid future ISO date-time");
+      const runAt = parseAgentAt(atStr, tz, current);
+      const zoneLabel = tz || "server time";
+      const exampleFuture = formatLocalIso(current + 3600_000, tz);
+      if (!Number.isFinite(runAt)) {
+        throw new Error(
+          `Could not parse at="${atStr}". Send an ISO date-time like "${exampleFuture}" (${zoneLabel}), or a time like "15:30", "9am", or "tomorrow 15:30".`,
+        );
+      }
+      if (runAt <= current) {
+        throw new Error(
+          `at="${atStr}" must be in the future (current time in ${zoneLabel} is ${formatInZone(current, tz)}). Send a future ISO date-time like "${exampleFuture}".`,
+        );
+      }
       if (runAt > current + MAX_ONE_OFF_MS) throw new Error("at must be within 1 year from now");
       patch.runAt = runAt;
       patch.schedule = "";
@@ -360,8 +592,10 @@ export class Triggers {
       const u = String(input.until).trim();
       if (!u) patch.untilTs = 0;
       else {
-        const untilTs = parseIsoInZone(u, tz);
-        if (!Number.isFinite(untilTs) || untilTs <= now()) throw new Error("until must be a valid future ISO date-time");
+        const untilTs = parseAgentAt(u, tz);
+        if (!Number.isFinite(untilTs) || untilTs <= now()) {
+          throw new Error(`until must be a valid future ISO date-time (e.g. "2026-12-31T23:59:00") in ${tz || "server time"}`);
+        }
         patch.untilTs = untilTs;
       }
     }
@@ -375,7 +609,7 @@ export class Triggers {
   deleteByAgent(agentId: string, chatId: string, tid: string): Trigger {
     const t = this.get(tid);
     if (!t || t.chatId !== chatId || t.createdByType !== "agent" || t.createdById !== agentId) {
-      throw new Error("You can only delete schedules you created in this chat.");
+      throw new Error("You can only delete schedules you created in this chat. Call schedule_list to see valid schedule ids.");
     }
     this.remove(tid);
     return t;
@@ -398,6 +632,7 @@ export class Triggers {
       requestedBy: t.requestedBy,
       createdByType: t.createdByType,
       createdById: t.createdById,
+      watch: watchSummary(t),
       scheduleText: describeTriggerSchedule(t),
       nextRunAt: nextTriggerRunAt(t),
       lastRunAt: lastRun?.ts ?? 0,
@@ -470,10 +705,10 @@ export class Triggers {
     this.fire(t, json(r.payload, {}), true);
   }
 
-  fire(t: Trigger, payload: any, replay = false, isFinal = false): boolean {
-    const baseText = render(t.prompt, payload);
+  fire(t: Trigger, payload: any, replay = false, isFinal = false, overrideText?: string, overrideSummary?: string): boolean {
+    const baseText = overrideText !== undefined ? overrideText : render(t.prompt, payload);
     const text = isFinal ? `${baseText}\n\nNote: This is the final scheduled run for "${t.name}".` : baseText;
-    const summary = summarize(payload);
+    const summary = overrideSummary !== undefined ? overrideSummary : summarize(payload);
     // Check target chat and agent before queueing so broken targets fail cleanly with a reason.
     const preErr = !this.svc.chat(t.chatId)
       ? "chat not found"
@@ -493,7 +728,7 @@ export class Triggers {
       authorId: "",
       kind: "trigger",
       body: `${t.name}${summary ? ": " + summary : ""}`,
-      meta: { triggerId: t.id, replay, final: isFinal || undefined },
+      meta: { triggerId: t.id, replay, final: isFinal || undefined, watch: t.watchUrl ? true : undefined },
     });
     const d = this.svc.deliver({ agentId: t.agentId, chatId: t.chatId, fromType: "trigger", fromId: t.name, text, hop: 0, goalId: id("goal_") });
     if (!d) {
@@ -508,6 +743,93 @@ export class Triggers {
       this.onRunOutcome(rid, t.id, settled.state === "answered", settled.error || "turn failed");
     }
     return true;
+  }
+
+  /** Run one check for a page-watch trigger: baseline, unchanged, changed (wakes agent with diff), or error (counts toward auto-pause). */
+  async checkWatch(tid: string, opts: { isFinal?: boolean; manual?: boolean } = {}): Promise<WatchCheckResult> {
+    const t = this.get(tid);
+    if (!t || !t.watchUrl || !t.watchConfig) throw new Error("no such page watch");
+    if (this.inFlightWatches.has(tid)) {
+      return { status: "error", checkedAt: now(), error: "A check is already running" };
+    }
+    this.inFlightWatches.add(tid);
+    const checkedAt = now();
+    const host = watchHost(t.watchUrl);
+    try {
+      const res = await fetchAndExtractWatch(t.watchUrl, t.watchConfig, this.watchDeps);
+      // Re-read in case trigger was deleted or changed while fetching.
+      const latest = this.get(tid);
+      if (!latest || !latest.watchUrl) return { status: "unchanged", checkedAt };
+      const prevState = latest.watchState ?? {};
+      const prevHash = prevState.lastHash ?? "";
+
+      if (!prevHash) {
+        const nextState: WatchState = {
+          lastHash: res.hash,
+          lastText: res.text.slice(0, MAX_WATCH_STORED_TEXT),
+          lastCheckedAt: checkedAt,
+          lastChangedAt: prevState.lastChangedAt ?? 0,
+          lastError: "",
+        };
+        this.db.prepare("UPDATE triggers SET watch_state = ?, fail_streak = 0 WHERE id = ?").run(JSON.stringify(nextState), tid);
+        this.record(tid, "baseline", `Baseline saved (${host})`, { url: latest.watchUrl, host, checkedAt });
+        this.refreshScheduleCards(tid);
+        this.svc.bus.emitEvent({ type: "trigger", chatId: latest.chatId, trigger: this.get(tid) });
+        return { status: "baseline", checkedAt };
+      }
+
+      if (res.hash === prevHash) {
+        const nextState: WatchState = {
+          ...prevState,
+          lastCheckedAt: checkedAt,
+          lastError: "",
+        };
+        this.db.prepare("UPDATE triggers SET watch_state = ?, fail_streak = 0 WHERE id = ?").run(JSON.stringify(nextState), tid);
+        this.record(tid, "unchanged", `No change (${host})`, { url: latest.watchUrl, host, checkedAt });
+        this.refreshScheduleCards(tid);
+        this.svc.bus.emitEvent({ type: "trigger", chatId: latest.chatId, trigger: this.get(tid) });
+        return { status: "unchanged", checkedAt };
+      }
+
+      const diff = diffWatchText(prevState.lastText ?? "", res.text);
+      const nextState: WatchState = {
+        lastHash: res.hash,
+        lastText: res.text.slice(0, MAX_WATCH_STORED_TEXT),
+        lastCheckedAt: checkedAt,
+        lastChangedAt: checkedAt,
+        lastError: "",
+      };
+      this.db.prepare("UPDATE triggers SET watch_state = ? WHERE id = ?").run(JSON.stringify(nextState), tid);
+      const promptText = buildWatchPrompt(latest.prompt, latest.watchUrl, diff.formatted);
+      const summary = `${host} changed (+${diff.added.length + diff.extraAdded} / -${diff.removed.length + diff.extraRemoved} lines)`;
+      this.fire(
+        this.get(tid) ?? latest,
+        { url: latest.watchUrl, host, checkedAt, changedAt: checkedAt, diff: diff.formatted },
+        false,
+        opts.isFinal,
+        promptText,
+        summary,
+      );
+      this.refreshScheduleCards(tid);
+      this.svc.bus.emitEvent({ type: "trigger", chatId: latest.chatId, trigger: this.get(tid) });
+      return { status: "changed", checkedAt, changedAt: checkedAt };
+    } catch (e) {
+      const errMsg = ((e as Error).message || "fetch failed").trim().slice(0, 200);
+      const latest = this.get(tid);
+      if (latest && latest.watchUrl) {
+        const nextState: WatchState = {
+          ...(latest.watchState ?? {}),
+          lastCheckedAt: checkedAt,
+          lastError: errMsg,
+        };
+        this.db.prepare("UPDATE triggers SET watch_state = ? WHERE id = ?").run(JSON.stringify(nextState), tid);
+        const rid = this.record(tid, "failed", `${host}: ${errMsg}`, { url: latest.watchUrl, host, checkedAt }, "", errMsg);
+        this.onRunOutcome(rid, tid, false, errMsg);
+      }
+      return { status: "error", checkedAt, error: errMsg };
+    } finally {
+      this.inFlightWatches.delete(tid);
+    }
   }
 
   private record(tid: string, status: string, summary: string, payload: any, deliveryId = "", error = ""): string {
@@ -583,8 +905,12 @@ export class Triggers {
       if (!cronMatches(parseCron(t.schedule), at, t.tz)) continue;
       this.db.prepare("UPDATE triggers SET last_run_minute = ? WHERE id = ?").run(minute, t.id);
       const isFinal = t.untilTs > 0 && nextRun(t.schedule, t.tz, at, t.untilTs) === null;
-      this.fire(t, { at: at.toISOString() }, false, isFinal);
-      this.refreshScheduleCards(t.id);
+      if (t.watchUrl) {
+        void this.checkWatch(t.id, { isFinal }).catch(() => {});
+      } else {
+        this.fire(t, { at: at.toISOString() }, false, isFinal);
+        this.refreshScheduleCards(t.id);
+      }
       fired++;
     }
     return fired;
@@ -863,6 +1189,9 @@ export function zonedLocalToEpoch(localIso: string, tz = ""): number {
     h = Number(hS),
     mi = Number(miS),
     sec = Number(sS ?? 0);
+  if (mo < 1 || mo > 12 || d < 1 || d > 31 || h > 23 || mi > 59 || sec > 59) return NaN;
+  const check = new Date(Date.UTC(y, mo - 1, d));
+  if (check.getUTCFullYear() !== y || check.getUTCMonth() !== mo - 1 || check.getUTCDate() !== d) return NaN;
   if (!tz) return new Date(y, mo - 1, d, h, mi, sec, 0).getTime();
   const target = Date.UTC(y, mo - 1, d, h, mi, sec);
   let guess = target;
@@ -884,6 +1213,187 @@ export function parseIsoInZone(iso: string, tz = ""): number {
   return zonedLocalToEpoch(s, tz);
 }
 
+const TZ_ALIASES: Record<string, string> = {
+  utc: "UTC",
+  gmt: "UTC",
+  z: "UTC",
+  est: "America/New_York",
+  edt: "America/New_York",
+  et: "America/New_York",
+  "us/eastern": "America/New_York",
+  cst: "America/Chicago",
+  cdt: "America/Chicago",
+  ct: "America/Chicago",
+  "us/central": "America/Chicago",
+  mst: "America/Denver",
+  mdt: "America/Denver",
+  mt: "America/Denver",
+  "us/mountain": "America/Denver",
+  pst: "America/Los_Angeles",
+  pdt: "America/Los_Angeles",
+  pt: "America/Los_Angeles",
+  "us/pacific": "America/Los_Angeles",
+  bst: "Europe/London",
+  uk: "Europe/London",
+  cet: "Europe/Berlin",
+  cest: "Europe/Berlin",
+};
+
+let tzLowerMap: Map<string, string> | null = null;
+function lookupIanaCaseInsensitive(raw: string): string | undefined {
+  if (!tzLowerMap) {
+    tzLowerMap = new Map();
+    try {
+      for (const z of Intl.supportedValuesOf("timeZone")) tzLowerMap.set(z.toLowerCase(), z);
+    } catch {}
+  }
+  return tzLowerMap.get(raw.toLowerCase());
+}
+
+/** Normalize natural time zone inputs models send into a canonical IANA name (or "" for default). */
+export function normalizeAgentTimeZone(raw: string): string {
+  const s = raw.trim();
+  if (!s) return "";
+  const matched = lookupIanaCaseInsensitive(s);
+  if (matched && isValidTimeZone(matched)) return matched;
+  if (isValidTimeZone(s)) return s;
+  const alias = TZ_ALIASES[s.toLowerCase()];
+  if (alias) return alias;
+  throw new Error(`unknown time zone "${s}". Omit tz to use the requester's time zone, or pass an IANA name like "Europe/Dublin" or "America/New_York".`);
+}
+
+const CRON_MACROS: Record<string, string> = {
+  "@hourly": "0 * * * *",
+  "@daily": "0 0 * * *",
+  "@midnight": "0 0 * * *",
+  "@weekly": "0 0 * * 0",
+  "@monthly": "0 0 1 * *",
+};
+const CRON_MONTHS: Record<string, string> = {
+  jan: "1", january: "1", feb: "2", february: "2", mar: "3", march: "3", apr: "4", april: "4",
+  may: "5", jun: "6", june: "6", jul: "7", july: "7", aug: "8", august: "8",
+  sep: "9", sept: "9", september: "9", oct: "10", october: "10", nov: "11", november: "11", dec: "12", december: "12",
+};
+const CRON_WEEKDAYS: Record<string, string> = {
+  sun: "0", sunday: "0", mon: "1", monday: "1", tue: "2", tues: "2", tuesday: "2",
+  wed: "3", wednesday: "3", thu: "4", thur: "4", thurs: "4", thursday: "4",
+  fri: "5", friday: "5", sat: "6", saturday: "6",
+};
+
+/** Normalize natural cron variants models send (macros, day/month names, 6-field leading 0) to 5 numeric fields. */
+export function normalizeAgentCron(raw: string): string {
+  const s = raw.trim();
+  const macro = CRON_MACROS[s.toLowerCase()];
+  let fields = (macro ?? s).split(/\s+/);
+  // Some models send 6-field Quartz/Spring cron with leading seconds ("0 0 9 * * 1-5").
+  if (fields.length === 6 && fields[0] === "0") fields = fields.slice(1);
+  if (fields.length === 5) {
+    fields[3] = fields[3].replace(/[A-Za-z]+/g, (w) => CRON_MONTHS[w.toLowerCase()] ?? w);
+    fields[4] = fields[4].replace(/[A-Za-z]+/g, (w) => CRON_WEEKDAYS[w.toLowerCase()] ?? w);
+  }
+  const normalized = fields.join(" ");
+  try {
+    parseCron(normalized);
+  } catch (e) {
+    throw new Error(
+      `Invalid cron "${raw}" (${(e as Error).message}). Use 5 fields: "minute hour day month weekday" (e.g. "0 9 * * 1-5" for weekdays at 09:00, "30 8 * * *" for every day at 08:30).`,
+    );
+  }
+  return normalized;
+}
+
+function parseClockTime(raw: string): { hour: number; minute: number; sec: number } | null {
+  const m = /^(\d{1,2})(?::(\d{2})(?::(\d{2}))?)?\s*(am|pm)?$/i.exec(raw.trim());
+  if (!m) return null;
+  let hour = Number(m[1]);
+  const hasMin = m[2] !== undefined;
+  const minute = hasMin ? Number(m[2]) : 0;
+  const sec = m[3] !== undefined ? Number(m[3]) : 0;
+  const mer = m[4]?.toLowerCase();
+  if (!hasMin && !mer) return null; // bare number like "9" alone is ambiguous
+  if (minute > 59 || sec > 59) return null;
+  if (mer) {
+    if (hour < 1 || hour > 12) return null;
+    if (mer === "am") hour = hour === 12 ? 0 : hour;
+    else hour = hour === 12 ? 12 : hour + 12;
+  } else if (hour > 23) {
+    return null;
+  }
+  return { hour, minute, sec };
+}
+
+function addCalendarDays(year: number, month: number, day: number, delta: number): { year: number; month: number; day: number } {
+  const d = new Date(Date.UTC(year, month - 1, day + delta));
+  return { year: d.getUTCFullYear(), month: d.getUTCMonth() + 1, day: d.getUTCDate() };
+}
+
+function formatLocalIso(ts: number, tz = ""): string {
+  const p = zonedParts(new Date(ts), tz);
+  return `${p.year}-${pad2(p.month)}-${pad2(p.day)}T${pad2(p.hour)}:${pad2(p.minute)}:00`;
+}
+
+/**
+ * Parse natural one-off time strings models send into epoch ms in `tz`:
+ * - ISO date-time with or without offset ("2026-12-02T15:30:00", "2026-12-02T15:30:00Z", "2026-12-02 15:30")
+ * - Date + 12h time ("2026-12-02 3:30pm", "2026-12-02 at 9am")
+ * - Relative day + time ("tomorrow 15:30", "tomorrow at 9am", "today 17:00")
+ * - Time of day ("09:00", "15:30", "9am", "3:30 pm") -> next occurrence (today if future, else tomorrow)
+ * - Relative duration ("in 30 minutes", "in 2 hours", "+45m", "+2h")
+ */
+export function parseAgentAt(raw: string, tz = "", refMs = now()): number {
+  const s = raw.trim();
+  if (!s) return NaN;
+
+  // Relative offset: "in 30 minutes", "in 2 hours", "+30m", "+2h", "+1d"
+  const relOff = /^(?:in\s+|\+)(\d+)\s*(m|min|mins|minute|minutes|h|hr|hrs|hour|hours|d|day|days)$/i.exec(s);
+  if (relOff) {
+    const n = Number(relOff[1]);
+    const u = relOff[2].toLowerCase()[0];
+    const mult = u === "m" ? 60_000 : u === "h" ? 3600_000 : 86400_000;
+    return n > 0 ? refMs + n * mult : NaN;
+  }
+
+  // ISO with explicit offset (allow space or T between date and time)
+  if (/^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})$/i.test(s)) {
+    return Date.parse(s.replace(" ", "T"));
+  }
+
+  // Local ISO with T or space, optional seconds & fractional seconds
+  const localIso = /^(\d{4}-\d{2}-\d{2})[T ](\d{2}:\d{2}(?::\d{2})?)(?:\.\d+)?$/.exec(s);
+  if (localIso) {
+    return zonedLocalToEpoch(`${localIso[1]}T${localIso[2]}`, tz);
+  }
+
+  // Date + clock time ("2026-12-02 3:30pm", "2026-12-02 at 9am")
+  const dateClock = /^(\d{4}-\d{2}-\d{2})(?:\s+at\s+|\s+|T)(.+)$/i.exec(s);
+  if (dateClock) {
+    const t = parseClockTime(dateClock[2]);
+    if (t) return zonedLocalToEpoch(`${dateClock[1]}T${pad2(t.hour)}:${pad2(t.minute)}:${pad2(t.sec)}`, tz);
+  }
+
+  // "today ..." / "tomorrow ..."
+  const relDay = /^(today|tomorrow)(?:\s+at\s+|\s+)(.+)$/i.exec(s);
+  if (relDay) {
+    const t = parseClockTime(relDay[2]);
+    if (!t) return NaN;
+    const base = zonedParts(new Date(refMs), tz);
+    const d = addCalendarDays(base.year, base.month, base.day, relDay[1].toLowerCase() === "tomorrow" ? 1 : 0);
+    return zonedLocalToEpoch(`${d.year}-${pad2(d.month)}-${pad2(d.day)}T${pad2(t.hour)}:${pad2(t.minute)}:${pad2(t.sec)}`, tz);
+  }
+
+  // Time only ("09:00", "15:30", "9am", "3:30 pm") -> today if still in future, else tomorrow
+  const clock = parseClockTime(s);
+  if (clock) {
+    const base = zonedParts(new Date(refMs), tz);
+    const todayTs = zonedLocalToEpoch(`${base.year}-${pad2(base.month)}-${pad2(base.day)}T${pad2(clock.hour)}:${pad2(clock.minute)}:${pad2(clock.sec)}`, tz);
+    if (Number.isFinite(todayTs) && todayTs > refMs) return todayTs;
+    const tom = addCalendarDays(base.year, base.month, base.day, 1);
+    return zonedLocalToEpoch(`${tom.year}-${pad2(tom.month)}-${pad2(tom.day)}T${pad2(clock.hour)}:${pad2(clock.minute)}:${pad2(clock.sec)}`, tz);
+  }
+
+  return NaN;
+}
+
 /** Shortest possible gap in minutes between two firings of a cron expression. */
 export function minIntervalMinutes(c: Cron): number {
   const mins = [...c[0]].sort((a, b) => a - b);
@@ -897,8 +1407,9 @@ export function minIntervalMinutes(c: Cron): number {
   return best;
 }
 
-export function describeTriggerSchedule(t: Pick<Trigger, "kind" | "schedule" | "tz" | "runAt">): string {
+export function describeTriggerSchedule(t: Pick<Trigger, "kind" | "schedule" | "tz" | "runAt"> & { watchUrl?: string; watchConfig?: WatchConfig | null }): string {
   if (t.kind !== "schedule") return "";
+  if (t.watchUrl) return WATCH_CHECK_LABEL[t.watchConfig?.every ?? "1h"];
   if (t.runAt > 0) return `Once, ${formatInZone(t.runAt, t.tz)}${t.tz ? `, ${t.tz}` : ", server time"}`;
   return t.schedule ? describeCron(t.schedule, t.tz) : "";
 }
