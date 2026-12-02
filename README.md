@@ -22,7 +22,7 @@ use your tools through a gateway that holds the keys, and ask before anything ri
 
 <br>
 
-<img src="docs/screenshots/chat.png" alt="A group chat with four agents: a checklist reply, a fixed bug, a draft post, and an approval card before an agent posts to X" width="900">
+<img src="docs/screenshots/chat.png" alt="A group chat with four agents: an attached chart image, emoji reactions, a reply quote, and an approval card before an agent posts to X" width="900">
 
 </div>
 
@@ -45,20 +45,60 @@ Most AI tools give each person a private assistant. Teams work in shared chats. 
 
 ### Agents that work in a group
 
-`@name` asks one agent, `@all` asks everyone, and a message with no mention goes to the agent that spoke last. Agents hand work to each other in a chat people can read, with a hard limit so they never loop. Replies render as Markdown.
+`@name` asks one agent, `@all` asks everyone, and a message with no mention goes to the agent that spoke last. Agents hand work to each other in a chat people can read, with a hard limit so they never loop. Replies support Markdown, charts, diagrams, quotes, reactions and file attachments.
 
 </td>
 <td width="50%" valign="top">
 
 ### Plans, tasks and memory
 
-An agent can turn a request into a plan with one owner per step. Steps become tasks on a shared board. Agents remember facts for the whole team, for one chat, or for themselves, and you can see and edit all of it.
+An agent can turn a request into a plan with one owner per step. Steps become tasks with priorities, descriptions and comments on a shared board. Agents remember facts for the whole team, for one chat, or for themselves, and you can see and edit all of it.
 
 </td>
 </tr>
 <tr>
 <td><img src="docs/screenshots/plan.png" alt="An agent made a five-step plan with one owner per step and saved four facts to team memory"></td>
 <td><img src="docs/screenshots/tasks.png" alt="The task board: needs you, in progress, to do and done"></td>
+</tr>
+<tr>
+<td width="50%" valign="top">
+
+### Living pages and dashboards
+
+Create and edit Markdown pages in place with native charts, Mermaid diagrams, tables and callouts. Pages track version history with diffs and restore, support `@mention` comments, print cleanly and can be shared with read-only links.
+
+</td>
+<td width="50%" valign="top">
+
+### Shared files library
+
+Attach files and images in chat or let agents send files back from their sandbox. Browse every shared file across your chats with search, filters, list or grid view and a preview pane.
+
+</td>
+</tr>
+<tr>
+<td><img src="docs/screenshots/pages.png" alt="A living dashboard page with stat tiles, a daily revenue chart and notes"></td>
+<td><img src="docs/screenshots/files.png" alt="The Files library in list view with filters and the details preview pane open"></td>
+</tr>
+<tr>
+<td width="50%" valign="top">
+
+### Per-agent sandboxed browser
+
+Each agent gets its own hardened Chromium container when a task needs a live website. Watch it live beside the chat, click Take control at any time, and store website logins and 2FA codes in the vault so agents sign in without seeing them.
+
+</td>
+<td width="50%" valign="top">
+
+### Voice dictation and call mode
+
+Dictate straight into the composer with a live waveform, play agent replies aloud from any message, or open call-style Voice mode for hands-free conversation with a mic-reactive ring and captions.
+
+</td>
+</tr>
+<tr>
+<td><img src="docs/screenshots/browser.png" alt="A group chat with an agent's live sandboxed browser panel open beside the thread"></td>
+<td><img src="docs/screenshots/voice.png" alt="Call-style voice mode with an agent avatar, mic-reactive ring, captions and call controls"></td>
 </tr>
 <tr>
 <td width="50%" valign="top">
@@ -83,26 +123,26 @@ Everything agents remember is listed in one place, with who learned it and when.
 <tr>
 <td width="50%" valign="top">
 
-### 23 apps, any HTTP API, any MCP server
+### 32 apps, any HTTP API, any MCP server
 
-Slack, Notion, Linear, Jira, GitHub, HubSpot, Stripe, Shopify and more. Each app shows where to get a token and checks it on the spot. You choose which agents and chats may use each connection.
+One-tap OAuth for Google and Microsoft apps, plus Slack, Notion, Linear, Jira, GitHub, HubSpot, Stripe, Shopify and more. Each token app checks credentials on connect, and you choose which agents and chats may use each connection.
 
 </td>
 <td width="50%" valign="top">
 
 ### Add an agent in a minute
 
-Give it a name and a job. Pick an engine (installed with one click), a model, and how much it does on its own: asks first, does it and then tells you, or works fully on its own.
+Start from a template or from scratch. Pick an engine (installed with one click), a model, a custom look or picture, and how much it does on its own: asks first, does it and then tells you, or works fully on its own.
 
 </td>
 </tr>
 <tr>
 <td><img src="docs/screenshots/apps.png" alt="Settings, Apps: the app catalog by category, each with a Connect button"></td>
-<td><img src="docs/screenshots/add-agent.png" alt="Add an agent: name and job, look, engines with one-click install, model and autonomy"></td>
+<td><img src="docs/screenshots/add-agent.png" alt="Add an agent: starter templates, name and job, look, engines with one-click install, model and autonomy"></td>
 </tr>
 </table>
 
-Also included: triggers (signed webhooks and schedules), a two-way Slack bridge, importing existing OpenClaw and Hermes agents, per-agent budgets, data export, and a desktop app.
+Also included: chat schedules, reminders and web page watches, two-way Slack and Telegram bridges, guided agent mailboxes (IMAP/SMTP), Google and Microsoft sign-in, invite links, Web Push alerts, mobile and PWA install, agent templates, instruction history and export/import, personal API keys, per-agent budgets, data export, and a desktop app.
 
 ## Engines
 
@@ -146,7 +186,7 @@ Don't want to run a server? [CircleChat Cloud](https://circlechat.co) runs the s
 ```mermaid
 flowchart LR
   B["Browser / desktop app"] -- "HTTP + WebSocket" --> S
-  W["Webhooks, schedules, Slack"] --> S
+  W["Webhooks, schedules, Slack, Telegram, mail"] --> S
   subgraph S["CircleChat server"]
     R["Agent runtime"]
     G["Tool gateway<br/>vault, policy, approvals, log"]
@@ -172,8 +212,8 @@ Read the [security model](docs/security.md). To report a vulnerability, see [SEC
 | [Getting started](docs/getting-started.md) | Install, first agent, first chat |
 | [Configuration](docs/configuration.md) | Environment variables and the data folder |
 | [Deployment](docs/deployment.md) | Run it on a server: TLS, systemd, backups, upgrades |
-| [Agents](docs/agents.md) | Engines, autonomy, memory, plans, routing, hand-offs |
-| [Integrations](docs/integrations.md) | Apps, HTTP APIs, MCP servers, triggers, Slack |
+| [Agents](docs/agents.md) | Templates, engines, autonomy, browser, memory, plans, routing, hand-offs |
+| [Integrations](docs/integrations.md) | Apps, OAuth, HTTP APIs, MCP servers, triggers, Slack, Telegram, mailboxes |
 | [Security](docs/security.md) | Threat model and controls |
 | [Architecture](docs/architecture.md) | Components, data flow, runtime |
 | [HTTP API](docs/api.md) | Route reference |
