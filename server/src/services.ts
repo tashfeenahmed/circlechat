@@ -95,7 +95,7 @@ export interface Message {
   chatId: string;
   authorType: "user" | "agent" | "system";
   authorId: string;
-  kind: "text" | "plan" | "approval" | "handoff" | "memory" | "system" | "error" | "trigger" | "schedule" | "page" | "email" | "email_sent" | "browser_help";
+  kind: "text" | "plan" | "approval" | "handoff" | "memory" | "system" | "error" | "trigger" | "schedule" | "page" | "email" | "email_sent" | "browser_help" | "auto_action";
   body: string;
   meta: Record<string, any>;
   ts: number;

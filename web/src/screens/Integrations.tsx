@@ -1,9 +1,19 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Integrations (shown in Settings): connected apps, MCP servers, triggers and the tool log.
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { api, type Grant, type TelegramBot, type TelegramLink, type WatchSummary } from "../api.ts";
-import { useBus, useStore } from "../store.tsx";
-import { AgentAv, Empty, Filters, Icon, Modal, Seg, Toggle, Tri, shortWhen, hhmm, dollars, type Decision } from "../ui/ui.tsx";
+import {
+  api,
+  type CatalogStatus,
+  type ComposioCatalogApp,
+  type ComposioCatalogDetail,
+  type ComposioToolMeta,
+  type Grant,
+  type TelegramBot,
+  type TelegramLink,
+  type WatchSummary,
+} from "../api.ts";
+import { useBus, usePhone, useStore } from "../store.tsx";
+import { AgentAv, Empty, Filters, Icon, Modal, Pagination, Seg, Toggle, Tri, shortWhen, hhmm, dollars, type Decision } from "../ui/ui.tsx";
 import { ChatAvatar, MemberChip, argsSummary, chatTitle } from "./Chats.tsx";
 import {
   DAY_OPTIONS,
@@ -151,7 +161,7 @@ function PolicyEditor({ tools, value, onChange }: { tools: [string, string, Deci
 // ================================================================ apps
 interface Connection {
   id: string;
-  app: "github" | "http" | "oauth";
+  app: "github" | "http" | "oauth" | "composio";
   name: string;
   identity: "agent" | "user";
   ownerUserId: string;
@@ -163,7 +173,14 @@ interface Connection {
   policies: Record<string, Decision>;
 }
 
-function AppLogo({ app, preset, size = 40, label = "" }: { app: string; preset?: string; size?: number; label?: string }) {
+function AppLogo({ app, preset, slug: catSlug, size = 40, label = "" }: { app: string; preset?: string; slug?: string; size?: number; label?: string }) {
+  if (app === "composio" && catSlug) {
+    return (
+      <span className="cat-logo" style={{ width: size, height: size }} title={label || undefined}>
+        <img src={`/api/catalog/logo/${encodeURIComponent(catSlug)}`} alt={label} />
+      </span>
+    );
+  }
   const id = preset || (app === "github" ? "github" : "");
   if (id)
     return (
@@ -200,6 +217,7 @@ const CONNECT_ERROR_TEXT: Record<string, string> = {
   cancelled: "Connection was cancelled.",
   state_invalid: "That connection attempt expired. Please try again.",
   provider_disabled: "That OAuth provider is not configured.",
+  not_active: "Sign-in did not finish. Please try connecting again.",
   failed: "Could not finish connecting the app. Please try again.",
 };
 const GITHUB_TILE: CatalogApp = {
@@ -215,9 +233,33 @@ const GITHUB_TILE: CatalogApp = {
   howToUrl: "",
 };
 
+function readCatalogUrlState(): { page: number; q: string; cat: string } {
+  const qs = new URLSearchParams(location.search);
+  const rawPage = Math.floor(Number(qs.get("apps")) || 1);
+  return {
+    page: rawPage >= 1 ? rawPage : 1,
+    q: (qs.get("q") ?? "").trim(),
+    cat: (qs.get("cat") ?? "").trim() || "all",
+  };
+}
+
+function buildCatalogUrl(state: { page: number; q: string; cat: string }, categories: { id: string; label: string }[]): string {
+  const qs = new URLSearchParams();
+  if (state.page > 1) qs.set("apps", String(state.page));
+  if (state.q.trim()) qs.set("q", state.q.trim());
+  if (state.cat && state.cat !== "all") {
+    const matched = categories.find((c) => c.id.toLowerCase() === state.cat.toLowerCase() || c.label.toLowerCase() === state.cat.toLowerCase());
+    qs.set("cat", matched ? matched.label : state.cat);
+  }
+  const s = qs.toString();
+  return s ? `${location.pathname}?${s}` : location.pathname;
+}
+
 export function Apps() {
   const { fail, toast, user, me, isBuilder, isAdmin, go } = useStore();
+  const isPhone = usePhone();
   const gname = useGrantName();
+  const initCat = useMemo(() => readCatalogUrlState(), []);
   const [list, setList] = useState<Connection[]>([]);
   const [connect, setConnect] = useState<false | "github" | "http">(false);
   const [editing, setEditing] = useState<Connection | null>(null);
@@ -228,10 +270,32 @@ export function Apps() {
   const [needsSetup, setNeedsSetup] = useState<CatalogApp | null>(null);
   const [startingApp, setStartingApp] = useState("");
   const [banner, setBanner] = useState<{ ok: boolean; text: string } | null>(null);
+  // Composio catalog state (page, search, category synced with URL ?apps=&q=&cat=)
+  const [catStatus, setCatStatus] = useState<CatalogStatus | null>(null);
+  const [catQuery, setCatQuery] = useState(initCat.q);
+  const [catDebouncedQ, setCatDebouncedQ] = useState(initCat.q);
+  const [catCategory, setCatCategory] = useState(initCat.cat);
+  const [catPage, setCatPage] = useState(initCat.page);
+  const [catPageCount, setCatPageCount] = useState(0);
+  const [catCategories, setCatCategories] = useState<{ id: string; label: string }[]>([]);
+  const [catApps, setCatApps] = useState<ComposioCatalogApp[]>([]);
+  const [catLoading, setCatLoading] = useState(false);
+  const [catErr, setCatErr] = useState("");
+  const [catRefreshing, setCatRefreshing] = useState(false);
+  const [catPanel, setCatPanel] = useState<{ kind: "app"; slug: string; summary?: ComposioCatalogApp; forceNew?: boolean } | { kind: "conn"; connId: string } | null>(null);
+  const moreAppsSectionRef = useRef<HTMLElement | null>(null);
+  const moreAppsHeadingRef = useRef<HTMLHeadingElement | null>(null);
+  const catPageSize = isPhone ? 12 : 24;
+  const skipSearchResetRef = useRef(true);
+
   useEffect(() => {
     api
       .get("/api/apps/catalog")
       .then((r) => setCatalog(r.apps))
+      .catch(() => {});
+    api
+      .get<CatalogStatus>("/api/catalog/status")
+      .then((s) => setCatStatus(s))
       .catch(() => {});
   }, []);
   const load = useCallback(
@@ -247,8 +311,9 @@ export function Apps() {
   }, [load]);
   useEffect(() => {
     const qs = new URLSearchParams(location.search);
-    const errCode = qs.get("oauth_error");
+    const errCode = qs.get("oauth_error") || qs.get("catalog_error");
     const connectedId = qs.get("connected");
+    const catConnectedId = qs.get("catalog_connected");
     const reconnected = qs.get("reconnected") === "1";
     if (errCode) {
       setBanner({ ok: false, text: CONNECT_ERROR_TEXT[errCode] ?? CONNECT_ERROR_TEXT.failed });
@@ -256,8 +321,139 @@ export function Apps() {
     } else if (connectedId) {
       setBanner({ ok: true, text: reconnected ? "App reconnected. Tokens are refreshing normally again." : "App connected. Choose who can use it with Access." });
       history.replaceState(null, "", location.pathname);
+    } else if (catConnectedId) {
+      setBanner({ ok: true, text: reconnected ? "App reconnected." : "App connected. Choose who can use it and which tools are on." });
+      setCatPanel({ kind: "conn", connId: catConnectedId });
+      history.replaceState(null, "", location.pathname);
     }
   }, []);
+
+  // Sync URL back/forward navigation (?apps=&q=&cat=)
+  useEffect(() => {
+    const onPop = () => {
+      const st = readCatalogUrlState();
+      skipSearchResetRef.current = true;
+      setCatQuery(st.q);
+      setCatDebouncedQ(st.q);
+      setCatCategory(st.cat);
+      setCatPage(st.page);
+    };
+    window.addEventListener("popstate", onPop);
+    return () => window.removeEventListener("popstate", onPop);
+  }, []);
+
+  // Debounce catalog search query and reset to page 1 when the user types
+  useEffect(() => {
+    const nextQ = catQuery.trim();
+    const t = window.setTimeout(() => {
+      if (skipSearchResetRef.current) {
+        skipSearchResetRef.current = false;
+        setCatDebouncedQ(nextQ);
+        return;
+      }
+      if (nextQ !== catDebouncedQ) {
+        setCatDebouncedQ(nextQ);
+        setCatPage(1);
+        const targetUrl = buildCatalogUrl({ page: 1, q: nextQ, cat: catCategory }, catCategories);
+        if (targetUrl !== location.pathname + location.search) history.replaceState(null, "", targetUrl);
+      }
+    }, 200);
+    return () => clearTimeout(t);
+  }, [catQuery, catDebouncedQ, catCategory, catCategories]);
+
+  const fetchCatalogPage = useCallback(
+    async (opts: { q: string; category: string; page: number; pageSize: number }) => {
+      if (!catStatus?.configured) return;
+      setCatLoading(true);
+      setCatErr("");
+      try {
+        const qs = new URLSearchParams();
+        if (opts.q) qs.set("q", opts.q);
+        if (opts.category && opts.category !== "all") qs.set("category", opts.category);
+        qs.set("page", String(opts.page));
+        qs.set("pageSize", String(opts.pageSize));
+        const r = await api.get<{
+          configured: boolean;
+          syncing: boolean;
+          apps: ComposioCatalogApp[];
+          page: number;
+          pageCount: number;
+          categories: { id: string; label: string }[];
+        }>(`/api/catalog?${qs.toString()}`);
+        setCatApps(r.apps);
+        setCatPageCount(r.pageCount);
+        if (r.page !== opts.page) setCatPage(r.page);
+        if (r.categories.length) {
+          setCatCategories(r.categories);
+          if (opts.category && opts.category !== "all") {
+            const matched = r.categories.find(
+              (c) => c.id.toLowerCase() === opts.category.toLowerCase() || c.label.toLowerCase() === opts.category.toLowerCase(),
+            );
+            if (matched && matched.id !== opts.category) setCatCategory(matched.id);
+          }
+        }
+      } catch {
+        setCatErr("Could not load the app catalog. Try refreshing.");
+      } finally {
+        setCatLoading(false);
+      }
+    },
+    [catStatus?.configured],
+  );
+
+  useEffect(() => {
+    if (!catStatus?.configured) return;
+    void fetchCatalogPage({ q: catDebouncedQ, category: catCategory, page: catPage, pageSize: catPageSize });
+  }, [catStatus?.configured, catDebouncedQ, catCategory, catPage, catPageSize, fetchCatalogPage]);
+
+  const selectCategory = (nextCat: string) => {
+    setCatCategory(nextCat);
+    setCatPage(1);
+    const targetUrl = buildCatalogUrl({ page: 1, q: catDebouncedQ, cat: nextCat }, catCategories);
+    if (targetUrl !== location.pathname + location.search) history.pushState(null, "", targetUrl);
+  };
+
+  const changeCatalogPage = (nextPage: number) => {
+    setCatPage(nextPage);
+    const targetUrl = buildCatalogUrl({ page: nextPage, q: catDebouncedQ, cat: catCategory }, catCategories);
+    if (targetUrl !== location.pathname + location.search) history.pushState(null, "", targetUrl);
+    moreAppsSectionRef.current?.scrollIntoView({ block: "start" });
+    moreAppsHeadingRef.current?.focus({ preventScroll: true });
+  };
+
+  const refreshCatalog = async () => {
+    setCatRefreshing(true);
+    setCatErr("");
+    try {
+      const r = await api.post<{ ok: boolean; status: CatalogStatus }>("/api/catalog/refresh");
+      setCatStatus(r.status);
+      await fetchCatalogPage({ q: catDebouncedQ, category: catCategory, page: catPage, pageSize: catPageSize });
+      toast("App catalog refreshed");
+    } catch (e) {
+      fail(e);
+    } finally {
+      setCatRefreshing(false);
+    }
+  };
+
+  const totalEnabledCatalogTools = useMemo(
+    () =>
+      list
+        .filter((c) => c.app === "composio" && c.status === "ok")
+        .reduce((sum, c) => sum + (Array.isArray(c.config?.enabledTools) ? c.config.enabledTools.length : 0), 0),
+    [list],
+  );
+
+  const composioConnBySlug = useMemo(() => {
+    const map = new Map<string, Connection>();
+    for (const c of list) {
+      if (c.app === "composio" && c.config?.slug && !map.has(c.config.slug)) {
+        map.set(c.config.slug, c);
+      }
+    }
+    return map;
+  }, [list]);
+
   const test = async (c: Connection) => {
     try {
       const r = await api.post(`/api/connections/${c.id}/test`);
@@ -268,11 +464,12 @@ export function Apps() {
     }
   };
   const remove = async (c: Connection) => {
-    const verb = c.app === "oauth" ? "Disconnect" : "Remove";
+    const verb = c.app === "oauth" || c.app === "composio" ? "Disconnect" : "Remove";
     if (!confirm(`${verb} ${c.name}? Agents lose access right away.`)) return;
     try {
       await api.del(`/api/connections/${c.id}`);
-      toast(c.app === "oauth" ? "Disconnected" : "Removed");
+      toast(c.app === "oauth" || c.app === "composio" ? "Disconnected" : "Removed");
+      if (catPanel?.kind === "conn" && catPanel.connId === c.id) setCatPanel(null);
       load();
     } catch (e) {
       fail(e);
@@ -283,6 +480,27 @@ export function Apps() {
     try {
       const r = await api.post<{ url: string }>("/api/connections/oauth/start", { app: appId, ...(reconnectId ? { reconnectId } : {}) });
       location.href = r.url;
+    } catch (e) {
+      fail(e);
+      setStartingApp("");
+    }
+  };
+  const reconnectComposio = async (c: Connection) => {
+    const appSlug = String(c.config?.slug ?? "");
+    if (!appSlug) return;
+    setStartingApp(c.id);
+    try {
+      const r = await api.post<{ mode: string; url?: string; connection?: Connection }>("/api/catalog/connect", {
+        slug: appSlug,
+        reconnectId: c.id,
+      });
+      if (r.mode === "redirect" && r.url) {
+        location.href = r.url;
+        return;
+      }
+      toast(`${c.name} reconnected`);
+      load();
+      setStartingApp("");
     } catch (e) {
       fail(e);
       setStartingApp("");
@@ -323,10 +541,11 @@ export function Apps() {
       <div className="col" style={{ gap: 10 }}>
         {list.map((c) => {
           const tr = tests[c.id];
-          const pol = connTools(c, catalog);
+          const isOAuth = c.app === "oauth";
+          const isComposio = c.app === "composio";
+          const pol = isComposio ? [] : connTools(c, catalog);
           const asks = pol.filter(([t, , d]) => (c.policies[t] ?? d) === "ask").length;
           const blocks = pol.filter(([t, , d]) => (c.policies[t] ?? d) === "block").length;
-          const isOAuth = c.app === "oauth";
           const needsReauth = c.status === "needs_reconnect";
           const scopesText = isOAuth ? formatScopes(c.config.scopeSummary) : "";
           const subtitle =
@@ -334,15 +553,18 @@ export function Apps() {
               ? `GitHub${c.config.repos?.length ? ` · ${c.config.repos.join(", ")}` : ""}`
               : isOAuth
                 ? c.config.accountEmail || (c.config.provider === "microsoft" ? "Microsoft account" : "Google account")
-                : c.config.preset
-                  ? new URL(c.config.baseUrl).host
-                  : c.config.baseUrl;
+                : isComposio
+                  ? c.config.accountLabel || "Connected account"
+                  : c.config.preset
+                    ? new URL(c.config.baseUrl).host
+                    : c.config.baseUrl;
           return (
             <div key={c.id} className={"appcard" + (needsReauth ? " needs-reconnect" : "")}>
-              <AppLogo app={c.app} preset={c.config.preset} />
+              <AppLogo app={c.app} preset={c.config.preset} slug={isComposio ? c.config.slug : undefined} label={c.name} />
               <div className="grow" style={{ minWidth: 0 }}>
                 <div className="row" style={{ gap: 8, flexWrap: "wrap" }}>
                   <b>{c.name}</b>
+                  {isComposio && <span className="cat-via">via Composio</span>}
                   <span className="small muted">{subtitle}</span>
                   {needsReauth && (
                     <span className="status blocked">
@@ -356,42 +578,50 @@ export function Apps() {
                   as <b>{c.identity === "user" ? (c.ownerUserId === me.id ? "you" : (user(c.ownerUserId)?.name ?? "a person")) : "agents"}</b>
                   {c.identity === "user" ? " · only on their own requests" : ""} · {grantSummary(c.grants, gname)}
                 </div>
-                <div className="badges">
-                  <span className="rb r">Read</span>
-                  {asks > 0 && <span className="rb w">{asks} ask first</span>}
-                  {blocks > 0 && <span className="rb x">{blocks} blocked</span>}
-                  {!c.hasSecret && <span className="rb w">No token</span>}
-                </div>
+                {!isComposio && (
+                  <div className="badges">
+                    <span className="rb r">Read</span>
+                    {asks > 0 && <span className="rb w">{asks} ask first</span>}
+                    {blocks > 0 && <span className="rb x">{blocks} blocked</span>}
+                    {!c.hasSecret && <span className="rb w">No token</span>}
+                  </div>
+                )}
                 {tr && <div className={tr.ok ? "ok-msg" : "err-msg"} style={{ marginTop: 6 }}>{tr.detail}</div>}
               </div>
               <div className="row" style={{ gap: 6, flexWrap: "wrap" }}>
-                {isOAuth && needsReauth ? (
+                {(isOAuth || isComposio) && needsReauth ? (
                   isBuilder && (
                     <button
+                      type="button"
                       className="btn sm primary"
                       disabled={startingApp === c.id}
-                      onClick={() => startOAuth(c.config.preset, c.id)}
+                      onClick={() => (isComposio ? reconnectComposio(c) : startOAuth(c.config.preset, c.id))}
                     >
                       {startingApp === c.id ? "Opening…" : "Reconnect"}
                     </button>
                   )
                 ) : (
-                  <button className="btn sm" onClick={() => test(c)}>
+                  <button type="button" className="btn sm" onClick={() => test(c)}>
                     Test
                   </button>
                 )}
-                {isBuilder && (
-                  <button className="btn sm" onClick={() => setEditing(c)}>
-                    Access
-                  </button>
-                )}
                 {isBuilder &&
-                  (isOAuth ? (
-                    <button className="btn sm ghost danger" onClick={() => remove(c)}>
+                  (isComposio ? (
+                    <button type="button" className="btn sm" onClick={() => setCatPanel({ kind: "conn", connId: c.id })}>
+                      Manage
+                    </button>
+                  ) : (
+                    <button type="button" className="btn sm" onClick={() => setEditing(c)}>
+                      Access
+                    </button>
+                  ))}
+                {isBuilder &&
+                  (isOAuth || isComposio ? (
+                    <button type="button" className="btn sm ghost danger" onClick={() => remove(c)}>
                       Disconnect
                     </button>
                   ) : (
-                    <button className="btn sm icon ghost" aria-label="Remove" title="Remove" onClick={() => remove(c)}>
+                    <button type="button" className="btn sm icon ghost" aria-label="Remove" title="Remove" onClick={() => remove(c)}>
                       <Icon n="trash" size="sm" />
                     </button>
                   ))}
@@ -431,7 +661,7 @@ export function Apps() {
                       </span>
                     ) : (
                       isBuilder && (
-                        <button className="btn xs" disabled={startingApp === a.id} onClick={() => onConnectTile(a)}>
+                        <button type="button" className="btn xs" disabled={startingApp === a.id} onClick={() => onConnectTile(a)}>
                           {startingApp === a.id ? "Opening…" : "Connect"}
                         </button>
                       )
@@ -443,6 +673,231 @@ export function Apps() {
           </div>
         );
       })}
+
+      <section ref={moreAppsSectionRef} className="cat-section" aria-label="More apps">
+        <div className="cat-head">
+          <h3 ref={moreAppsHeadingRef} tabIndex={-1} className="sect">More apps</h3>
+          {catStatus?.configured && (
+            <div className="cat-head-actions">
+              <input
+                className="cat-search"
+                type="search"
+                value={catQuery}
+                onChange={(e) => setCatQuery(e.target.value)}
+                placeholder="Search more apps"
+                aria-label="Search more apps"
+              />
+              {isBuilder && (
+                <button type="button" className="btn sm" disabled={catRefreshing} onClick={refreshCatalog}>
+                  <Icon n="refresh" size="sm" />
+                  {catRefreshing ? "Refreshing…" : "Refresh"}
+                </button>
+              )}
+              {isAdmin && (
+                <button type="button" className="btn sm ghost" onClick={() => go("/settings/catalog")}>
+                  Key settings
+                </button>
+              )}
+            </div>
+          )}
+        </div>
+
+        {catStatus && !catStatus.configured ? (
+          <div className="cat-empty-card">
+            <span className="cat-empty-ic">
+              <Icon n="grid" />
+            </span>
+            <div className="grow" style={{ minWidth: 200 }}>
+              <b>Add a Composio key to open about 2,000 more apps</b>
+              <p>
+                {isAdmin
+                  ? "Add one project key so builders can connect apps with managed sign-in. Built-in apps above keep working either way."
+                  : "Ask an admin to add a Composio API key in Settings. Built-in apps above keep working either way."}
+              </p>
+            </div>
+            {isAdmin ? (
+              <button type="button" className="btn sm primary" onClick={() => go("/settings/catalog")}>
+                Add key
+              </button>
+            ) : (
+              <span className="small muted" style={{ fontWeight: 600 }}>
+                Ask an admin
+              </span>
+            )}
+          </div>
+        ) : catStatus?.configured ? (
+          <>
+            {catCategories.length > 0 && (
+              <div className="cat-chips" role="tablist" aria-label="App categories">
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={catCategory === "all"}
+                  className={"cat-chip" + (catCategory === "all" ? " on" : "")}
+                  onClick={() => selectCategory("all")}
+                >
+                  All
+                </button>
+                {catCategories.map((cat) => (
+                  <button
+                    key={cat.id}
+                    type="button"
+                    role="tab"
+                    aria-selected={catCategory.toLowerCase() === cat.id.toLowerCase() || catCategory.toLowerCase() === cat.label.toLowerCase()}
+                    className={"cat-chip" + (catCategory.toLowerCase() === cat.id.toLowerCase() || catCategory.toLowerCase() === cat.label.toLowerCase() ? " on" : "")}
+                    onClick={() => selectCategory(cat.id)}
+                  >
+                    {cat.label}
+                  </button>
+                ))}
+              </div>
+            )}
+
+            {catErr && (
+              <div className="cat-empty-card">
+                <span className="cat-empty-ic">
+                  <Icon n="alert" />
+                </span>
+                <div className="grow">
+                  <b>Catalog unavailable</b>
+                  <p>{catErr}</p>
+                </div>
+                {isBuilder && (
+                  <button type="button" className="btn sm" onClick={refreshCatalog}>
+                    Try again
+                  </button>
+                )}
+              </div>
+            )}
+
+            {!catErr && catLoading && catApps.length === 0 && (
+              <div className="cat-empty-card">
+                <div className="grow">
+                  <b>Loading apps…</b>
+                  <p>Fetching the catalog from your workspace cache.</p>
+                </div>
+              </div>
+            )}
+
+            {!catErr && !catLoading && catApps.length === 0 && (
+              <div className="cat-empty-card">
+                <span className="cat-empty-ic">
+                  <Icon n="search" />
+                </span>
+                <div className="grow">
+                  <b>{catStatus.syncing ? "Syncing the app catalog…" : "No apps found"}</b>
+                  <p>
+                    {catStatus.syncing
+                      ? "Apps will appear here in a moment."
+                      : catDebouncedQ || catCategory !== "all"
+                        ? "No apps match that search. Try a different word or switch back to All."
+                        : "Press Refresh to load apps from Composio."}
+                  </p>
+                </div>
+                {(catDebouncedQ || catCategory !== "all") && (
+                  <button
+                    type="button"
+                    className="btn sm"
+                    onClick={() => {
+                      setCatQuery("");
+                      setCatDebouncedQ("");
+                      setCatCategory("all");
+                      setCatPage(1);
+                      const targetUrl = buildCatalogUrl({ page: 1, q: "", cat: "all" }, catCategories);
+                      if (targetUrl !== location.pathname + location.search) history.pushState(null, "", targetUrl);
+                    }}
+                  >
+                    Clear search
+                  </button>
+                )}
+              </div>
+            )}
+
+            {catApps.length > 0 && (
+              <div className="cat-grid">
+                {catApps.map((a) => {
+                  const conn = composioConnBySlug.get(a.slug);
+                  return (
+                    <div key={a.slug} className="cat-card">
+                      <button
+                        type="button"
+                        className="cat-card-main"
+                        onClick={() =>
+                          conn
+                            ? setCatPanel({ kind: "conn", connId: conn.id })
+                            : setCatPanel({ kind: "app", slug: a.slug, summary: a })
+                        }
+                      >
+                        <AppLogo app="composio" slug={a.slug} size={40} label={a.name} />
+                        <span className="cat-card-body">
+                          <span className="cat-card-title" title={a.name}>{a.name}</span>
+                          {a.description && <span className="cat-card-desc" title={a.description}>{a.description}</span>}
+                          <span className="cat-via">via Composio</span>
+                        </span>
+                      </button>
+                      {conn ? (
+                        <button
+                          type="button"
+                          className="cat-connected-pill"
+                          onClick={() => setCatPanel({ kind: "conn", connId: conn.id })}
+                          aria-label={`Manage ${a.name}`}
+                        >
+                          <span className="cat-connected-tag">
+                            <Icon n="check" size="sm" />
+                            Connected
+                          </span>
+                          {conn.config?.accountLabel && <span className="cat-connected-acct">{conn.config.accountLabel}</span>}
+                        </button>
+                      ) : (
+                        isBuilder && (
+                          <button
+                            type="button"
+                            className="btn xs"
+                            onClick={() => setCatPanel({ kind: "app", slug: a.slug, summary: a })}
+                          >
+                            Connect
+                          </button>
+                        )
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+
+            <Pagination
+              page={catPage}
+              pageCount={catPageCount}
+              onChange={changeCatalogPage}
+              label="More apps pages"
+              compact={isPhone}
+              disabled={catLoading}
+            />
+          </>
+        ) : null}
+      </section>
+
+      {catPanel && (
+        <CatalogDetailPanel
+          panel={catPanel}
+          connections={list}
+          totalEnabledCatalogTools={totalEnabledCatalogTools}
+          toolCap={catStatus?.enabledToolCap ?? 80}
+          isBuilder={isBuilder}
+          onClose={() => setCatPanel(null)}
+          onChanged={() => {
+            load();
+          }}
+          onConnected={(conn) => {
+            load();
+            setCatPanel({ kind: "conn", connId: conn.id });
+          }}
+          onStartAnother={(slug, summary) => setCatPanel({ kind: "app", slug, summary, forceNew: true })}
+          onDisconnect={remove}
+          onReconnect={reconnectComposio}
+        />
+      )}
+
       {needsSetup && (
         <OAuthSetupModal
           app={needsSetup}
@@ -486,6 +941,481 @@ export function Apps() {
           }}
         />
       )}
+    </div>
+  );
+}
+
+function CatalogDetailPanel({
+  panel,
+  connections,
+  totalEnabledCatalogTools,
+  toolCap,
+  isBuilder,
+  onClose,
+  onChanged,
+  onConnected,
+  onStartAnother,
+  onDisconnect,
+  onReconnect,
+}: {
+  panel: { kind: "app"; slug: string; summary?: ComposioCatalogApp; forceNew?: boolean } | { kind: "conn"; connId: string };
+  connections: Connection[];
+  totalEnabledCatalogTools: number;
+  toolCap: number;
+  isBuilder: boolean;
+  onClose: () => void;
+  onChanged: () => void;
+  onConnected: (c: Connection) => void;
+  onStartAnother: (slug: string, summary?: ComposioCatalogApp) => void;
+  onDisconnect: (c: Connection) => void;
+  onReconnect: (c: Connection) => void;
+}) {
+  const { fail, toast } = useStore();
+  const isPhone = usePhone();
+  const conn = panel.kind === "conn" ? connections.find((c) => c.id === panel.connId) ?? null : null;
+  const appSlug = panel.kind === "conn" ? String(conn?.config?.slug ?? "") : panel.slug;
+
+  const [detail, setDetail] = useState<ComposioCatalogDetail | null>(null);
+  const [loadingDetail, setLoadingDetail] = useState(false);
+  const [identity, setIdentity] = useState<"agent" | "user">("agent");
+  const [fields, setFields] = useState<Record<string, string>>({});
+  const [busy, setBusy] = useState(false);
+  const [err, setErr] = useState("");
+
+  // Connected view state
+  const [toolSearch, setToolSearch] = useState("");
+  const [toolPage, setToolPage] = useState(1);
+  const [grants, setGrants] = useState<Grant[]>(conn?.grants ?? []);
+  const [enabledTools, setEnabledTools] = useState<string[]>(Array.isArray(conn?.config?.enabledTools) ? conn.config.enabledTools : []);
+  const [policies, setPolicies] = useState<Record<string, Decision>>(conn?.policies ?? {});
+  const [refreshingTools, setRefreshingTools] = useState(false);
+  const toolsHeadRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") onClose();
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [onClose]);
+
+  useEffect(() => {
+    if (conn) {
+      setGrants(conn.grants);
+      setEnabledTools(Array.isArray(conn.config?.enabledTools) ? conn.config.enabledTools : []);
+      setPolicies(conn.policies);
+    }
+  }, [conn]);
+
+  useEffect(() => {
+    if (!appSlug || panel.kind === "conn") return;
+    let alive = true;
+    setLoadingDetail(true);
+    setErr("");
+    setFields({});
+    api
+      .get<{ app: ComposioCatalogDetail }>(`/api/catalog/apps/${encodeURIComponent(appSlug)}`)
+      .then((r) => {
+        if (!alive) return;
+        setDetail(r.app);
+        const defaults: Record<string, string> = {};
+        for (const f of r.app.fields) {
+          if (f.defaultValue) defaults[f.name] = f.defaultValue;
+        }
+        setFields(defaults);
+      })
+      .catch((e) => {
+        if (alive) setErr(e instanceof Error ? e.message : "Could not load app details.");
+      })
+      .finally(() => {
+        if (alive) setLoadingDetail(false);
+      });
+    return () => {
+      alive = false;
+    };
+  }, [appSlug, panel.kind]);
+
+  const doConnect = async () => {
+    if (!appSlug) return;
+    setBusy(true);
+    setErr("");
+    try {
+      const r = await api.post<{ mode: "connected" | "redirect"; url?: string; connection?: Connection }>("/api/catalog/connect", {
+        slug: appSlug,
+        identity,
+        ...(detail?.authMode === "api_key" ? { fields } : {}),
+      });
+      if (r.mode === "redirect" && r.url) {
+        location.href = r.url;
+        return;
+      }
+      if (r.connection) {
+        toast(`${r.connection.name} connected. Choose who can use it.`);
+        onConnected(r.connection);
+      }
+    } catch (e) {
+      setErr(e instanceof Error ? e.message : String(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const updateGrants = async (next: Grant[]) => {
+    if (!conn) return;
+    const prev = grants;
+    setGrants(next);
+    try {
+      await api.put(`/api/connections/${conn.id}/grants`, { grants: next });
+      onChanged();
+    } catch (e) {
+      setGrants(prev);
+      fail(e);
+    }
+  };
+
+  const toggleTool = async (toolName: string, on: boolean) => {
+    if (!conn) return;
+    const prev = enabledTools;
+    const next = on ? (prev.includes(toolName) ? prev : [...prev, toolName]) : prev.filter((x) => x !== toolName);
+    setEnabledTools(next);
+    try {
+      await api.put(`/api/connections/${conn.id}/tools`, { enabledTools: next });
+      onChanged();
+    } catch (e) {
+      setEnabledTools(prev);
+      fail(e);
+    }
+  };
+
+  const updatePolicy = async (toolName: string, decision: Decision) => {
+    if (!conn) return;
+    const prev = policies;
+    const next = { ...policies, [toolName]: decision };
+    setPolicies(next);
+    try {
+      await api.put(`/api/connections/${conn.id}/policies`, { policies: { [toolName]: decision } });
+      onChanged();
+    } catch (e) {
+      setPolicies(prev);
+      fail(e);
+    }
+  };
+
+  const refreshTools = async () => {
+    if (!conn) return;
+    setRefreshingTools(true);
+    try {
+      const r = await api.post<{ connection: Connection }>(`/api/connections/${conn.id}/refresh-tools`);
+      setEnabledTools(Array.isArray(r.connection.config?.enabledTools) ? r.connection.config.enabledTools : []);
+      toast("Tools refreshed");
+      onChanged();
+    } catch (e) {
+      fail(e);
+    } finally {
+      setRefreshingTools(false);
+    }
+  };
+
+  const allTools: ComposioToolMeta[] = useMemo(() => {
+    const raw: ComposioToolMeta[] = Array.isArray(conn?.config?.tools) ? conn.config.tools : [];
+    const enabledSet = new Set(enabledTools);
+    const q = toolSearch.trim().toLowerCase();
+    return [...raw]
+      .filter((t) => !q || `${t.name} ${t.toolName} ${t.description}`.toLowerCase().includes(q))
+      .sort((a, b) => {
+        const ea = enabledSet.has(a.toolName) ? 0 : 1;
+        const eb = enabledSet.has(b.toolName) ? 0 : 1;
+        if (ea !== eb) return ea - eb;
+        if (a.important !== b.important) return a.important ? -1 : 1;
+        return a.name.localeCompare(b.name);
+      });
+  }, [conn, enabledTools, toolSearch]);
+
+  const TOOLS_PAGE_SIZE = 30;
+  const toolPageCount = Math.ceil(allTools.length / TOOLS_PAGE_SIZE);
+  const safeToolPage = toolPageCount <= 1 ? 1 : Math.min(toolPageCount, Math.max(1, toolPage));
+  const pagedTools =
+    allTools.length > TOOLS_PAGE_SIZE
+      ? allTools.slice((safeToolPage - 1) * TOOLS_PAGE_SIZE, safeToolPage * TOOLS_PAGE_SIZE)
+      : allTools;
+
+  useEffect(() => {
+    setToolPage(1);
+  }, [toolSearch, conn?.id]);
+
+  const changeToolPage = (next: number) => {
+    setToolPage(next);
+    toolsHeadRef.current?.scrollIntoView({ block: "start" });
+    toolsHeadRef.current?.focus({ preventScroll: true });
+  };
+
+  const title = conn ? conn.name : detail?.name || (panel.kind === "app" ? panel.summary?.name : "") || appSlug;
+  const description = conn ? "" : detail?.description || (panel.kind === "app" ? panel.summary?.description : "") || "";
+  const apiFieldsReady = !detail || detail.authMode !== "api_key" || detail.fields.every((f) => !f.required || (fields[f.name] ?? "").trim().length > 0);
+  const needsReauth = conn?.status === "needs_reconnect";
+
+  const identityOption = (val: "agent" | "user", label: string, sub: string) => {
+    const on = identity === val;
+    return (
+      <button
+        type="button"
+        className="row"
+        style={{
+          width: "100%",
+          textAlign: "left",
+          padding: "10px 14px",
+          borderRadius: 14,
+          background: on ? "var(--accent-soft)" : "var(--bg)",
+        }}
+        onClick={() => setIdentity(val)}
+      >
+        <span className={"radio" + (on ? " on" : "")} />
+        <span className="grow">
+          <b style={{ display: "block", fontSize: 14 }}>{label}</b>
+          <span className="small muted">{sub}</span>
+        </span>
+      </button>
+    );
+  };
+
+  return (
+    <div className="cat-backdrop" onMouseDown={(e) => e.target === e.currentTarget && onClose()}>
+      <div className="cat-panel" role="dialog" aria-modal="true" aria-label={title}>
+        <div className="cat-sheet-grab" aria-hidden="true" />
+        <div className="cat-panel-h">
+          <AppLogo app="composio" slug={appSlug} size={42} label={title} />
+          <div className="grow" style={{ minWidth: 0 }}>
+            <b className="cat-panel-title">{title}</b>
+            <div className="row" style={{ gap: 8, flexWrap: "wrap" }}>
+              <span className="cat-via">via Composio</span>
+              {conn && (
+                <span className="small muted ellip">{conn.config?.accountLabel || "Connected account"}</span>
+              )}
+            </div>
+          </div>
+          <button type="button" className="btn icon ghost" aria-label="Close" onClick={onClose}>
+            <Icon n="x" />
+          </button>
+        </div>
+
+        <div className="cat-panel-b">
+          {conn ? (
+            <>
+              <div className="row" style={{ gap: 10, flexWrap: "wrap" }}>
+                <span className={`status ${needsReauth ? "blocked" : "done"}`}>
+                  <Icon n={needsReauth ? "alert" : "check"} />
+                  {needsReauth ? "Needs reconnecting" : "Connected"}
+                </span>
+                <span className="small muted">
+                  Acting as <b>{conn.identity === "user" ? "you" : "agents"}</b>
+                </span>
+                {needsReauth && isBuilder && (
+                  <button type="button" className="btn sm primary" style={{ marginLeft: "auto" }} onClick={() => onReconnect(conn)}>
+                    Reconnect
+                  </button>
+                )}
+              </div>
+
+              {totalEnabledCatalogTools > toolCap && (
+                <div className="cat-warn-card">
+                  Agents load up to {toolCap} catalog tools directly. Extra enabled tools stay available through <code>app_tool_search</code>.
+                </div>
+              )}
+
+              <div>
+                <label className="label">Who can use it</label>
+                {conn.identity === "user" && (
+                  <div className="small muted" style={{ marginBottom: 8 }}>
+                    Acts as you, so it only runs on your own requests.
+                  </div>
+                )}
+                <GrantsEditor value={grants} onChange={updateGrants} />
+              </div>
+
+              <div>
+                <div ref={toolsHeadRef} tabIndex={-1} className="cat-tools-head">
+                  <label className="label" style={{ margin: 0 }}>
+                    Tools
+                  </label>
+                  <button
+                    type="button"
+                    className="btn xs ghost"
+                    style={{ marginLeft: "auto" }}
+                    disabled={refreshingTools}
+                    onClick={refreshTools}
+                  >
+                    <Icon n="refresh" size="sm" />
+                    {refreshingTools ? "Refreshing…" : "Refresh"}
+                  </button>
+                </div>
+                <input
+                  className="input sm"
+                  type="search"
+                  value={toolSearch}
+                  onChange={(e) => setToolSearch(e.target.value)}
+                  placeholder="Search tools"
+                  aria-label="Search tools"
+                  style={{ marginBottom: 10 }}
+                />
+                <div className="small muted" style={{ marginBottom: 10 }}>
+                  Switched-on tools load directly for granted agents. Other tools can still be found with <code>app_tool_search</code>.
+                </div>
+                {allTools.length === 0 ? (
+                  <div className="cat-info-card">No matching tools.</div>
+                ) : (
+                  <>
+                    <div className="cat-tools-list">
+                      {pagedTools.map((t) => {
+                      const isOn = enabledTools.includes(t.toolName);
+                      const defDecision: Decision = t.category === "read" ? "allow" : "ask";
+                      const curDecision = policies[t.toolName] ?? defDecision;
+                      return (
+                        <div key={t.toolName} className="cat-tool-row">
+                          <div className="cat-tool-top">
+                            <div className="cat-tool-meta">
+                              <div className="cat-tool-name">
+                                <span>{t.name}</span>
+                                <span className={`rb ${t.category === "read" ? "r" : "w"}`}>
+                                  {t.category === "read" ? "Read" : "Write"}
+                                </span>
+                              </div>
+                              <div>
+                                <code className="tool" style={{ fontSize: 11.5 }}>
+                                  {t.toolName}
+                                </code>
+                              </div>
+                              {t.description && <div className="cat-tool-desc">{t.description}</div>}
+                            </div>
+                            <Toggle
+                              on={isOn}
+                              disabled={!isBuilder}
+                              onChange={(v) => void toggleTool(t.toolName, v)}
+                              label={`Enable ${t.name}`}
+                            />
+                          </div>
+                          {isOn && isBuilder && (
+                            <div className="cat-tool-bottom">
+                              <span className="small muted">Rule</span>
+                              <Tri value={curDecision} onChange={(d) => void updatePolicy(t.toolName, d)} />
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })}
+                    </div>
+                    {toolPageCount > 1 && (
+                      <Pagination
+                        page={safeToolPage}
+                        pageCount={toolPageCount}
+                        onChange={changeToolPage}
+                        label="Tools pages"
+                        compact={isPhone}
+                      />
+                    )}
+                  </>
+                )}
+              </div>
+            </>
+          ) : (
+            <>
+              {description && <p className="cat-panel-desc">{description}</p>}
+
+              {loadingDetail ? (
+                <div className="cat-info-card">Loading sign-in options…</div>
+              ) : (
+                <>
+                  {detail?.authSummary && <div className="cat-info-card">{detail.authSummary}</div>}
+
+                  {isBuilder ? (
+                    <>
+                      <div>
+                        <label className="label">Agents act as</label>
+                        <div className="col" style={{ gap: 8 }}>
+                          {identityOption("agent", "Shared team account", "Any granted agent can use this connection.")}
+                          {identityOption("user", "You", "Only runs when you ask an agent yourself.")}
+                        </div>
+                      </div>
+
+                      {detail?.authMode === "api_key" && detail.fields.length > 0 && (
+                        <div className="col" style={{ gap: 12 }}>
+                          {detail.fields.map((f) => (
+                            <div key={f.name}>
+                              <label className="label" htmlFor={`cat-field-${f.name}`}>
+                                {f.label}
+                                {!f.required && <span className="muted"> (optional)</span>}
+                              </label>
+                              <input
+                                id={`cat-field-${f.name}`}
+                                className={"input sm" + (f.secret ? " mono" : "")}
+                                type={f.secret ? "password" : "text"}
+                                value={fields[f.name] ?? ""}
+                                onChange={(e) => setFields((cur) => ({ ...cur, [f.name]: e.target.value }))}
+                                autoComplete="off"
+                                onKeyDown={(e) => e.key === "Enter" && apiFieldsReady && !busy && void doConnect()}
+                              />
+                              {f.description && <div className="hint">{f.description}</div>}
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                    </>
+                  ) : (
+                    <div className="cat-info-card">Only builders and admins can connect apps.</div>
+                  )}
+                </>
+              )}
+
+              {err && <div className="err-msg">{err}</div>}
+            </>
+          )}
+        </div>
+
+        <div className="cat-panel-f">
+          {conn ? (
+            <>
+              {isBuilder && (
+                <button type="button" className="btn sm ghost danger" onClick={() => onDisconnect(conn)}>
+                  Disconnect
+                </button>
+              )}
+              {isBuilder && !conn.config?.noAuth && (
+                <button
+                  type="button"
+                  className="btn sm"
+                  style={{ marginLeft: "auto" }}
+                  onClick={() => onStartAnother(appSlug)}
+                >
+                  Add account
+                </button>
+              )}
+              <button
+                type="button"
+                className="btn sm primary"
+                style={isBuilder && !conn.config?.noAuth ? undefined : { marginLeft: "auto" }}
+                onClick={onClose}
+              >
+                Done
+              </button>
+            </>
+          ) : (
+            <>
+              <button type="button" className="btn ghost" style={{ marginLeft: "auto" }} onClick={onClose}>
+                Cancel
+              </button>
+              {isBuilder && (
+                <button
+                  type="button"
+                  className="btn primary"
+                  disabled={busy || loadingDetail || !apiFieldsReady || detail?.authMode === "unsupported"}
+                  onClick={() => void doConnect()}
+                >
+                  {busy ? "Connecting…" : "Connect"}
+                </button>
+              )}
+            </>
+          )}
+        </div>
+      </div>
     </div>
   );
 }
@@ -817,10 +1747,16 @@ const mcpToolKey = (s: McpServer, t: string) => `${s.name}__${t}`.replace(/[^A-Z
 
 export function McpServers({ id }: { id?: string }) {
   const { fail, go, toast, isBuilder } = useStore();
+  const isPhone = usePhone();
   const gname = useGrantName();
   const [list, setList] = useState<McpServer[]>([]);
   const [adding, setAdding] = useState(false);
   const [grants, setGrants] = useState<Grant[] | null>(null);
+  const [toolPage, setToolPage] = useState(1);
+  const mcpToolsHeadRef = useRef<HTMLDivElement | null>(null);
+  useEffect(() => {
+    setToolPage(1);
+  }, [id]);
   const load = useCallback(
     () =>
       api
@@ -986,22 +1922,45 @@ export function McpServers({ id }: { id?: string }) {
           ))}
         </div>
       )}
-      <div className="sect">Tools · new ones are off until reviewed</div>
-      <div className="group">
-        {s.tools.length === 0 && <div className="it small muted">No tools found. Try Refresh tools.</div>}
-        {s.tools.map((t) => {
-          const d = s.policies[mcpToolKey(s, t.name)] ?? "off";
-          return (
-            <div key={t.name} className="it" style={{ padding: "10px 14px", background: d === "off" ? "#FFFBF0" : undefined }}>
-              <code className="tool">{t.name}</code>
-              <span className="small muted grow" style={{ overflow: "hidden", textOverflow: "ellipsis" }}>
-                {t.description}
-              </span>
-              <Tri value={d} withOff onChange={(v) => isBuilder && setPolicy(t.name, v)} />
+      <div ref={mcpToolsHeadRef} tabIndex={-1} className="sect">Tools · new ones are off until reviewed</div>
+      {(() => {
+        const pageSize = 30;
+        const pageCount = Math.ceil(s.tools.length / pageSize);
+        const cur = pageCount <= 1 ? 1 : Math.min(pageCount, Math.max(1, toolPage));
+        const visible = s.tools.length > pageSize ? s.tools.slice((cur - 1) * pageSize, cur * pageSize) : s.tools;
+        return (
+          <>
+            <div className="group">
+              {s.tools.length === 0 && <div className="it small muted">No tools found. Try Refresh tools.</div>}
+              {visible.map((t) => {
+                const d = s.policies[mcpToolKey(s, t.name)] ?? "off";
+                return (
+                  <div key={t.name} className="it" style={{ padding: "10px 14px", background: d === "off" ? "#FFFBF0" : undefined }}>
+                    <code className="tool">{t.name}</code>
+                    <span className="small muted grow" style={{ overflow: "hidden", textOverflow: "ellipsis" }}>
+                      {t.description}
+                    </span>
+                    <Tri value={d} withOff onChange={(v) => isBuilder && setPolicy(t.name, v)} />
+                  </div>
+                );
+              })}
             </div>
-          );
-        })}
-      </div>
+            {pageCount > 1 && (
+              <Pagination
+                page={cur}
+                pageCount={pageCount}
+                compact={isPhone}
+                label="MCP tools pages"
+                onChange={(n) => {
+                  setToolPage(n);
+                  mcpToolsHeadRef.current?.scrollIntoView({ block: "start" });
+                  mcpToolsHeadRef.current?.focus({ preventScroll: true });
+                }}
+              />
+            )}
+          </>
+        );
+      })()}
       <div className="sect">Who can use it</div>
       <div className="group" style={{ padding: 16 }}>
         <GrantsEditor value={grants ?? s.grants} onChange={setGrants} />
@@ -2082,15 +3041,23 @@ interface Call {
   status: string;
   result: string;
   costMicros: number;
+  requestId?: string;
   ts: number;
 }
 export function ToolLog() {
   const { agents, agent, fail } = useStore();
+  const isPhone = usePhone();
   const [calls, setCalls] = useState<Call[]>([]);
   const [only, setOnly] = useState<"" | "approval" | "failed">("");
   const [who, setWho] = useState("");
+  const [logPage, setLogPage] = useState(1);
   const [verify, setVerify] = useState<{ ok: boolean; [k: string]: any } | null>(null);
   const [open, setOpen] = useState<Call | null>(null);
+  const logHeadRef = useRef<HTMLHeadingElement | null>(null);
+  const LOG_PAGE_SIZE = 30;
+  useEffect(() => {
+    setLogPage(1);
+  }, [who, only]);
   const load = useCallback(() => {
     const q = new URLSearchParams();
     if (who) q.set("agent", who);
@@ -2113,10 +3080,13 @@ export function ToolLog() {
     const cls = /blocked|denied|expired/.test(c.approval) ? "blocked" : /waiting/.test(c.approval) ? "waiting" : "idle";
     return <span className={`status ${cls}`}>{cap(c.approval)}</span>;
   };
+  const logPageCount = Math.ceil(calls.length / LOG_PAGE_SIZE);
+  const safeLogPage = logPageCount <= 1 ? 1 : Math.min(logPageCount, Math.max(1, logPage));
+  const pagedCalls = calls.length > LOG_PAGE_SIZE ? calls.slice((safeLogPage - 1) * LOG_PAGE_SIZE, safeLogPage * LOG_PAGE_SIZE) : calls;
   return (
     <div style={{ padding: "26px 28px" }}>
       <div className="row">
-        <h2 className="h2">Tool log</h2>
+        <h2 ref={logHeadRef} tabIndex={-1} className="h2">Tool log</h2>
         {verify &&
           (verify.ok ? (
             <span className="status done" style={{ marginLeft: 10 }} title={`${verify.count ?? ""} entries checked`}>
@@ -2170,7 +3140,7 @@ export function ToolLog() {
             </tr>
           </thead>
           <tbody>
-            {calls.map((c) => {
+            {pagedCalls.map((c) => {
               const a = agent(c.agentId);
               return (
                 <tr key={c.id} className="click" onClick={() => setOpen(c)}>
@@ -2195,8 +3165,26 @@ export function ToolLog() {
           </tbody>
         </table>
       )}
+      {logPageCount > 1 && (
+        <Pagination
+          page={safeLogPage}
+          pageCount={logPageCount}
+          compact={isPhone}
+          label="Tool log pages"
+          onChange={(n) => {
+            setLogPage(n);
+            logHeadRef.current?.scrollIntoView({ block: "start" });
+            logHeadRef.current?.focus({ preventScroll: true });
+          }}
+        />
+      )}
       {open && (
         <Modal title={open.tool} sub={`${agent(open.agentId)?.name ?? "agent"} · ${new Date(open.ts).toLocaleString()}`} onClose={() => setOpen(null)}>
+          {open.requestId && (
+            <div className="small muted" style={{ marginBottom: 12 }}>
+              Composio request ID: <code className="tool">{open.requestId}</code>
+            </div>
+          )}
           <label className="label">Arguments</label>
           <pre className="json">{JSON.stringify(open.args, null, 2)}</pre>
           <label className="label" style={{ marginTop: 14 }}>

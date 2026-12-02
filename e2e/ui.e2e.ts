@@ -1453,8 +1453,8 @@ test("voice dictation shows in-place waveform row, inserts on Done, discards on 
     await p.waitForSelector(".composer .field.is-recording .voice-wave-canvas");
     await waitText(p, /CircleChat never receives or stores audio/, "first-time browser speech notice");
     assert.equal(await p.$(".voice-bar"), null, "no extra voice-bar row");
-    assert.equal(await p.$('button[aria-label="Attach files"]'), null, "attach hidden while recording");
-    assert.equal(await p.$('button[aria-label="Mention an agent"]'), null, "mention hidden while recording");
+    assert.equal(await p.$('button[aria-label="Add to message"]'), null, "plus button hidden while recording");
+    assert.equal(await p.$('button[aria-label="Mention an agent"]'), null, "separate mention button removed");
     assert.equal(await p.$('button[aria-label="Dictate"]'), null, "mic hidden while recording");
     const recHeight = await p.$eval(".composer .field", (el) => el.getBoundingClientRect().height);
     assert.ok(Math.abs(recHeight - idleHeight) <= 1, `composer height unchanged (${idleHeight} vs ${recHeight})`);
@@ -2776,5 +2776,321 @@ test("cross-branch: voice mode, call bar, floating pill, waveform and 390px head
     await p.close();
     await phonePage?.close();
     await h.app.browser.stop(pip.id);
+  }
+});
+
+test("app catalog UI: no-key panel, save key, search catalog, connect no-auth app, switch tool on, see in Connected", async () => {
+  const { createServer } = await import("node:http");
+  const validKey = "ak_e2e_composio_key_12345";
+  const fakeTools = Array.from({ length: 24 }, (_, i) => ({
+    slug: i === 22 ? "HACKERNEWS_GET_UPDATES" : `HACKERNEWS_GET_STORY_${i + 1}`,
+    name: i === 22 ? "Get live updates" : `Get story ${i + 1}`,
+    description: i === 22 ? "Read latest Hacker News item and profile updates" : `Fetch story details #${i + 1}`,
+    tags: i < 20 ? ["important", "readOnlyHint"] : ["readOnlyHint"],
+    no_auth: true,
+    is_deprecated: false,
+    input_parameters: { type: "object", properties: { limit: { type: "number" } } },
+  }));
+  let baseUrl = "";
+  const fakeServer = createServer((req, res) => {
+    const u = new URL(req.url!, "http://127.0.0.1");
+    if (u.pathname.startsWith("/logos/")) {
+      const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="40" height="40"><rect width="40" height="40" rx="10" fill="#FF6600"/><text x="20" y="26" text-anchor="middle" fill="#fff" font-size="18" font-family="sans-serif">Y</text></svg>`;
+      res.writeHead(200, { "content-type": "image/svg+xml" }).end(svg);
+      return;
+    }
+    if (req.headers["x-api-key"] !== validKey) {
+      res.writeHead(401, { "content-type": "application/json" }).end(JSON.stringify({ error: { message: "Invalid API key" } }));
+      return;
+    }
+    if (u.pathname === "/api/v3.1/toolkits") {
+      const extraApps = Array.from({ length: 58 }, (_, i) => ({
+        slug: `extra_app_${i + 1}`,
+        name: `Extra App ${i + 1}`,
+        auth_schemes: ["OAUTH2"],
+        composio_managed_auth_schemes: ["OAUTH2"],
+        no_auth: false,
+        meta: {
+          description: `Workflow helper app ${i + 1}`,
+          logo: `${baseUrl}/logos/pipedrive`,
+          tools_count: 8,
+          triggers_count: 0,
+          categories: [{ id: i % 2 === 0 ? "analytics" : "productivity", name: i % 2 === 0 ? "analytics" : "productivity" }],
+        },
+      }));
+      const items = [
+        {
+          slug: "hackernews",
+          name: "Hacker News",
+          auth_schemes: ["NO_AUTH"],
+          composio_managed_auth_schemes: [],
+          no_auth: true,
+          meta: { description: "Read top stories and discussions from Hacker News", logo: `${baseUrl}/logos/hackernews`, tools_count: fakeTools.length, triggers_count: 0, categories: [{ id: "news", name: "news" }] },
+        },
+        {
+          slug: "pipedrive",
+          name: "Pipedrive",
+          auth_schemes: ["OAUTH2"],
+          composio_managed_auth_schemes: ["OAUTH2"],
+          no_auth: false,
+          meta: { description: "Sales CRM pipeline and deal tracking", logo: `${baseUrl}/logos/pipedrive`, tools_count: 10, triggers_count: 0, categories: [{ id: "crm", name: "crm" }] },
+        },
+        ...extraApps,
+      ];
+      res.writeHead(200, { "content-type": "application/json" }).end(
+        JSON.stringify({
+          project_name: "Lumen E2E",
+          total_items: items.length,
+          next_cursor: null,
+          items,
+        }),
+      );
+      return;
+    }
+    if (u.pathname === "/api/v3.1/toolkits/hackernews") {
+      res.writeHead(200, { "content-type": "application/json" }).end(
+        JSON.stringify({
+          slug: "hackernews",
+          name: "Hacker News",
+          auth_schemes: ["NO_AUTH"],
+          composio_managed_auth_schemes: [],
+          no_auth: true,
+          meta: { description: "Read top stories and discussions from Hacker News", logo: `${baseUrl}/logos/hackernews`, categories: [{ id: "news", name: "news" }] },
+        }),
+      );
+      return;
+    }
+    if (u.pathname === "/api/v3.1/tools") {
+      res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ items: fakeTools, total_items: fakeTools.length, next_cursor: null }));
+      return;
+    }
+    res.writeHead(404).end();
+  });
+  await new Promise<void>((r) => fakeServer.listen(0, "127.0.0.1", r));
+  const port = (fakeServer.address() as any).port;
+  baseUrl = `http://127.0.0.1:${port}`;
+
+  const ch = await startApp({ composioBaseUrl: `${baseUrl}/api/v3.1`, composioLogoHost: `127.0.0.1:${port}`, composioRetryBaseMs: 10 });
+  const ctx = await browser.createBrowserContext();
+  const p = await ctx.newPage();
+  await p.setViewport({ width: 1440, height: 960 });
+  try {
+    const c = new Client(ch.url);
+    assert.equal((await c.post("/api/setup", { workspace: "Lumen", name: "Maya", email: "maya@lumen.test", password: "correct horse battery" })).status, 200);
+    await p.setCookie({ name: "cc_session", value: c.cookie.split("=")[1], url: ch.url });
+
+    // 1. No key set: calm "Add a Composio key" panel in Settings > Apps
+    await p.goto(`${ch.url}/settings/apps`, { waitUntil: "networkidle0" });
+    await waitText(p, /Add a Composio key to open about 2,000 more apps/, "no-key panel");
+    const [addKeyBtn] = await p.$$("xpath/.//button[normalize-space(.)='Add key']");
+    assert.ok(addKeyBtn, "Add key button for admin");
+    await addKeyBtn.click();
+
+    // 2. Settings > App catalog: paste key, save, see project name & counters
+    await waitText(p, /Composio project API key/, "catalog key screen");
+    await p.type("#composio-api-key", validKey);
+    const [saveBtn] = await p.$$("xpath/.//button[normalize-space(.)='Save key']");
+    await saveBtn.click();
+    await waitText(p, /Lumen E2E[\s\S]*Key is set/, "saved key status");
+    assert.ok(!(await p.content()).includes(validKey), "API key must never appear in DOM");
+
+    // 3. Back to Apps: verify desktop pagination (24/page, URL ?apps=2, reload keeps page, focus moves to heading)
+    await p.goto(`${ch.url}/settings/apps`, { waitUntil: "networkidle0" });
+    await p.waitForSelector('nav[aria-label="More apps pages"]', { timeout: 10_000 });
+    const page1Cards = await p.$$("section[aria-label='More apps'] .cat-card");
+    assert.equal(page1Cards.length, 24, "24 apps per page on desktop");
+    const page2Btn = await p.waitForSelector('nav[aria-label="More apps pages"] button[aria-label="Page 2"]');
+    await page2Btn!.click();
+    await waitFor(async () => p.url().includes("apps=2"), "URL updates to ?apps=2");
+    await waitFor(
+      async () =>
+        p.evaluate(() => {
+          const cur = document.querySelector('nav[aria-label="More apps pages"] button[aria-current="page"]');
+          return cur?.textContent?.trim() === "2" && document.activeElement?.textContent?.trim() === "More apps";
+        }),
+      "page 2 active and More apps heading focused",
+    );
+    await p.reload({ waitUntil: "networkidle0" });
+    await p.waitForSelector('nav[aria-label="More apps pages"] button[aria-current="page"]', { timeout: 10_000 });
+    assert.equal(
+      await p.evaluate(() => document.querySelector('nav[aria-label="More apps pages"] button[aria-current="page"]')?.textContent?.trim()),
+      "2",
+      "reload preserves ?apps=2",
+    );
+
+    // Search the catalog (resets to page 1), open Hacker News, connect it (no-auth), switch an off tool ON
+    const searchInput = await p.waitForSelector('input[aria-label="Search more apps"]', { timeout: 10_000 });
+    await searchInput!.type("hacker");
+    await waitText(p, /Hacker News[\s\S]*via Composio/, "search result card");
+    await waitFor(async () => !p.url().includes("apps=2") && p.url().includes("q=hacker"), "search resets page and syncs q to URL");
+    assert.ok(!(await text(p)).includes("24 tools"), "tool count must not appear on catalog card");
+
+    const [hnBtn] = await p.$$("xpath/.//section[@aria-label='More apps']//button[contains(., 'Hacker News')]");
+    assert.ok(hnBtn, "Hacker News card");
+    await hnBtn.click();
+    await waitText(p, /Ready right away with no sign-in required/, "app detail panel before connecting");
+
+    const [connectBtn] = await p.$$("xpath/.//div[@role='dialog']//button[normalize-space(.)='Connect']");
+    await connectBtn.click();
+    await waitText(p, /Who can use it[\s\S]*Tools/, "connected app detail panel");
+
+    // Search for the off tool ("Get live updates") and switch it ON
+    const toolSearch = await p.waitForSelector('input[aria-label="Search tools"]', { timeout: 5000 });
+    await toolSearch!.type("live updates");
+    const toggleBtn = await p.waitForSelector('button[aria-label="Enable Get live updates"]', { timeout: 5000 });
+    const beforePressed = await p.evaluate((el) => el.getAttribute("aria-pressed"), toggleBtn);
+    assert.equal(beforePressed, "false", "tool starts switched off");
+    await toggleBtn!.click();
+    await waitFor(
+      async () => (await p.evaluate((el) => el.getAttribute("aria-pressed"), toggleBtn)) === "true",
+      "tool toggle switched on",
+    );
+
+    // Close panel with Escape and see Hacker News in Connected list at the top
+    await p.keyboard.press("Escape");
+    await waitFor(async () => !(await p.$(".cat-panel")), "panel closes on Escape", 5000);
+    await waitText(p, /Connected[\s\S]*Hacker News[\s\S]*via Composio/, "connected catalog app at top");
+
+    // 4. Phone compact pagination: 12 apps per page and "1 of 5" compact control with 44px targets
+    await p.setViewport({ width: 390, height: 844, isMobile: true, hasTouch: true });
+    await p.goto(`${ch.url}/settings/apps`, { waitUntil: "networkidle0" });
+    await p.waitForSelector('nav[aria-label="More apps pages"].compact', { timeout: 10_000 });
+    const phoneCards = await p.$$("section[aria-label='More apps'] .cat-card");
+    assert.equal(phoneCards.length, 12, "12 apps per page on phone");
+    const phoneTargetH = await p.evaluate(() => {
+      const btn = document.querySelector('nav[aria-label="More apps pages"] button[aria-label="Next page"]');
+      return btn ? Math.round(btn.getBoundingClientRect().height) : 0;
+    });
+    assert.ok(phoneTargetH >= 44, `phone pagination button height >= 44px (got ${phoneTargetH})`);
+
+    // No em dashes or en dashes in UI
+    const html = await p.content();
+    assert.ok(!html.includes("—"), "no em dashes in catalog UI");
+    assert.ok(!html.includes("–"), "no en dashes in catalog UI");
+  } finally {
+    await ctx.close();
+    await ch.close();
+    await new Promise<void>((r) => {
+      fakeServer.closeAllConnections?.();
+      fakeServer.close(() => r());
+    });
+  }
+});
+
+test("agent Approvals UI: Work on its own confirmation, guard rails, always-ask settings, Stop asking on card, and auto-action chat note", async () => {
+  const pip = (await api.get("/api/agents")).json.agents.find((a: any) => a.handle === "pip");
+  const dm = (await api.get("/api/chats")).json.chats.find((c: any) => c.kind === "dm" && c.members.some((m: any) => m.id === pip.id));
+  assert.ok(pip && dm, "Pip and DM exist");
+
+  // 1. Settings -> Approvals shows workspace switch + 6 preset always-ask rules, add & remove a custom rule
+  await page.goto(`${h.url}/settings/approvals`, { waitUntil: "networkidle0" });
+  await waitText(page, /Agents may work without approvals[\s\S]*email_send[\s\S]*browser_fill_login[\s\S]*destructive[\s\S]*payment/, "approvals settings presets");
+  const toolInput = await page.waitForSelector('input[aria-label="Tool name"]');
+  await toolInput!.type("demo_custom_write");
+  const [addBtn] = await page.$$("xpath/.//button[normalize-space(.)='Add']");
+  await addBtn.click();
+  await waitText(page, /demo_custom_write/, "custom always-ask rule added");
+  const rmBtn = await page.waitForSelector('button[aria-label="Remove demo_custom_write"]');
+  await rmBtn!.click();
+  await waitFor(async () => !(await text(page)).includes("demo_custom_write"), "custom rule removed");
+
+  // 2. Agent profile -> Approvals -> switch to Work on its own with confirmation -> badge appears
+  await page.goto(`${h.url}/agents/${pip.id}`, { waitUntil: "networkidle0" });
+  await waitText(page, /Approvals[\s\S]*Ask first[\s\S]*Work on its own[\s\S]*Still protected in Work on its own/, "agent approvals control");
+  const [autoRadio] = await page.$$("xpath/.//button[@role='radio' and contains(., 'Work on its own')]");
+  await autoRadio.click();
+  await waitText(page, /Let Pip work on its own\?/, "confirmation dialog opens");
+  const [confirmBtn] = await page.$$("xpath/.//div[contains(@class,'modal')]//button[normalize-space(.)='Work on its own']");
+  await confirmBtn.click();
+  await waitFor(async () => !(await page.$(".modal")), "confirmation modal closes");
+  await waitText(page, /Works on its own/, "profile header badge visible");
+
+  // 3. Seed an auto_action note in chat -> renders one-line note with Details and Ask first again
+  const { id } = await import("../server/src/crypto.ts");
+  h.app.db
+    .prepare("INSERT INTO messages(id, chat_id, author_type, author_id, kind, body, meta, ts) VALUES(?,?,?,?,?,?,?,?)")
+    .run(
+      id("m_"),
+      dm.id,
+      "system",
+      "",
+      "auto_action",
+      "Pip ran pipedrive_create_deal without asking",
+      JSON.stringify({ agentId: pip.id, agentName: pip.name, tool: "pipedrive_create_deal", args: { title: "Acme" }, status: "ok", result: "Created deal #42" }),
+      Date.now() + 50,
+    );
+  await page.goto(`${h.url}/chats/${dm.id}`, { waitUntil: "networkidle0" });
+  await waitText(page, /Pip ran pipedrive_create_deal without asking/, "auto-action one-line note");
+  const [askAgainBtn] = await page.$$("xpath/.//div[contains(@class,'auto-note')]//button[normalize-space(.)='Ask first again']");
+  assert.ok(askAgainBtn, "Ask first again button for builder");
+  await askAgainBtn.click();
+  await waitFor(async () => (await api.get(`/api/agents/${pip.id}`)).json.agent.autonomy === "act", "reverted to ask first");
+});
+
+test("composer + menu: popover on desktop, keyboard nav, Mention someone at cursor, phone bottom sheet, 360px fit", async () => {
+  const chats = (await api.get("/api/chats")).json.chats;
+  const grp = chats.find((c: any) => c.kind === "group") ?? chats[0];
+  await page.setViewport({ width: 1280, height: 860 });
+  await page.goto(`${h.url}/chats/${grp.id}`, { waitUntil: "networkidle0" });
+
+  // Single "+" button on left, no separate "@" button on right
+  const plusBtn = await page.waitForSelector('button[aria-label="Add to message"]');
+  assert.ok(plusBtn, "+ button present");
+  assert.equal(await page.$('button[aria-label="Attach files"]'), null, "old paperclip button removed");
+  assert.equal(await page.$('button[aria-label="Mention an agent"]'), null, "old @ button removed");
+  const deskBox = await page.evaluate((el) => {
+    const r = el.getBoundingClientRect();
+    return { width: r.width, height: r.height };
+  }, plusBtn!);
+  assert.ok(deskBox.width >= 40 && deskBox.height >= 40, `40px target on desktop (${deskBox.width}x${deskBox.height})`);
+
+  // Type a draft, open "+", verify rotated state + popover above composer + keyboard ArrowDown/Escape
+  const ta = (await page.waitForSelector('textarea[aria-label="Message"]'))!;
+  await ta.type("Check this");
+  await plusBtn!.click();
+  await page.waitForSelector('.plus-popover[role="menu"]');
+  assert.equal(await page.evaluate((el) => el.classList.contains("open"), plusBtn!), true, "+ rotates to x when open");
+
+  // Verify popover sits above the textarea (never covers text being typed)
+  const overlaps = await page.evaluate(() => {
+    const pop = document.querySelector(".plus-popover")?.getBoundingClientRect();
+    const box = document.querySelector('textarea[aria-label="Message"]')?.getBoundingClientRect();
+    if (!pop || !box) return true;
+    return pop.bottom > box.top;
+  });
+  assert.equal(overlaps, false, "menu does not cover the text being typed");
+
+  // ArrowDown moves from Attach a file -> Mention someone; Enter triggers Mention someone and inserts "@"
+  await page.keyboard.press("ArrowDown");
+  const focusedLabel = await page.evaluate(() => document.activeElement?.textContent?.trim() ?? "");
+  assert.equal(focusedLabel, "Mention someone", "ArrowDown focuses Mention someone");
+  await page.keyboard.press("Enter");
+  await page.waitForSelector(".mention-pop", { timeout: 3000 });
+  const afterMention = await page.$eval('textarea[aria-label="Message"]', (el) => (el as HTMLTextAreaElement).value);
+  assert.equal(afterMention, "Check this @", "Mention someone inserts @ at cursor");
+  await page.keyboard.press("Escape");
+
+  // Clear draft and test phone bottom sheet at 360px wide
+  await page.$eval('textarea[aria-label="Message"]', (el) => {
+    (el as HTMLTextAreaElement).value = "";
+  });
+  const phoneP = await browser.newPage();
+  try {
+    await phoneP.setViewport({ width: 360, height: 800, isMobile: true, hasTouch: true });
+    await phoneP.goto(`${h.url}/chats/${grp.id}`, { waitUntil: "networkidle0" });
+    const pPlus = await phoneP.waitForSelector('button[aria-label="Add to message"]');
+    const pBox = await phoneP.evaluate((el) => {
+      const r = el.getBoundingClientRect();
+      return { width: r.width, height: r.height };
+    }, pPlus!);
+    assert.ok(pBox.width >= 44 && pBox.height >= 44, `phone + target >= 44px (${pBox.width}x${pBox.height})`);
+    const noOverflow = await phoneP.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth + 1);
+    assert.equal(noOverflow, true, "no horizontal overflow at 360px");
+    await pPlus!.click();
+    await phoneP.waitForSelector('.plus-sheet[role="menu"]');
+    await phoneP.keyboard.press("Escape");
+    await waitFor(async () => !(await phoneP.$(".plus-sheet")), "phone bottom sheet closes on Escape");
+  } finally {
+    await phoneP.close();
   }
 });

@@ -38,23 +38,23 @@ Changing the engine, model or sandbox restarts the agent on its next message.
 
 ## Autonomy
 
-Autonomy sets what an agent may do inside its sandbox without asking. You set it when you add the agent and can change it on its profile.
+Approvals sets whether an agent stops for approval cards or works on its own. Builders and above can change it under **Approvals** on the agent's profile.
 
-| Level | In the app | Inside the sandbox |
+| Level | In the app | Behaviour |
 |---|---|---|
-| `ask` | Asks first | Every edit, command or other change asks a person first. |
-| `act` (default) | Does it, then tells me | Edits, commands, moves and other actions run without asking when the agent has a Docker sandbox. Deletes still ask. With the `local` sandbox everything that changes something asks. |
-| `auto` | Fully on its own | Never asks inside the sandbox. |
+| `act` (default) | Ask first | Tools whose rule is Ask stop and show an approval card. Edits and commands inside a Docker sandbox run freely. |
+| `ask` | Ask first (with sandbox checks) | Also asks before edits, commands and schedule changes inside its own sandbox. |
+| `auto` | Work on its own | Runs Ask-rule tools and sandbox actions without stopping, posting a one-line note in chat with **Details** and **Ask first again**. |
 
-How it works: the engine sends an ACP permission request for each tool call that needs one. Reads, searches, fetches and thinking are always allowed. For the rest, CircleChat applies the agent's autonomy level. When it needs a person, it posts an approval card in the chat and in **Needs you**, with three answers:
+Guard rails that stay in force in **Work on its own**:
 
-- **Approve once**
-- **Always for this agent**: the engine is told to allow this kind of call from now on.
-- **Deny**
+- A tool whose rule is **Block** is never run.
+- High-risk actions matching the admin's **Always ask** list in **Settings, Approvals** (`email_send`, `browser_fill_login`, `browser_fill_code`, `browser_upload`, destructive/delete tools, and payments/refunds/transfers by default) still show an approval card for every agent.
+- Spending limits, rate limits, off-until-granted, per-chat grants and the hash-chained tool log stay unchanged.
+- Switching an agent to **Work on its own** requires confirmation and writes an audit entry (`agent.approvals`) to the tool log and agent activity. Admins can disable **Agents may work without approvals** workspace-wide in **Settings, Approvals**.
+- From any pending approval card, builders can click **Stop asking for `<agent>`** to approve that request and switch the agent to **Work on its own** after confirmation.
 
-No answer within 24 hours counts as no. Every decision, including automatic ones, is written to the [tool log](integrations.md#tool-log) as `sandbox.<kind>`.
-
-Autonomy does not change the rules for connected apps and MCP servers. Those calls always go through the gateway and follow their own Allow, Ask or Block rule. See [Integrations](integrations.md#policies-allow-ask-block).
+Agents in **Work on its own** display a **Works on its own** mark on their profile header and chat status chips. Every decision, including automatic ones, is written to the [tool log](integrations.md#tool-log).
 
 ## Sandboxes
 
@@ -103,6 +103,8 @@ The gateway gives every agent these CircleChat tools. They are always allowed.
 | `page_get` | Read a page's body, metadata and comments (in chats the agent belongs to, plus workspace-scoped pages). |
 | `page_list` | List active pages visible to the agent, with optional search `query`. |
 | `page_comment` | Add a comment to a page the agent can see. |
+| `app_tool_search` | Search enabled tools across Composio catalog apps granted to this agent in this chat (`{ query, app? }`). |
+| `app_tool_run` | Run a granted Composio catalog tool found via `app_tool_search` under the same grants, Allow/Ask/Block rules and approval cards. |
 
 Schedule write tools (`schedule_create`, `schedule_update`, `schedule_delete`) follow the agent's autonomy level: **Ask** when autonomy is `ask` (posting an approval card first), and **Allow** for `act` and `auto`. `schedule_list` is always allowed. Guard rails limit agents to 20 active agent-made schedules per chat and 100 per workspace, a minimum 5-minute repeat interval, one-off reminders within 1 year, names up to 80 characters and prompts up to 4,000 characters. Agents can only edit or delete schedules they created in the current chat.
 

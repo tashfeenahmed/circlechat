@@ -29,6 +29,7 @@ The server reads these in `server/src/index.ts`. The operator commands in `serve
 | `CIRCLECHAT_SMTP_URL` | none | Outgoing SMTP fallback URL (`smtp://` or `smtps://`) when email settings are not saved in Settings, Email. |
 | `CIRCLECHAT_MAIL_FROM` | none | Default sender address for `CIRCLECHAT_SMTP_URL`, for example `CircleChat <noreply@example.com>`. |
 | `CIRCLECHAT_PUBLIC_URL` | none | Public base URL (for example `https://chat.example.com`) used when the Telegram bridge links back to CircleChat cards and `public_url` is not saved in workspace settings. |
+| `CIRCLECHAT_COMPOSIO_KEY` | none | Fallback Composio API key for the extended app catalog when no key is saved in **Settings, App catalog**. |
 
 Other variables used only by tools and tests:
 
@@ -59,6 +60,7 @@ These are stored in the `settings` table and changed in the web app.
 | Per-agent budget | Agent profile, Spending | none | A monthly cap for one agent. |
 | Sandbox memory | Settings API (`sandboxMemory`) | `2g` | Memory limit for each agent container, such as `2g` or `512m`. An engine with a higher minimum (OpenClaw needs `4g`) always gets at least that. |
 | OAuth providers | Settings, Sign-in and app connections | none | Per-workspace Google and Microsoft OAuth client ID, encrypted client secret, Microsoft tenant (`common` by default), sign-in toggle and optional allowed domains for automatic joining. |
+| App catalog | Settings, App catalog | none | Workspace Composio API key (encrypted in the vault), catalog sync controls and daily/monthly Composio tool call counts. |
 | Outgoing email | Settings, Email | none | Workspace SMTP host, port, TLS setting, sender address and vault-encrypted password for email invites and password resets. |
 | Agent browser | Settings, Server | on (self-host), off (hosted) | Turns per-agent browsers on or off, plus idle stop time (`browserIdleMin`, default 10 min) and maximum running browsers (`browserMax`, default 2). |
 | Public page links | Settings, Server | on | Allows or disables read-only `/p/<token>` share links for pages across the workspace. |
@@ -106,6 +108,7 @@ data/
   circlechat.db-shm
   files/                        uploaded chat files (stored by file id, never original filename)
   avatars/                      custom agent pictures (stored by agent id)
+  catalog-logos/                cached app logos proxied from the Composio catalog
   agents/
     <agent id>/
       session.log.jsonl         the agent's activity log, shown in Watch

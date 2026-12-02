@@ -37,6 +37,11 @@ export async function startApp(
     browserSlotWaitMs?: number;
     browserControlIdleMs?: number;
     browserAskTimeoutMs?: number;
+    composioBaseUrl?: string;
+    composioLogoHost?: string;
+    composioFetch?: typeof fetch;
+    composioRetryBaseMs?: number;
+    composioEnvKey?: () => string;
   } = {},
 ): Promise<Harness> {
   if (opts.baseDir) mkdirSync(opts.baseDir, { recursive: true });
@@ -60,6 +65,11 @@ export async function startApp(
     browserSlotWaitMs: opts.browserSlotWaitMs,
     browserControlIdleMs: opts.browserControlIdleMs,
     browserAskTimeoutMs: opts.browserAskTimeoutMs,
+    composioBaseUrl: opts.composioBaseUrl,
+    composioLogoHost: opts.composioLogoHost,
+    composioFetch: opts.composioFetch,
+    composioRetryBaseMs: opts.composioRetryBaseMs ?? 20,
+    composioEnvKey: opts.composioEnvKey ?? (() => ""),
   });
   const server = createHttpServer(app);
   await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));

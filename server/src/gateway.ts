@@ -28,12 +28,22 @@ import { hostOfUrl, type BrowserManager } from "./browser/manager.ts";
 import { loginHostMatches, normalizeHost } from "./browser/ipfilter.ts";
 import type { LoginVault } from "./logins.ts";
 import { generateTotp } from "./totp.ts";
+import {
+  ComposioError,
+  MAX_CATALOG_TOOLS_PER_AGENT,
+  formatCatalogResult,
+  validateArgsAgainstSchema,
+  type CatalogToolDef,
+  type ComposioService,
+} from "./composio.ts";
+import { getAlwaysAskRules, getAutoApprovalsEnabled, matchesAlwaysAsk, resolveToolApproval } from "./approvals.ts";
 
 export type Decision = "allow" | "ask" | "block" | "off";
 type Category = "core" | "read" | "write" | "danger";
 
 export interface ToolRunMeta {
   logArgs?: unknown;
+  requestId?: string;
 }
 
 export interface ToolDef {
@@ -47,6 +57,10 @@ export interface ToolDef {
   alwaysAsk?: boolean;
   /** Policy bucket id under resource_type = 'core' (defaults to 'schedule' for askWhenAskAutonomy). */
   policyId?: string;
+  /** Underlying policy key when tool name is disambiguated across duplicate connections. */
+  policyTool?: string;
+  /** Optional provider/tool tags (e.g. destructiveHint, payment) used by workspace always-ask rules. */
+  tags?: string[];
   /** Sanitize arguments before writing to approval cards or tool log on failure/denial. */
   sanitizeArgs?: (args: any, ctx: CallContext) => unknown;
   resource?: { type: "connection" | "mcp" | "mailbox"; id: string; name: string; identity: string };
@@ -86,6 +100,7 @@ export class Gateway {
   mailboxes?: MailboxManager; // wired by App for agent mailbox tools
   browser?: BrowserManager; // wired by App for per-agent browser tools
   logins?: LoginVault; // wired by App for website logins and 2FA codes
+  composio?: ComposioService; // wired by App for Composio catalog tools
   /** fetch seam for OAuth token refreshes and OAuth app API calls (wired by App for tests) */
   getOAuthFetch: () => typeof fetch = () => fetch;
 
@@ -293,9 +308,10 @@ export class Gateway {
       if (t.askWhenAskAutonomy && autonomy === "ask") return "ask";
       return "allow";
     }
+    const policyTool = t.policyTool ?? t.name;
     const p = this.db
       .prepare("SELECT tool, decision FROM policies WHERE resource_type = ? AND resource_id = ? AND tool IN (?, ?)")
-      .all(t.resource.type, t.resource.id, t.name, `${t.name}@chat:${chatId}`) as any[];
+      .all(t.resource.type, t.resource.id, policyTool, `${policyTool}@chat:${chatId}`) as any[];
     const chatScoped = p.find((r) => r.tool.includes("@chat:"));
     if (chatScoped) return chatScoped.decision;
     if (p[0]) return p[0].decision;
@@ -303,15 +319,70 @@ export class Gateway {
     return t.category === "read" ? "allow" : t.category === "write" ? "ask" : "block";
   }
 
+  private collectCatalogTools(
+    ctx: CallContext,
+    reservedNames: Set<string>,
+  ): {
+    loaded: ToolDef[];
+    unloaded: { def: ToolDef; appName: string; slug: string; rawSlug: string }[];
+    trimmedCount: number;
+  } {
+    const loaded: ToolDef[] = [];
+    const unloaded: { def: ToolDef; appName: string; slug: string; rawSlug: string }[] = [];
+    let trimmedCount = 0;
+    if (!this.composio) return { loaded, unloaded, trimmedCount };
+    const conns = this.db.prepare("SELECT * FROM connections WHERE app = 'composio' AND status = 'ok' ORDER BY created_at ASC").all() as any[];
+    const used = new Set<string>(reservedNames);
+    for (const c of conns) {
+      if (!this.granted("connection", c.id, ctx.agent.id, ctx.chatId)) continue;
+      if (c.identity === "user" && !(ctx.requester.type === "user" && ctx.requester.id === c.owner_user_id)) continue;
+      const cfg = json<any>(c.config, {});
+      const list: CatalogToolDef[] = Array.isArray(cfg.tools) ? cfg.tools : [];
+      const enabledSet = new Set<string>(Array.isArray(cfg.enabledTools) ? cfg.enabledTools.map(String) : []);
+      const shortSuffix = c.id.replace(/^conn_/, "").slice(0, 4).toLowerCase();
+      for (const td of list) {
+        if (!td?.toolName || !td?.slug) continue;
+        let finalName = String(td.toolName);
+        if (used.has(finalName)) {
+          finalName = `${finalName.slice(0, 58)}_${shortSuffix}`;
+        }
+        used.add(finalName);
+        const def = buildCatalogToolDef(c, cfg, td, finalName, this);
+        if (enabledSet.has(td.toolName)) {
+          if (this.decide(def, ctx.chatId, ctx.agent.autonomy) === "off") {
+            unloaded.push({ def, appName: c.name, slug: String(cfg.slug ?? ""), rawSlug: td.slug });
+          } else if (loaded.length < MAX_CATALOG_TOOLS_PER_AGENT) {
+            loaded.push(def);
+          } else {
+            trimmedCount++;
+            unloaded.push({ def, appName: c.name, slug: String(cfg.slug ?? ""), rawSlug: td.slug });
+          }
+        } else {
+          unloaded.push({ def, appName: c.name, slug: String(cfg.slug ?? ""), rawSlug: td.slug });
+        }
+      }
+    }
+    return { loaded, unloaded, trimmedCount };
+  }
+
   // ------------------------------------------------------------ tool catalogue
   async toolsFor(ctx: CallContext): Promise<ToolDef[]> {
     const tools: ToolDef[] = [...this.coreTools()];
-    const conns = this.db.prepare("SELECT * FROM connections WHERE status = 'ok'").all() as any[];
+    const conns = this.db.prepare("SELECT * FROM connections WHERE status = 'ok' AND app != 'composio'").all() as any[];
     for (const c of conns) {
       if (!this.granted("connection", c.id, ctx.agent.id, ctx.chatId)) continue;
       // personal connections act "as you": only usable on that person's own requests
       if (c.identity === "user" && !(ctx.requester.type === "user" && ctx.requester.id === c.owner_user_id)) continue;
       tools.push(...connectionTools(c, this));
+    }
+    const reserved = new Set(tools.map((t) => t.name));
+    const cat = this.collectCatalogTools(ctx, reserved);
+    tools.push(...cat.loaded);
+    if (cat.trimmedCount > 0) {
+      const searchTool = tools.find((t) => t.name === "app_tool_search");
+      if (searchTool) {
+        searchTool.description += ` (${cat.trimmedCount} additional enabled catalog tools were trimmed by the ${MAX_CATALOG_TOOLS_PER_AGENT}-tool limit; search here to use them.)`;
+      }
     }
     const servers = this.db.prepare("SELECT * FROM mcp_servers WHERE status = 'ok'").all() as any[];
     for (const s of servers) {
@@ -1093,6 +1164,73 @@ export class Gateway {
         : []),
       ...this.browserTools(),
       ...this.loginTools(),
+      ...this.catalogMetaTools(),
+    ];
+  }
+
+  private catalogMetaTools(): ToolDef[] {
+    if (!this.composio) return [];
+    return [
+      {
+        name: "app_tool_search",
+        category: "core",
+        description:
+          "Search additional tools from your granted connected apps that are not currently loaded. Returns up to 10 matching tools with their argument schemas so you can run one with app_tool_run.",
+        inputSchema: S(
+          {
+            query: str("words to search for in tool names and descriptions, max 200 characters"),
+            app: str("optional connected app name or slug to narrow the search"),
+          },
+          ["query"],
+        ),
+        run: async (a, ctx) => {
+          const query = String(a.query ?? "").trim().slice(0, 200);
+          const terms = searchTerms(query);
+          if (!terms.length) throw new Error("query is required");
+          const appFilter = String(a.app ?? "").trim().toLowerCase();
+          const { unloaded, trimmedCount } = this.collectCatalogTools(ctx, new Set());
+          const hits = unloaded
+            .filter((item) => {
+              if (appFilter && !item.appName.toLowerCase().includes(appFilter) && !item.slug.toLowerCase().includes(appFilter)) {
+                return false;
+              }
+              const hay = `${item.def.name} ${item.rawSlug} ${item.appName} ${item.def.description}`.toLowerCase();
+              return terms.every((t) => hay.includes(t));
+            })
+            .slice(0, 10);
+          if (!hits.length) {
+            return trimmedCount > 0
+              ? `No unloaded tools matched "${query}" (${trimmedCount} enabled tools were trimmed by the ${MAX_CATALOG_TOOLS_PER_AGENT}-tool limit).`
+              : `No unloaded tools matched "${query}".`;
+          }
+          const lines = hits.map(
+            (h) =>
+              `- ${h.def.name} (${h.appName}, ${h.def.category})\n  Description: ${h.def.description || "(none)"}\n  Schema: ${JSON.stringify(h.def.inputSchema)}`,
+          );
+          const header =
+            trimmedCount > 0
+              ? `Found ${hits.length} tool${hits.length === 1 ? "" : "s"} (${trimmedCount} enabled tools were trimmed by the ${MAX_CATALOG_TOOLS_PER_AGENT}-tool limit):`
+              : `Found ${hits.length} unloaded tool${hits.length === 1 ? "" : "s"} (call with app_tool_run):`;
+          return `${header}\n${lines.join("\n")}`;
+        },
+      },
+      {
+        name: "app_tool_run",
+        category: "core",
+        description:
+          "Run a tool found with app_tool_search on one of your granted connected apps. Subject to the same Allow, Ask and Block rules as loaded tools.",
+        inputSchema: S(
+          {
+            tool: str("exact tool name returned by app_tool_search"),
+            arguments: { type: "object", description: "JSON object of arguments matching the tool's schema" },
+          },
+          ["tool"],
+        ),
+        run: async () => {
+          // Handled directly inside Gateway.call() so policies, approvals and tool log use the target tool.
+          throw new Error("app_tool_run must be invoked through the gateway");
+        },
+      },
     ];
   }
 
@@ -1441,12 +1579,42 @@ export class Gateway {
     if (existing?.decision === "allow") {
       return { ok: true, approvalNote: "allowed by rule" };
     }
+    const alwaysAskRule = matchesAlwaysAsk({ name: toolName, category: "write" }, getAlwaysAskRules(this.db));
+    if (ctx.agent.autonomy === "auto" && getAutoApprovalsEnabled(this.db) && !alwaysAskRule) {
+      if (ctx.chatId) {
+        this.svc.insertMessage({
+          chatId: ctx.chatId,
+          authorType: "system",
+          authorId: "",
+          kind: "auto_action",
+          body: `${ctx.agent.name} ran ${toolName} without asking`,
+          meta: {
+            agentId: ctx.agent.id,
+            agentName: ctx.agent.name,
+            tool: toolName,
+            args: { loginId: login.id, loginName: login.name, host: login.host },
+            identity: "",
+            resource: login.name,
+            status: "ok",
+            result: `Used saved login ${login.name} (${login.host})`,
+          },
+        });
+      }
+      return { ok: true, approvalNote: "auto (works on its own)" };
+    }
     const ap = this.svc.createApproval({
       agentId: ctx.agent.id,
       chatId: ctx.chatId,
       source: "gateway",
       title: `${ctx.agent.name} wants to ${actionLabel} with ${login.name} (${login.host})`,
-      detail: { tool: toolName, loginId: login.id, loginName: login.name, host: login.host, requester: ctx.requester },
+      detail: {
+        tool: toolName,
+        loginId: login.id,
+        loginName: login.name,
+        host: login.host,
+        requester: ctx.requester,
+        ...(alwaysAskRule ? { alwaysAskReason: alwaysAskRule.label || alwaysAskRule.value } : {}),
+      },
       options: [
         { id: "allow_once", label: "Approve once" },
         { id: "allow_always", label: `Always for ${ctx.agent.name}` },
@@ -1738,10 +1906,33 @@ export class Gateway {
 
   // ------------------------------------------------------------ calling a tool
   async call(name: string, args: any, ctx: CallContext): Promise<{ text: string; isError: boolean }> {
+    if (name === "app_tool_run" && this.composio) {
+      const targetName = String(args?.tool ?? "").trim();
+      if (!targetName) {
+        return { text: "Error: tool name is required.", isError: true };
+      }
+      const targetArgs = args?.arguments && typeof args.arguments === "object" && !Array.isArray(args.arguments) ? args.arguments : {};
+      const { loaded, unloaded } = this.collectCatalogTools(ctx, new Set());
+      const wantLow = targetName.toLowerCase();
+      const found =
+        unloaded.find((x) => x.def.name.toLowerCase() === wantLow || x.rawSlug.toLowerCase() === wantLow)?.def ??
+        loaded.find((x) => x.name.toLowerCase() === wantLow || (x.policyTool && x.policyTool.toLowerCase() === wantLow));
+      if (!found) {
+        const broken = this.findNeedsReconnectTool(targetName, ctx);
+        if (broken) {
+          const msg = `${broken.name} needs reconnecting because its authorization expired or was revoked. Ask a builder or admin to reconnect ${broken.name} in Settings, Apps.`;
+          appendToolCall(this.db, { agentId: ctx.agent.id, chatId: ctx.chatId, tool: targetName, args: targetArgs, status: "error", result: msg });
+          return { text: `Error: ${msg}`, isError: true };
+        }
+        appendToolCall(this.db, { agentId: ctx.agent.id, chatId: ctx.chatId, tool: targetName, args: targetArgs, status: "blocked", approval: "not available here" });
+        return { text: `Tool ${targetName} is not available to you in this chat.`, isError: true };
+      }
+      return this.executeToolDef(found, targetArgs, ctx);
+    }
     const tools = await this.toolsFor(ctx);
     const t = tools.find((x) => x.name === name);
     if (!t) {
-      // If a granted OAuth connection owns this tool and needs reconnecting, explain that clearly to the agent.
+      // If a granted OAuth or Composio connection owns this tool and needs reconnecting, explain that clearly to the agent.
       const broken = this.findNeedsReconnectTool(name, ctx);
       if (broken) {
         const msg = `${broken.name} needs reconnecting because its authorization expired or was revoked. Ask a builder or admin to reconnect ${broken.name} in Settings, Apps.`;
@@ -1751,9 +1942,30 @@ export class Gateway {
       appendToolCall(this.db, { agentId: ctx.agent.id, chatId: ctx.chatId, tool: name, args, status: "blocked", approval: "not available here" });
       return { text: `Tool ${name} is not available to you in this chat.`, isError: true };
     }
+    return this.executeToolDef(t, args, ctx);
+  }
+
+  private async executeToolDef(t: ToolDef, args: any, ctx: CallContext): Promise<{ text: string; isError: boolean }> {
+    const name = t.name;
     const identity = t.resource ? (t.resource.identity === "user" ? "as the person who asked" : `${t.resource.name} (agent identity)`) : "";
-    let decision = this.decide(t, ctx.chatId, ctx.agent.autonomy);
-    let approvalNote = decision === "allow" ? (t.category === "core" ? "" : "allowed by rule") : "";
+    const rule = this.decide(t, ctx.chatId, ctx.agent.autonomy);
+    const autoEnabled = getAutoApprovalsEnabled(this.db);
+    const alwaysAskRule = matchesAlwaysAsk(
+      { name: t.name, policyTool: t.policyTool, category: t.category, tags: t.tags },
+      getAlwaysAskRules(this.db),
+    );
+    const resolved = resolveToolApproval({
+      rule,
+      autonomy: ctx.agent.autonomy,
+      autoEnabled,
+      alwaysAskMatched: !!alwaysAskRule,
+    });
+    const decision = resolved.action;
+    let approvalNote = resolved.autoBypassed
+      ? "auto (works on its own)"
+      : decision === "allow"
+        ? (t.category === "core" ? "" : "allowed by rule")
+        : "";
     const safeArgs = t.sanitizeArgs ? t.sanitizeArgs(args ?? {}, ctx) : args;
     if (decision === "block") {
       appendToolCall(this.db, {
@@ -1768,10 +1980,12 @@ export class Gateway {
       return { text: `Blocked: the workspace rules don't allow ${name}. Ask a person to do it, or ask an admin to change the rule.`, isError: true };
     }
     if (decision === "ask") {
-      let extraDetail: Record<string, any> = {};
+      let extraDetail: Record<string, any> = alwaysAskRule
+        ? { alwaysAskReason: alwaysAskRule.label || alwaysAskRule.value }
+        : {};
       if (t.prepareApproval) {
         try {
-          extraDetail = await t.prepareApproval(args ?? {}, ctx);
+          extraDetail = { ...extraDetail, ...(await t.prepareApproval(args ?? {}, ctx)) };
         } catch (e) {
           const msg = (e as Error).message;
           appendToolCall(this.db, {
@@ -1809,55 +2023,114 @@ export class Gateway {
       }
       approvalNote = `${this.authorName("user", ap.decidedBy)} approved`;
       if (ap.decision === "allow_always") {
-        if (t.resource) this.setPolicy(t.resource.type, t.resource.id, `${t.name}@chat:${ctx.chatId}`, "allow");
+        const policyTool = t.policyTool ?? t.name;
+        if (t.resource) this.setPolicy(t.resource.type, t.resource.id, `${policyTool}@chat:${ctx.chatId}`, "allow");
         else if (t.policyId || t.askWhenAskAutonomy || t.alwaysAsk)
-          this.setPolicy("core", t.policyId ?? "schedule", `${t.name}@chat:${ctx.chatId}`, "allow");
+          this.setPolicy("core", t.policyId ?? "schedule", `${policyTool}@chat:${ctx.chatId}`, "allow");
       }
     }
     const meta: ToolRunMeta = {};
     try {
       const text = await t.run(args ?? {}, ctx, meta);
+      const loggedArgs = meta.logArgs !== undefined ? meta.logArgs : safeArgs;
       appendToolCall(this.db, {
         agentId: ctx.agent.id,
         chatId: ctx.chatId,
         tool: name,
-        args: meta.logArgs !== undefined ? meta.logArgs : safeArgs,
+        args: loggedArgs,
         asIdentity: identity,
         approval: approvalNote,
         status: "ok",
         result: text.slice(0, 500),
+        requestId: meta.requestId,
       });
-      this.onToolDone(ctx.agent.id, ctx.chatId, name, meta.logArgs !== undefined ? meta.logArgs : safeArgs, text, false);
+      if (resolved.autoBypassed && ctx.chatId) {
+        this.svc.insertMessage({
+          chatId: ctx.chatId,
+          authorType: "system",
+          authorId: "",
+          kind: "auto_action",
+          body: `${ctx.agent.name} ran ${name} without asking`,
+          meta: {
+            agentId: ctx.agent.id,
+            agentName: ctx.agent.name,
+            tool: name,
+            args: loggedArgs,
+            identity,
+            resource: t.resource?.name ?? "",
+            status: "ok",
+            result: text.slice(0, 500),
+            ...(meta.requestId ? { requestId: meta.requestId } : {}),
+          },
+        });
+      }
+      this.onToolDone(ctx.agent.id, ctx.chatId, name, loggedArgs, text, false);
       return { text, isError: false };
     } catch (e) {
       const msg = (e as Error).message;
+      const reqId = meta.requestId || (e instanceof ComposioError ? e.requestId : "");
+      const loggedArgs = meta.logArgs !== undefined ? meta.logArgs : safeArgs;
       appendToolCall(this.db, {
         agentId: ctx.agent.id,
         chatId: ctx.chatId,
         tool: name,
-        args: meta.logArgs !== undefined ? meta.logArgs : safeArgs,
+        args: loggedArgs,
         asIdentity: identity,
         approval: approvalNote,
         status: "error",
         result: msg,
+        requestId: reqId,
       });
-      this.onToolDone(ctx.agent.id, ctx.chatId, name, meta.logArgs !== undefined ? meta.logArgs : safeArgs, msg, true);
+      if (resolved.autoBypassed && ctx.chatId) {
+        this.svc.insertMessage({
+          chatId: ctx.chatId,
+          authorType: "system",
+          authorId: "",
+          kind: "auto_action",
+          body: `${ctx.agent.name} ran ${name} without asking`,
+          meta: {
+            agentId: ctx.agent.id,
+            agentName: ctx.agent.name,
+            tool: name,
+            args: loggedArgs,
+            identity,
+            resource: t.resource?.name ?? "",
+            status: "error",
+            result: msg.slice(0, 500),
+            ...(reqId ? { requestId: reqId } : {}),
+          },
+        });
+      }
+      this.onToolDone(ctx.agent.id, ctx.chatId, name, loggedArgs, msg, true);
       return { text: `Error: ${msg}`, isError: true };
     }
   }
 
   private findNeedsReconnectTool(toolName: string, ctx: CallContext): { id: string; name: string } | undefined {
-    const rows = this.db.prepare("SELECT * FROM connections WHERE app = 'oauth' AND status = 'needs_reconnect'").all() as any[];
+    const rows = this.db.prepare("SELECT * FROM connections WHERE app IN ('oauth', 'composio') AND status = 'needs_reconnect'").all() as any[];
+    const wantLow = toolName.toLowerCase();
     for (const c of rows) {
       if (!this.granted("connection", c.id, ctx.agent.id, ctx.chatId)) continue;
       if (c.identity === "user" && !(ctx.requester.type === "user" && ctx.requester.id === c.owner_user_id)) continue;
       const cfg = json<any>(c.config, {});
+      if (c.app === "composio") {
+        const tools: any[] = Array.isArray(cfg.tools) ? cfg.tools : [];
+        if (tools.some((t) => String(t.toolName ?? "").toLowerCase() === wantLow || String(t.slug ?? "").toLowerCase() === wantLow)) {
+          return { id: c.id, name: c.name };
+        }
+        continue;
+      }
       const p = cfg.preset ? preset(cfg.preset) : undefined;
       if (p && isOAuthAppPreset(p) && (p.actions ?? []).some((a) => a.tool === toolName)) {
         return { id: c.id, name: c.name };
       }
     }
     return undefined;
+  }
+
+  /** Mark a Composio connection as needing reconnection after an expired/revoked error. */
+  markConnectionNeedsReconnect(connId: string): void {
+    this.db.prepare("UPDATE connections SET status = 'needs_reconnect' WHERE id = ?").run(connId);
   }
 
   private askApproval(t: ToolDef, args: any, ctx: CallContext, identity: string, extraDetail: Record<string, any> = {}): Promise<any> {
@@ -1991,6 +2264,45 @@ export class Gateway {
 }
 
 // ---------------------------------------------------------------- connected apps
+function buildCatalogToolDef(c: any, cfg: any, td: CatalogToolDef, finalName: string, gw: Gateway): ToolDef {
+  const resource = { type: "connection" as const, id: c.id, name: c.name, identity: c.identity };
+  return {
+    name: finalName,
+    policyTool: td.toolName,
+    tags: td.tags,
+    category: td.category,
+    resource,
+    description: td.description || td.name,
+    inputSchema: td.inputSchema ?? { type: "object", properties: {} },
+    run: async (rawArgs, _ctx, meta) => {
+      if (!gw.composio) throw new Error("App catalog is not available.");
+      const validArgs = validateArgsAgainstSchema(rawArgs, td.inputSchema, finalName);
+      const composioUserId = String(cfg.composioUserId || gw.composio.composioUserIdFor(c.identity === "user" ? "user" : "agent", c.owner_user_id));
+      try {
+        const res = await gw.composio.executeTool({
+          toolSlug: td.slug,
+          composioUserId,
+          connectedAccountId: cfg.noAuth ? undefined : String(cfg.connectedAccountId || ""),
+          args: validArgs,
+        });
+        if (meta && res.requestId) meta.requestId = res.requestId;
+        return formatCatalogResult(c.name, finalName, res.data);
+      } catch (e) {
+        if (e instanceof ComposioError) {
+          if (meta && e.requestId) meta.requestId = e.requestId;
+          if (e.isExpiredConnection) {
+            gw.markConnectionNeedsReconnect(c.id);
+            throw new Error(
+              `${c.name} needs reconnecting because its authorization expired or was revoked. Ask a builder or admin to reconnect ${c.name} in Settings, Apps.`,
+            );
+          }
+        }
+        throw e;
+      }
+    },
+  };
+}
+
 function connectionTools(c: any, gw: Gateway): ToolDef[] {
   const cfg = json<any>(c.config, {});
   const resource = { type: "connection" as const, id: c.id, name: c.name, identity: c.identity };

@@ -296,6 +296,61 @@ export interface WebsiteLogin {
   lastUsedBy?: string;
 }
 
+export interface CatalogStatus {
+  configured: boolean;
+  appCount: number;
+  syncing?: boolean;
+  lastSyncAt?: number;
+  lastSyncError?: string;
+  enabledToolCap?: number;
+  source?: "settings" | "env" | "none";
+  projectName?: string;
+  updatedAt?: number;
+  callsToday?: number;
+  callsMonth?: number;
+}
+export interface AlwaysAskRule {
+  id: string;
+  kind: "tool" | "tag";
+  value: string;
+  label?: string;
+}
+
+export interface ComposioCatalogApp {
+  slug: string;
+  name: string;
+  description: string;
+  categories: string[];
+  logoUrl: string;
+  authMode: "oauth" | "api_key" | "no_auth" | "unsupported";
+  noAuth: boolean;
+  managedAuth: boolean;
+}
+export interface ComposioCatalogField {
+  name: string;
+  label: string;
+  description: string;
+  type: string;
+  required: boolean;
+  secret: boolean;
+  defaultValue?: string;
+}
+export interface ComposioCatalogDetail extends ComposioCatalogApp {
+  authScheme: string;
+  authSummary: string;
+  fields: ComposioCatalogField[];
+  authGuideUrl: string;
+  docsUrl: string;
+}
+export interface ComposioToolMeta {
+  slug: string;
+  toolName: string;
+  name: string;
+  description: string;
+  category: "read" | "write";
+  important: boolean;
+}
+
 export interface Agent {
   id: string;
   handle: string;
@@ -322,7 +377,7 @@ export interface Member {
   type: "user" | "agent";
   id: string;
 }
-export type MsgKind = "text" | "plan" | "approval" | "handoff" | "memory" | "system" | "error" | "trigger" | "schedule" | "page" | "email" | "email_sent" | "browser_help";
+export type MsgKind = "text" | "plan" | "approval" | "handoff" | "memory" | "system" | "error" | "trigger" | "schedule" | "page" | "email" | "email_sent" | "browser_help" | "auto_action";
 export interface MessageFile {
   id: string;
   name: string;

@@ -8,7 +8,8 @@ import { join } from "node:path";
 import type { App } from "./app.ts";
 import { now, getSetting, setSetting, json, type DB } from "./db.ts";
 import { id, token, hashPassword, verifyPassword, sha256 } from "./crypto.ts";
-import { verifyChain } from "./toollog.ts";
+import { appendToolCall, verifyChain } from "./toollog.ts";
+import { getAlwaysAskRules, getAutoApprovalsEnabled, resetAlwaysAskRules, saveAlwaysAskRules, setAutoApprovalsEnabled } from "./approvals.ts";
 import { ENGINES, agentDirs } from "./agents/engines.ts";
 import { inspectAgentFolder, copySkills, readAgentSkills, writeAgentSkills, validateSkillPath, stripSecretLines, MAX_IMPORT_FILE_BYTES, MAX_IMPORT_MEMORIES, MAX_SKILL_FILES, MAX_SKILL_FILE_BYTES } from "./importer.ts";
 import { slug } from "./gateway.ts";
@@ -57,6 +58,7 @@ import {
   type OAuthProviderId,
 } from "./oauth.ts";
 import { safeEqual } from "./crypto.ts";
+import { CATALOG_STATE_TTL_MS, ComposioError, MAX_CATALOG_TOOLS_PER_AGENT, pickDefaultEnabledTools, type CatalogToolDef } from "./composio.ts";
 
 export type Role = "owner" | "admin" | "builder" | "member";
 interface User {
@@ -996,6 +998,191 @@ export function buildApi(app: App): Hono<Env> {
     });
   });
 
+  // ---------------------------------------------------------------- Composio catalog Connect Link callback
+  const CATALOG_BIND_COOKIE = "cc_cat_bind";
+  const clearCatalogBind = (c: Context) => deleteCookie(c, CATALOG_BIND_COOKIE, { path: "/" });
+  const setCatalogBind = (c: Context, raw: string) =>
+    setCookie(c, CATALOG_BIND_COOKIE, raw, { httpOnly: true, sameSite: "Lax", path: "/", maxAge: 600, secure: isHttps(c) });
+
+  const createCatalogState = (
+    c: Context,
+    opts: {
+      slug: string;
+      userId: string;
+      identity: "agent" | "user";
+      composioUserId: string;
+      connectedAccountId?: string;
+      reconnectId?: string;
+      alias?: string;
+    },
+  ) => {
+    const t = now();
+    db.prepare("DELETE FROM catalog_states WHERE expires_at <= ?").run(t);
+    const state = token(32);
+    const bindRaw = token(24);
+    db.prepare(
+      `INSERT INTO catalog_states(state, slug, user_id, identity, composio_user_id, connected_account_id, reconnect_id, alias, browser_hash, expires_at)
+       VALUES(?,?,?,?,?,?,?,?,?,?)`,
+    ).run(
+      state,
+      opts.slug,
+      opts.userId,
+      opts.identity,
+      opts.composioUserId,
+      opts.connectedAccountId ?? "",
+      opts.reconnectId ?? "",
+      opts.alias ?? "",
+      sha256(bindRaw),
+      t + CATALOG_STATE_TTL_MS,
+    );
+    setCatalogBind(c, bindRaw);
+    return state;
+  };
+
+  const consumeCatalogState = (c: Context, rawState: string) => {
+    const bindCookie = getCookie(c, CATALOG_BIND_COOKIE) ?? "";
+    clearCatalogBind(c);
+    if (!rawState || rawState.length > 200) return null;
+    const t = now();
+    let row: any;
+    db.exec("BEGIN IMMEDIATE");
+    try {
+      db.prepare("DELETE FROM catalog_states WHERE expires_at <= ?").run(t);
+      row = db.prepare("SELECT * FROM catalog_states WHERE state = ?").get(rawState) as any;
+      if (row) db.prepare("DELETE FROM catalog_states WHERE state = ?").run(rawState);
+      db.exec("COMMIT");
+    } catch (e) {
+      try {
+        db.exec("ROLLBACK");
+      } catch {}
+      throw e;
+    }
+    if (!row || row.expires_at <= t) return null;
+    if (!bindCookie || !safeEqual(sha256(bindCookie), row.browser_hash)) return null;
+    return row as {
+      state: string;
+      slug: string;
+      user_id: string;
+      identity: "agent" | "user";
+      composio_user_id: string;
+      connected_account_id: string;
+      reconnect_id: string;
+      alias: string;
+    };
+  };
+
+  const uniqueCatalogConnName = (baseName: string, excludeId?: string): string => {
+    const existing = (db.prepare("SELECT id, name FROM connections WHERE app = 'composio'").all() as { id: string; name: string }[]).filter(
+      (r) => r.id !== excludeId,
+    );
+    const taken = new Set(existing.map((r) => r.name.toLowerCase()));
+    const clean = baseName.trim().slice(0, 52) || "App";
+    if (!taken.has(clean.toLowerCase())) return clean;
+    for (let i = 2; i < 100; i++) {
+      const cand = `${clean} (${i})`.slice(0, 60);
+      if (!taken.has(cand.toLowerCase())) return cand;
+    }
+    return `${clean} (${id("").slice(0, 4)})`.slice(0, 60);
+  };
+
+  api.get("/api/catalog/callback", async (c) => {
+    const rawState = c.req.query("state") ?? "";
+    const errParam = c.req.query("error") ?? "";
+    const statusParam = (c.req.query("status") ?? "").toLowerCase();
+    const row = consumeCatalogState(c, rawState);
+    if (!row) {
+      return c.redirect("/settings/apps?catalog_error=state_invalid", 302);
+    }
+    if (errParam || statusParam === "failed" || statusParam === "cancelled" || statusParam === "error") {
+      const code = errParam === "access_denied" || statusParam === "cancelled" ? "cancelled" : "failed";
+      return c.redirect(`/settings/apps?catalog_error=${code}`, 302);
+    }
+    const caId = row.connected_account_id || (c.req.query("connectedAccountId") ?? c.req.query("connected_account_id") ?? "").trim();
+    if (!caId) {
+      return c.redirect("/settings/apps?catalog_error=failed", 302);
+    }
+
+    let ca: { id: string; status: string; accountLabel: string; toolkitSlug: string };
+    try {
+      ca = await app.composio.getConnectedAccount(caId);
+      // Brief poll in case Composio is still finalizing the OAuth exchange.
+      for (let i = 0; i < 3 && (ca.status === "INITIALIZING" || ca.status === "INITIATED"); i++) {
+        await new Promise((r) => setTimeout(r, 400));
+        ca = await app.composio.getConnectedAccount(caId);
+      }
+    } catch {
+      return c.redirect("/settings/apps?catalog_error=failed", 302);
+    }
+    if (ca.status !== "ACTIVE") {
+      return c.redirect("/settings/apps?catalog_error=not_active", 302);
+    }
+
+    let tools: CatalogToolDef[] = [];
+    try {
+      tools = await app.composio.fetchToolkitTools(row.slug);
+    } catch {
+      tools = [];
+    }
+    const cachedApp = app.composio.getCachedApp(row.slug);
+    const appName = cachedApp?.name ?? row.slug;
+    const accountLabel = ca.accountLabel || row.alias || "Connected account";
+    const ts = now();
+
+    if (row.reconnect_id) {
+      const existing = db.prepare("SELECT * FROM connections WHERE id = ? AND app = 'composio'").get(row.reconnect_id) as any;
+      if (existing) {
+        const oldCfg = json<any>(existing.config, {});
+        const validSet = new Set(tools.map((t) => t.toolName));
+        const keptEnabled = Array.isArray(oldCfg.enabledTools) ? oldCfg.enabledTools.filter((n: string) => validSet.has(n)) : [];
+        const enabledTools = keptEnabled.length > 0 ? keptEnabled : pickDefaultEnabledTools(tools);
+        const nextCfg = {
+          ...oldCfg,
+          slug: row.slug,
+          appName,
+          connectedAccountId: ca.id,
+          composioUserId: row.composio_user_id,
+          accountLabel,
+          noAuth: false,
+          tools,
+          enabledTools,
+          toolsFetchedAt: ts,
+          lastError: "",
+        };
+        db.prepare("UPDATE connections SET config = ?, status = 'ok' WHERE id = ?").run(JSON.stringify(nextCfg), existing.id);
+        return c.redirect(`/settings/apps?catalog_connected=${encodeURIComponent(existing.id)}&reconnected=1`, 302);
+      }
+    }
+
+    const cid = id("conn_");
+    const enabledTools = pickDefaultEnabledTools(tools);
+    const cfg = {
+      slug: row.slug,
+      appName,
+      connectedAccountId: ca.id,
+      composioUserId: row.composio_user_id,
+      accountLabel,
+      noAuth: false,
+      authScheme: "OAUTH2",
+      tools,
+      enabledTools,
+      toolsFetchedAt: ts,
+    };
+    const connName = uniqueCatalogConnName(appName);
+    db.prepare("INSERT INTO connections(id, app, name, identity, owner_user_id, secret_id, config, status, created_at) VALUES(?,?,?,?,?,?,?,?,?)").run(
+      cid,
+      "composio",
+      connName,
+      row.identity,
+      row.identity === "user" ? row.user_id : "",
+      "",
+      JSON.stringify(cfg),
+      "ok",
+      ts,
+    );
+    if (row.identity === "user") gateway.setGrants("connection", cid, [{ type: "workspace" }]);
+    return c.redirect(`/settings/apps?catalog_connected=${encodeURIComponent(cid)}`, 302);
+  });
+
   // everything below needs a session or personal API key
   api.use("/api/*", async (c, next) => {
     const a = authUser(c);
@@ -1353,6 +1540,9 @@ export function buildApi(app: App): Hono<Env> {
     if (b.instructions !== undefined) out.instructions = String(b.instructions).slice(0, 20000);
     if (b.autonomy !== undefined) {
       if (!["ask", "act", "auto"].includes(b.autonomy)) throw bad("autonomy must be ask, act or auto");
+      if (b.autonomy === "auto" && !getAutoApprovalsEnabled(db)) {
+        throw bad("An admin has turned off working without approvals for this workspace.");
+      }
       out.autonomy = b.autonomy;
     }
     if (b.sandbox !== undefined) {
@@ -1413,6 +1603,21 @@ export function buildApi(app: App): Hono<Env> {
     }
     const keys = Object.keys(f);
     if (keys.length) db.prepare(`UPDATE agents SET ${keys.map((k) => `${k} = ?`).join(", ")} WHERE id = ?`).run(...keys.map((k) => f[k]), a.id);
+    if (f.autonomy !== undefined && f.autonomy !== a.autonomy) {
+      const toLabel = f.autonomy === "auto" ? "Work on its own" : f.autonomy === "ask" ? "Ask first (with sandbox checks)" : "Ask first";
+      const fromLabel = a.autonomy === "auto" ? "Work on its own" : a.autonomy === "ask" ? "Ask first (with sandbox checks)" : "Ask first";
+      appendToolCall(db, {
+        agentId: a.id,
+        chatId: "",
+        tool: "agent.approvals",
+        args: { from: a.autonomy, to: f.autonomy, by: u.name, byUserId: u.id },
+        asIdentity: u.name,
+        approval: `${u.name} set ${toLabel}`,
+        status: "ok",
+        result: `${u.name} changed ${a.name} approvals from ${fromLabel} to ${toLabel}.`,
+      });
+      app.runtime.logLifecycle(a.id, `${u.name} changed approvals from ${fromLabel} to ${toLabel}`);
+    }
     // engine, model or sandbox changes need a fresh process
     if (f.engine || f.model !== undefined || f.sandbox) await app.runtime.worker(a.id).stop();
     return c.json({ agent: agentOut(svc.agent(a.id)) });
@@ -2525,18 +2730,310 @@ export function buildApi(app: App): Hono<Env> {
   });
 
   // ---------------------------------------------------------------- integrations: connections
-  const connOut = (r: any) => ({
-    id: r.id,
-    app: r.app,
-    name: r.name,
-    identity: r.identity,
-    ownerUserId: r.owner_user_id,
-    hasSecret: !!r.secret_id,
-    config: json(r.config, {}),
-    status: r.status,
-    createdAt: r.created_at,
-    grants: gateway.grants("connection", r.id),
-    policies: gateway.policies("connection", r.id),
+  const connOut = (r: any) => {
+    const rawCfg = json<any>(r.config, {});
+    let cfg = rawCfg;
+    if (r.app === "composio" && Array.isArray(rawCfg.tools)) {
+      cfg = {
+        ...rawCfg,
+        tools: rawCfg.tools.map((t: any) => ({
+          slug: t.slug,
+          toolName: t.toolName,
+          name: t.name,
+          description: t.description,
+          category: t.category,
+          important: !!t.important,
+        })),
+      };
+    }
+    return {
+      id: r.id,
+      app: r.app,
+      name: r.name,
+      identity: r.identity,
+      ownerUserId: r.owner_user_id,
+      hasSecret: !!r.secret_id,
+      config: cfg,
+      status: r.status,
+      createdAt: r.created_at,
+      grants: gateway.grants("connection", r.id),
+      policies: gateway.policies("connection", r.id),
+    };
+  };
+
+  // ---------------------------------------------------------------- Composio app catalog
+  api.get("/api/catalog/status", (c) => {
+    const u = c.get("user");
+    return c.json(app.composio.statusFor(u.role));
+  });
+  api.put("/api/catalog/key", async (c) => {
+    const u = c.get("user");
+    requireRole(u, "admin");
+    const b = await c.req.json();
+    const apiKey = String(need(b.apiKey, "apiKey"));
+    try {
+      const res = await app.composio.setApiKey(apiKey, u.id);
+      return c.json({ ok: true, projectName: res.projectName, totalApps: res.totalApps, status: app.composio.statusFor(u.role) });
+    } catch (e) {
+      throw bad((e as Error).message);
+    }
+  });
+  api.post("/api/catalog/key/test", async (c) => {
+    requireRole(c.get("user"), "admin");
+    let b: any = {};
+    try {
+      b = await c.req.json();
+    } catch {}
+    const override = typeof b?.apiKey === "string" && b.apiKey.trim() ? b.apiKey.trim() : undefined;
+    return c.json(await app.composio.testKey(override));
+  });
+  api.delete("/api/catalog/key", (c) => {
+    const u = c.get("user");
+    requireRole(u, "admin");
+    app.composio.removeApiKey();
+    return c.json({ ok: true, status: app.composio.statusFor(u.role) });
+  });
+  api.post("/api/catalog/refresh", async (c) => {
+    const u = c.get("user");
+    requireRole(u, "builder");
+    if (!app.composio.isConfigured()) throw bad("Add a Composio API key first.");
+    try {
+      const r = await app.composio.syncCatalog(true);
+      return c.json({ ok: true, count: r.count, status: app.composio.statusFor(u.role) });
+    } catch (e) {
+      throw bad((e as Error).message);
+    }
+  });
+  api.get("/api/catalog", (c) => {
+    const q = c.req.query("q") ?? "";
+    const category = c.req.query("category") ?? c.req.query("cat") ?? "";
+    const page = c.req.query("page") ?? "";
+    const pageSize = c.req.query("pageSize") ?? "";
+    return c.json(app.composio.searchCatalog({ q, category, page, pageSize }));
+  });
+  api.get("/api/catalog/apps/:slug", async (c) => {
+    const rawSlug = c.req.param("slug");
+    const u = c.get("user");
+    const detail = await app.composio.getAppDetail(rawSlug, RANK[u.role] >= RANK.builder);
+    if (!detail) throw new HttpError(404, "App not found in catalog");
+    return c.json({ app: detail });
+  });
+  api.get("/api/catalog/logo/:slug", async (c) => {
+    const rawSlug = c.req.param("slug");
+    const logo = await app.composio.getLogo(rawSlug);
+    const headers: Record<string, string> = {
+      "content-type": logo.mime,
+      "content-length": String(logo.data.byteLength),
+      "x-content-type-options": "nosniff",
+      "content-security-policy": "default-src 'none'; style-src 'unsafe-inline'; sandbox",
+      "cache-control": logo.cacheStatus === "fallback" ? "private, max-age=3600" : "private, max-age=604800",
+      "x-circlechat-logo": logo.cacheStatus,
+    };
+    if (logo.reason) headers["x-circlechat-logo-reason"] = logo.reason;
+    return new Response(new Uint8Array(logo.data), { status: 200, headers });
+  });
+  api.post("/api/catalog/connect", async (c) => {
+    const u = c.get("user");
+    requireRole(u, "builder");
+    if (!app.composio.isConfigured()) throw bad("Add a Composio API key first.");
+    const b = await c.req.json();
+    const rawSlug = String(need(b.slug, "slug")).trim().toLowerCase();
+    if (!/^[a-z0-9][a-z0-9_-]{0,80}$/.test(rawSlug)) throw bad("Invalid app slug");
+    const detail = await app.composio.getAppDetail(rawSlug, true);
+    if (!detail) throw new HttpError(404, "App not found in catalog");
+
+    const reconnectId = typeof b.reconnectId === "string" ? b.reconnectId.trim() : "";
+    let existingReconnect: any = null;
+    if (reconnectId) {
+      existingReconnect = db.prepare("SELECT * FROM connections WHERE id = ? AND app = 'composio'").get(reconnectId) as any;
+      if (!existingReconnect || json<any>(existingReconnect.config, {}).slug !== rawSlug) {
+        throw new HttpError(404, "Connection not found");
+      }
+    }
+
+    const identity: "agent" | "user" = existingReconnect
+      ? existingReconnect.identity
+      : b.identity === "user"
+        ? "user"
+        : "agent";
+    const ownerUserId = existingReconnect ? existingReconnect.owner_user_id : identity === "user" ? u.id : "";
+    const composioUserId = app.composio.composioUserIdFor(identity, ownerUserId || u.id);
+
+    // Determine alias when connecting a second account of the same app for the same Composio user
+    const existingSame = (db.prepare("SELECT id, config FROM connections WHERE app = 'composio'").all() as any[]).filter((r) => {
+      if (existingReconnect && r.id === existingReconnect.id) return false;
+      const rc = json<any>(r.config, {});
+      return rc.slug === rawSlug && rc.composioUserId === composioUserId;
+    });
+    const rawAlias = typeof b.alias === "string" ? b.alias.trim().slice(0, 48) : "";
+    const alias = rawAlias || (existingSame.length > 0 ? `${rawSlug}_${existingSame.length + 1}` : "");
+
+    // Case 1: No-auth toolkit connects at once
+    if (detail.authMode === "no_auth") {
+      let tools: CatalogToolDef[];
+      try {
+        tools = await app.composio.fetchToolkitTools(rawSlug);
+      } catch (e) {
+        throw bad((e as Error).message);
+      }
+      const ts = now();
+      if (existingReconnect) {
+        const oldCfg = json<any>(existingReconnect.config, {});
+        const validSet = new Set(tools.map((t) => t.toolName));
+        const kept = Array.isArray(oldCfg.enabledTools) ? oldCfg.enabledTools.filter((n: string) => validSet.has(n)) : [];
+        const nextCfg = {
+          ...oldCfg,
+          slug: rawSlug,
+          appName: detail.name,
+          connectedAccountId: "",
+          composioUserId,
+          accountLabel: "No sign-in",
+          noAuth: true,
+          authScheme: "NO_AUTH",
+          tools,
+          enabledTools: kept.length ? kept : pickDefaultEnabledTools(tools),
+          toolsFetchedAt: ts,
+          lastError: "",
+        };
+        db.prepare("UPDATE connections SET config = ?, status = 'ok' WHERE id = ?").run(JSON.stringify(nextCfg), existingReconnect.id);
+        return c.json({ mode: "connected", connection: connOut(db.prepare("SELECT * FROM connections WHERE id = ?").get(existingReconnect.id)) });
+      }
+      const cid = id("conn_");
+      const cfg = {
+        slug: rawSlug,
+        appName: detail.name,
+        connectedAccountId: "",
+        composioUserId,
+        accountLabel: "No sign-in",
+        noAuth: true,
+        authScheme: "NO_AUTH",
+        tools,
+        enabledTools: pickDefaultEnabledTools(tools),
+        toolsFetchedAt: ts,
+      };
+      const connName = uniqueCatalogConnName(detail.name);
+      db.prepare("INSERT INTO connections(id, app, name, identity, owner_user_id, secret_id, config, status, created_at) VALUES(?,?,?,?,?,?,?,?,?)").run(
+        cid,
+        "composio",
+        connName,
+        identity,
+        ownerUserId,
+        "",
+        JSON.stringify(cfg),
+        "ok",
+        ts,
+      );
+      if (identity === "user") gateway.setGrants("connection", cid, [{ type: "workspace" }]);
+      return c.json({ mode: "connected", connection: connOut(db.prepare("SELECT * FROM connections WHERE id = ?").get(cid)) });
+    }
+
+    // Case 2: OAuth / Connect Link flow
+    if (detail.authMode === "oauth") {
+      const state = createCatalogState(c, {
+        slug: rawSlug,
+        userId: u.id,
+        identity,
+        composioUserId,
+        reconnectId,
+        alias,
+      });
+      const callbackUrl = `${oauthOrigin(c)}/api/catalog/callback?state=${encodeURIComponent(state)}`;
+      try {
+        const link = await app.composio.startConnectLink({
+          slug: rawSlug,
+          composioUserId,
+          callbackUrl,
+          alias: alias || undefined,
+        });
+        db.prepare("UPDATE catalog_states SET connected_account_id = ? WHERE state = ?").run(link.connectedAccountId, state);
+        return c.json({ mode: "redirect", url: link.redirectUrl });
+      } catch (e) {
+        db.prepare("DELETE FROM catalog_states WHERE state = ?").run(state);
+        throw bad((e as Error).message);
+      }
+    }
+
+    // Case 3: API-key / Basic / Bearer flow (fields forwarded directly to Composio, never stored locally)
+    if (detail.authMode === "api_key") {
+      const inputFields: Record<string, string> = {};
+      const rawFields = b.fields && typeof b.fields === "object" && !Array.isArray(b.fields) ? (b.fields as Record<string, unknown>) : {};
+      for (const f of detail.fields) {
+        const v = String(rawFields[f.name] ?? "").trim();
+        if (f.required && !v) throw bad(`${f.label} is required.`);
+        if (v.length > 4000) throw bad(`${f.label} is too long.`);
+        if (v) inputFields[f.name] = v;
+      }
+      // Also allow any extra string fields explicitly provided (capped) if detail.fields was minimal
+      for (const [k, rawV] of Object.entries(rawFields)) {
+        if (k in inputFields) continue;
+        if (!/^[a-z0-9_.-]{1,64}$/i.test(k)) continue;
+        const v = String(rawV ?? "").trim();
+        if (v && v.length <= 4000) inputFields[k] = v;
+      }
+      try {
+        const ca = await app.composio.connectWithFields({
+          slug: rawSlug,
+          composioUserId,
+          authScheme: detail.authScheme || "API_KEY",
+          fields: inputFields,
+          alias: alias || undefined,
+        });
+        const tools = await app.composio.fetchToolkitTools(rawSlug);
+        const ts = now();
+        if (existingReconnect) {
+          const oldCfg = json<any>(existingReconnect.config, {});
+          const validSet = new Set(tools.map((t) => t.toolName));
+          const kept = Array.isArray(oldCfg.enabledTools) ? oldCfg.enabledTools.filter((n: string) => validSet.has(n)) : [];
+          const nextCfg = {
+            ...oldCfg,
+            slug: rawSlug,
+            appName: detail.name,
+            connectedAccountId: ca.connectedAccountId,
+            composioUserId,
+            accountLabel: ca.accountLabel,
+            noAuth: false,
+            authScheme: detail.authScheme || "API_KEY",
+            tools,
+            enabledTools: kept.length ? kept : pickDefaultEnabledTools(tools),
+            toolsFetchedAt: ts,
+            lastError: "",
+          };
+          db.prepare("UPDATE connections SET config = ?, status = 'ok' WHERE id = ?").run(JSON.stringify(nextCfg), existingReconnect.id);
+          return c.json({ mode: "connected", connection: connOut(db.prepare("SELECT * FROM connections WHERE id = ?").get(existingReconnect.id)) });
+        }
+        const cid = id("conn_");
+        const cfg = {
+          slug: rawSlug,
+          appName: detail.name,
+          connectedAccountId: ca.connectedAccountId,
+          composioUserId,
+          accountLabel: ca.accountLabel,
+          noAuth: false,
+          authScheme: detail.authScheme || "API_KEY",
+          tools,
+          enabledTools: pickDefaultEnabledTools(tools),
+          toolsFetchedAt: ts,
+        };
+        const connName = uniqueCatalogConnName(detail.name);
+        db.prepare("INSERT INTO connections(id, app, name, identity, owner_user_id, secret_id, config, status, created_at) VALUES(?,?,?,?,?,?,?,?,?)").run(
+          cid,
+          "composio",
+          connName,
+          identity,
+          ownerUserId,
+          "",
+          JSON.stringify(cfg),
+          "ok",
+          ts,
+        );
+        if (identity === "user") gateway.setGrants("connection", cid, [{ type: "workspace" }]);
+        return c.json({ mode: "connected", connection: connOut(db.prepare("SELECT * FROM connections WHERE id = ?").get(cid)) });
+      } catch (e) {
+        throw bad((e as Error).message);
+      }
+    }
+
+    throw bad(`${detail.name} uses an authentication method that must be configured directly in Composio.`);
   });
   // The app catalog for Settings > Apps (no secrets, no code: just what the form needs)
   api.get("/api/apps/catalog", (c) => {
@@ -2678,6 +3175,52 @@ export function buildApi(app: App): Hono<Env> {
       if (["allow", "ask", "block"].includes(String(d))) gateway.setPolicy("connection", r.id, tool, d as any);
     return c.json({ connection: connOut(r) });
   });
+  api.put("/api/connections/:id/tools", async (c) => {
+    requireRole(c.get("user"), "builder");
+    const r = db.prepare("SELECT * FROM connections WHERE id = ?").get(c.req.param("id")) as any;
+    if (!r || r.app !== "composio") throw new HttpError(404, "not found");
+    const b = await c.req.json();
+    if (!Array.isArray(b.enabledTools)) throw bad("enabledTools must be a list of tool names");
+    const cfg = json<any>(r.config, {});
+    const known = new Set<string>((Array.isArray(cfg.tools) ? cfg.tools : []).map((t: any) => String(t.toolName)));
+    const next: string[] = [];
+    for (const item of b.enabledTools) {
+      const name = String(item ?? "");
+      if (known.has(name) && !next.includes(name)) next.push(name);
+      if (next.length >= 200) break;
+    }
+    cfg.enabledTools = next;
+    db.prepare("UPDATE connections SET config = ? WHERE id = ?").run(JSON.stringify(cfg), r.id);
+    const allComposio = db.prepare("SELECT config FROM connections WHERE app = 'composio' AND status = 'ok'").all() as any[];
+    const totalEnabled = allComposio.reduce((sum, row) => {
+      const rc = json<any>(row.config, {});
+      return sum + (Array.isArray(rc.enabledTools) ? rc.enabledTools.length : 0);
+    }, 0);
+    return c.json({
+      connection: connOut(db.prepare("SELECT * FROM connections WHERE id = ?").get(r.id)),
+      totalEnabledCatalogTools: totalEnabled,
+      enabledToolCap: MAX_CATALOG_TOOLS_PER_AGENT,
+    });
+  });
+  api.post("/api/connections/:id/refresh-tools", async (c) => {
+    requireRole(c.get("user"), "builder");
+    const r = db.prepare("SELECT * FROM connections WHERE id = ?").get(c.req.param("id")) as any;
+    if (!r || r.app !== "composio") throw new HttpError(404, "not found");
+    const cfg = json<any>(r.config, {});
+    if (!cfg.slug) throw bad("Missing toolkit slug");
+    try {
+      const tools = await app.composio.fetchToolkitTools(String(cfg.slug));
+      const valid = new Set(tools.map((t) => t.toolName));
+      const kept = Array.isArray(cfg.enabledTools) ? cfg.enabledTools.filter((n: string) => valid.has(n)) : [];
+      cfg.tools = tools;
+      cfg.enabledTools = kept.length ? kept : pickDefaultEnabledTools(tools);
+      cfg.toolsFetchedAt = now();
+      db.prepare("UPDATE connections SET config = ? WHERE id = ?").run(JSON.stringify(cfg), r.id);
+      return c.json({ connection: connOut(db.prepare("SELECT * FROM connections WHERE id = ?").get(r.id)) });
+    } catch (e) {
+      throw bad((e as Error).message);
+    }
+  });
   api.delete("/api/connections/:id", async (c) => {
     requireRole(c.get("user"), "builder");
     const r = db.prepare("SELECT * FROM connections WHERE id = ?").get(c.req.param("id")) as any;
@@ -2691,6 +3234,16 @@ export function buildApi(app: App): Hono<Env> {
         }
       } catch {
         // Best effort revocation; always remove locally.
+      }
+    }
+    if (r.app === "composio") {
+      const cfg = json<any>(r.config, {});
+      if (cfg.connectedAccountId && app.composio.isConfigured()) {
+        try {
+          await app.composio.deleteConnectedAccount(String(cfg.connectedAccountId));
+        } catch {
+          // Best effort at Composio; always remove locally so a revoked key cannot trap a connection.
+        }
       }
     }
     if (r.secret_id) gateway.deleteSecret(r.secret_id);
@@ -2723,7 +3276,7 @@ export function buildApi(app: App): Hono<Env> {
       cfg.baseUrl = String(b.baseUrl).replace(/\/+$/, "");
     }
     db.prepare("UPDATE connections SET config = ? WHERE id = ?").run(JSON.stringify(cfg), r.id);
-    if (typeof b.secret === "string" && b.secret && r.app !== "oauth") {
+    if (typeof b.secret === "string" && b.secret && r.app !== "oauth" && r.app !== "composio") {
       if (r.secret_id) gateway.deleteSecret(r.secret_id);
       db.prepare("UPDATE connections SET secret_id = ?, status = 'ok' WHERE id = ?").run(gateway.putSecret(`connection:${r.id}`, b.secret), r.id);
     }
@@ -2741,6 +3294,28 @@ export function buildApi(app: App): Hono<Env> {
     if (!(r.identity === "user" && r.owner_user_id === tu.id)) requireRole(tu, "builder");
     const cfg = json<any>(r.config, {});
     try {
+      if (r.app === "composio") {
+        if (!app.composio.isConfigured()) return c.json({ ok: false, detail: "Composio API key is not set." });
+        if (cfg.noAuth || !cfg.connectedAccountId) {
+          const chk = await app.composio.testKey();
+          return c.json({ ok: chk.ok, detail: chk.ok ? "Connected (no sign-in needed)" : chk.detail });
+        }
+        try {
+          const ca = await app.composio.getConnectedAccount(String(cfg.connectedAccountId));
+          if (ca.status === "ACTIVE") {
+            if (r.status !== "ok") db.prepare("UPDATE connections SET status = 'ok' WHERE id = ?").run(r.id);
+            return c.json({ ok: true, detail: ca.accountLabel ? `Connected: ${ca.accountLabel}` : "Connected" });
+          }
+          db.prepare("UPDATE connections SET status = 'needs_reconnect' WHERE id = ?").run(r.id);
+          return c.json({ ok: false, detail: `${r.name} needs reconnecting (status: ${ca.status.toLowerCase()}).` });
+        } catch (e) {
+          if (e instanceof ComposioError && (e.isExpiredConnection || e.status === 404)) {
+            db.prepare("UPDATE connections SET status = 'needs_reconnect' WHERE id = ?").run(r.id);
+            return c.json({ ok: false, detail: `${r.name} needs reconnecting.` });
+          }
+          throw e;
+        }
+      }
       if (r.app === "oauth") {
         const p = cfg.preset ? preset(cfg.preset) : undefined;
         if (!p) return c.json({ ok: false, detail: "Unknown app" });
@@ -3094,6 +3669,7 @@ export function buildApi(app: App): Hono<Env> {
       status: r.status,
       result: r.result,
       costMicros: r.cost_micros,
+      requestId: r.request_id || undefined,
       ts: r.ts,
     }));
     return c.json({ calls: rows });
@@ -3181,6 +3757,8 @@ export function buildApi(app: App): Hono<Env> {
       browserReason: br.reason,
       browserEgressMode: br.egressMode,
       browserDockerAvailable: br.dockerAvailable,
+      autoApprovalsEnabled: getAutoApprovalsEnabled(db),
+      alwaysAskRules: getAlwaysAskRules(db),
     });
   });
   api.put("/api/settings", async (c) => {
@@ -3190,6 +3768,16 @@ export function buildApi(app: App): Hono<Env> {
     if (b.monthlyLimitCents !== undefined) setSetting(db, "monthly_limit_cents", String(Math.max(0, Math.round(Number(b.monthlyLimitCents) || 0))));
     if (b.sandboxMemory && /^\d+[mg]$/.test(b.sandboxMemory)) setSetting(db, "sandbox_memory", b.sandboxMemory);
     if (b.publicPagesEnabled !== undefined) setSetting(db, "public_pages_enabled", b.publicPagesEnabled ? "1" : "0");
+    if (b.autoApprovalsEnabled !== undefined) setAutoApprovalsEnabled(db, !!b.autoApprovalsEnabled);
+    if (b.resetAlwaysAskRules === true) {
+      resetAlwaysAskRules(db);
+    } else if (b.alwaysAskRules !== undefined) {
+      try {
+        saveAlwaysAskRules(db, b.alwaysAskRules);
+      } catch (e) {
+        throw bad((e as Error).message);
+      }
+    }
     if (b.browserEnabled !== undefined || b.browserIdleMin !== undefined || b.browserMax !== undefined) {
       app.browser.updateSettings({
         enabled: b.browserEnabled !== undefined ? !!b.browserEnabled : undefined,
@@ -3197,7 +3785,11 @@ export function buildApi(app: App): Hono<Env> {
         maxBrowsers: b.browserMax !== undefined ? Number(b.browserMax) : undefined,
       });
     }
-    return c.json({ ok: true });
+    return c.json({
+      ok: true,
+      autoApprovalsEnabled: getAutoApprovalsEnabled(db),
+      alwaysAskRules: getAlwaysAskRules(db),
+    });
   });
 
   // ---------------------------------------------------------------- outgoing email

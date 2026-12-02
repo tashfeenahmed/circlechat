@@ -4,6 +4,10 @@ All notable changes to CircleChat are listed here. The format follows [Keep a Ch
 
 ## [Unreleased]
 
+- **App catalog through Composio:** browse paged results (24 apps per page on desktop, 12 on phones, URL-synced) and connect ~2,000 more apps alongside the 32 built-in apps using one workspace Composio API key (`Settings, App catalog` or `CIRCLECHAT_COMPOSIO_KEY`), with Connect Link OAuth, API-key and no-sign-in flows, per-app tool toggles and paged tool lists, `app_tool_search` / `app_tool_run` discovery tools, cached server-side logo proxying, daily/monthly call counters and provider `requestId` tracking in the tool log.
+- **Agent Approvals ("Work on its own"):** clear **Approvals** control on each agent profile (**Ask first** vs **Work on its own** with confirmation and audit logging), a **Works on its own** badge on status chips and profiles, quiet one-line chat notes with **Details** and **Ask first again**, **Stop asking for `<agent>`** on approval cards for builders, and admin **Settings, Approvals** controls for the workspace switch and editable **Always ask** guard-rail list.
+- **Composer `+` menu:** replaced the separate attach and `@` buttons in the chat composer with one `+` button that opens a keyboard-accessible popover (bottom sheet on phones) with **Attach a file** and **Mention someone**.
+
 ## [2.1.0] - 2026-12-02
 
 CircleChat 2.1 turns shared agent chats into a full workspace with living pages, a files library, per-agent sandboxed browsers and call-style voice mode.

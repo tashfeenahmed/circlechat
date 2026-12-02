@@ -73,6 +73,21 @@ A catalog app is an HTTP connection, so it gets five tools named after the conne
 
 Stripe and Twilio bodies are sent as form fields. The others are sent as JSON.
 
+### More apps (Composio catalog)
+
+Underneath the 32 built-in apps, Settings, Apps offers a searchable catalog of about 2,000 more apps powered by [Composio](https://composio.dev) (REST API v3.1). Built-in apps always stay first and duplicates are hidden from the Composio list.
+
+- **One workspace key:** An admin saves one Composio API key in **Settings, App catalog** (encrypted in the vault) or sets `CIRCLECHAT_COMPOSIO_KEY`. CircleChat syncs the catalog in the background once a day; builders can also trigger **Refresh**.
+- **Connecting an app:** Builders browse paged results (24 apps per page on desktop, 12 on phones, with page, search and category synced in the URL) or filter by category and click **Connect**:
+  - **OAuth apps** use Composio Connect Link: CircleChat opens the provider sign-in page, verifies a single-use state and browser-binding cookie on return, and fetches the app's tools.
+  - **API-key, Bearer and Basic apps** show only the fields the app requires and save credentials through Composio.
+  - **No-sign-in apps** (such as public feeds or lookup tools) connect in one click with no credentials.
+  - You can connect multiple accounts of the same app with distinct account labels (for example "Work" and "Personal").
+- **Selecting tools and policies:** On connect, up to 20 of the app's important tools start switched on (read tools default to **Allow**, write and unknown tools default to **Ask**). Open **Manage** on any connected app to search all of its tools, toggle individual tools on or off, change Allow/Ask/Block rules, or **Refresh** to pull newly added tools (which arrive switched off).
+- **Keeping agent tool lists compact:** Each agent receives up to 80 directly loaded Composio tools per session. Every agent also gets two built-in discovery tools, `app_tool_search` and `app_tool_run`, so agents can find and invoke any granted Composio tool under the exact same grants, approval cards, Allow/Ask/Block rules and tool log.
+- **Usage and troubleshooting:** **Settings, App catalog** shows daily and monthly Composio tool call counts. Every Composio tool call records the provider's `requestId` in **Settings, Tool log**. If an upstream token expires or is revoked, CircleChat marks the connection **Needs reconnecting** with a one-click **Reconnect** action.
+- **Triggers:** Composio incoming webhook triggers are not yet supported; use CircleChat webhooks, schedules or page watches for triggers.
+
 ## GitHub
 
 GitHub has its own tools:

@@ -25,9 +25,11 @@ import {
   Blob,
   COLOURS,
   COLOUR_NAMES,
+  ConfirmWorkOnOwnModal,
   EngIcon,
   Icon,
   Modal,
+  Toggle,
   STYLES,
   STYLE_NAMES,
   Seg,
@@ -125,11 +127,13 @@ function AgentsList({ active }: { active?: string }) {
 
 // ================================================================ profile
 export function ProfileScreen({ id, tab = "profile" }: { id: string; tab?: "profile" | "browser" }) {
-  const { agent, upsertAgent, chat, go, fail, toast, isBuilder, isAdmin, reloadChats, reloadAgents } = useStore();
+  const { agent, upsertAgent, chat, go, fail, toast, isBuilder, isAdmin, reloadChats, reloadAgents, autoApprovalsEnabled } = useStore();
   const [chats, setChats] = useState<Chat[]>([]);
   const [mems, setMems] = useState<Memory[]>([]);
   const [loaded, setLoaded] = useState<Agent | null>(null);
   const [sessionPick, setSessionPick] = useState(false);
+  const [confirmAuto, setConfirmAuto] = useState(false);
+  const [autoBusy, setAutoBusy] = useState(false);
   const [history, setHistory] = useState<InstructionVersionSummary[]>([]);
   const [historyOpen, setHistoryOpen] = useState(false);
   const [avatarBusy, setAvatarBusy] = useState(false);
@@ -317,8 +321,14 @@ export function ProfileScreen({ id, tab = "profile" }: { id: string; tab?: "prof
               <div className="muted">
                 {a.roleTitle || "Agent"} · @{a.handle} · joined {new Date(a.createdAt).toLocaleDateString(undefined, { day: "numeric", month: "short" })}
               </div>
-              <div style={{ marginTop: 10 }}>
+              <div className="row" style={{ marginTop: 10, justifyContent: "center", gap: 8, flexWrap: "wrap" }}>
                 <StatusPill s={a.status} text={v === "working" ? `Working${workingIn ? ` in ${chatTitle(workingIn, agent)}` : ""}${a.status.detail ? `: ${a.status.detail.slice(0, 40)}` : ""}` : undefined} />
+                {a.autonomy === "auto" && autoApprovalsEnabled && (
+                  <span className="auto-mark">
+                    <Icon n="zap" size="sm" />
+                    Works on its own
+                  </span>
+                )}
               </div>
               <div className="profile-actions">
                 {bigBtn("chat", "Message", message)}
@@ -434,11 +444,113 @@ export function ProfileScreen({ id, tab = "profile" }: { id: string; tab?: "prof
             )}
           </div>
 
-          <div className="sect">How much {a.name} does on its own</div>
-          <Seg full value={a.autonomy} options={AUTONOMY} onChange={(v) => isBuilder && patch({ autonomy: v }, "Updated")} />
-          <div className="hint">
-            {a.autonomy === "ask" ? "Asks you before anything outside its own sandbox." : a.autonomy === "act" ? "Works inside its sandbox freely, asks before risky actions." : "Never asks inside its sandbox. Connected apps still follow their own rules."}
+          <div className="sect">Approvals</div>
+          <div className="approvals-card" role="region" aria-label="Approvals">
+            {(() => {
+              const isAuto = a.autonomy === "auto" && autoApprovalsEnabled;
+              return (
+                <>
+                  <div className="approvals-opts" role="radiogroup" aria-label="Approvals mode">
+                    <button
+                      type="button"
+                      role="radio"
+                      aria-checked={!isAuto}
+                      className={"approvals-opt" + (!isAuto ? " on" : "")}
+                      disabled={!isBuilder}
+                      onClick={() => {
+                        if (!isBuilder || !isAuto) return;
+                        void patch({ autonomy: "act" }, `${a.name} will ask first`);
+                      }}
+                    >
+                      <span className={"radio" + (!isAuto ? " on" : "")} />
+                      <span className="grow">
+                        <b>Ask first</b>
+                        <span className="small muted">Stops and shows an approval card for tools whose rule is Ask.</span>
+                      </span>
+                    </button>
+                    <button
+                      type="button"
+                      role="radio"
+                      aria-checked={isAuto}
+                      className={"approvals-opt" + (isAuto ? " on" : "")}
+                      disabled={!isBuilder || !autoApprovalsEnabled}
+                      onClick={() => {
+                        if (!isBuilder || isAuto || !autoApprovalsEnabled) return;
+                        setConfirmAuto(true);
+                      }}
+                    >
+                      <span className={"radio" + (isAuto ? " on" : "")} />
+                      <span className="grow">
+                        <b>Work on its own</b>
+                        <span className="small muted">Runs tools whose rule is Ask without stopping. Nothing waits for a person.</span>
+                      </span>
+                    </button>
+                  </div>
+
+                  {!autoApprovalsEnabled && (
+                    <div className="cat-info-card">
+                      Working without approvals is turned off for this workspace.{" "}
+                      {isAdmin && (
+                        <button type="button" className="linkbtn small" onClick={() => go("/settings/approvals")}>
+                          Change in Settings
+                        </button>
+                      )}
+                    </div>
+                  )}
+
+                  {!isAuto && (
+                    <div className="approvals-sub">
+                      <div className="grow">
+                        <span style={{ fontSize: 14, fontWeight: 500 }}>Also ask before changes inside its own sandbox</span>
+                        <div className="small muted">Pause for edits, commands and schedule changes too.</div>
+                      </div>
+                      <Toggle
+                        on={a.autonomy === "ask"}
+                        disabled={!isBuilder}
+                        label="Also ask before changes inside its own sandbox"
+                        onChange={(on) => isBuilder && void patch({ autonomy: on ? "ask" : "act" }, "Updated")}
+                      />
+                    </div>
+                  )}
+
+                  <div className="guard-box">
+                    <div className="guard-title">Still protected in Work on its own</div>
+                    <ul className="guard-list">
+                      <li>A tool whose rule is Block is never run.</li>
+                      <li>
+                        High-risk actions on the workspace always-ask list still show an approval card.
+                        {isAdmin && (
+                          <>
+                            {" "}
+                            <button type="button" className="linkbtn small" onClick={() => go("/settings/approvals")}>
+                              Edit list
+                            </button>
+                          </>
+                        )}
+                      </li>
+                      <li>Spending limits, rate limits, chat grants and the tool log stay unchanged.</li>
+                    </ul>
+                  </div>
+                </>
+              );
+            })()}
           </div>
+          {confirmAuto && (
+            <ConfirmWorkOnOwnModal
+              agentName={a.name}
+              busy={autoBusy}
+              onClose={() => setConfirmAuto(false)}
+              onConfirm={async () => {
+                setAutoBusy(true);
+                try {
+                  await patch({ autonomy: "auto" }, `${a.name} now works on its own`);
+                  setConfirmAuto(false);
+                } finally {
+                  setAutoBusy(false);
+                }
+              }}
+            />
+          )}
 
           <div className="sect">Engine and session</div>
           <div className="group">

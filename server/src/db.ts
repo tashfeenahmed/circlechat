@@ -103,7 +103,7 @@ CREATE TABLE IF NOT EXISTS tool_calls (
   seq INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT UNIQUE NOT NULL, agent_id TEXT NOT NULL, chat_id TEXT NOT NULL DEFAULT '',
   tool TEXT NOT NULL, args TEXT NOT NULL DEFAULT '{}', as_identity TEXT NOT NULL DEFAULT '',
   approval TEXT NOT NULL DEFAULT '', status TEXT NOT NULL, result TEXT NOT NULL DEFAULT '',
-  cost_micros INTEGER NOT NULL DEFAULT 0, ts INTEGER NOT NULL, prev_hash TEXT NOT NULL, hash TEXT NOT NULL
+  cost_micros INTEGER NOT NULL DEFAULT 0, request_id TEXT NOT NULL DEFAULT '', ts INTEGER NOT NULL, prev_hash TEXT NOT NULL, hash TEXT NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS memories (
@@ -412,6 +412,42 @@ CREATE TABLE IF NOT EXISTS logins (
   last_used_at INTEGER,
   last_used_by TEXT NOT NULL DEFAULT ''
 );
+
+CREATE TABLE IF NOT EXISTS catalog_apps (
+  slug TEXT PRIMARY KEY,
+  name TEXT NOT NULL,
+  description TEXT NOT NULL DEFAULT '',
+  categories TEXT NOT NULL DEFAULT '[]',
+  logo_url TEXT NOT NULL DEFAULT '',
+  auth_schemes TEXT NOT NULL DEFAULT '[]',
+  managed_auth_schemes TEXT NOT NULL DEFAULT '[]',
+  no_auth INTEGER NOT NULL DEFAULT 0,
+  tools_count INTEGER NOT NULL DEFAULT 0,
+  triggers_count INTEGER NOT NULL DEFAULT 0,
+  deprecated INTEGER NOT NULL DEFAULT 0,
+  rank INTEGER NOT NULL DEFAULT 0,
+  fetched_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS catalog_apps_rank ON catalog_apps(deprecated, rank);
+
+CREATE TABLE IF NOT EXISTS catalog_states (
+  state TEXT PRIMARY KEY,
+  slug TEXT NOT NULL,
+  user_id TEXT NOT NULL,
+  identity TEXT NOT NULL CHECK (identity IN ('agent','user')),
+  composio_user_id TEXT NOT NULL,
+  connected_account_id TEXT NOT NULL DEFAULT '',
+  reconnect_id TEXT NOT NULL DEFAULT '',
+  alias TEXT NOT NULL DEFAULT '',
+  browser_hash TEXT NOT NULL,
+  expires_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS catalog_states_expires ON catalog_states(expires_at);
+
+CREATE TABLE IF NOT EXISTS catalog_calls (
+  day TEXT PRIMARY KEY,
+  count INTEGER NOT NULL DEFAULT 0
+);
 `;
 
 // Columns added to existing tables after 2.0. CREATE TABLE IF NOT EXISTS does not change a table that
@@ -439,6 +475,7 @@ const ADDED_COLUMNS: [table: string, column: string, definition: string][] = [
   ["triggers", "watch_url", "TEXT NOT NULL DEFAULT ''"],
   ["triggers", "watch_config", "TEXT NOT NULL DEFAULT '{}'"],
   ["triggers", "watch_state", "TEXT NOT NULL DEFAULT '{}'"],
+  ["tool_calls", "request_id", "TEXT NOT NULL DEFAULT ''"],
 ];
 
 function addMissingColumns(db: DB): void {

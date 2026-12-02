@@ -13,6 +13,7 @@ export interface ToolCallRecord {
   status: "ok" | "error" | "blocked" | "denied" | "pending" | "started";
   result?: string;
   costMicros?: number;
+  requestId?: string;
 }
 
 const GENESIS = "0".repeat(64);
@@ -28,9 +29,12 @@ function canonical(r: {
   status: string;
   result: string;
   cost_micros: number;
+  request_id?: string;
   ts: number;
 }): string {
-  return JSON.stringify([r.id, r.agent_id, r.chat_id, r.tool, r.args, r.as_identity, r.approval, r.status, r.result, r.cost_micros, r.ts]);
+  const base: unknown[] = [r.id, r.agent_id, r.chat_id, r.tool, r.args, r.as_identity, r.approval, r.status, r.result, r.cost_micros, r.ts];
+  if (r.request_id) base.push(r.request_id);
+  return JSON.stringify(base);
 }
 
 export function appendToolCall(db: DB, rec: ToolCallRecord): string {
@@ -47,13 +51,14 @@ export function appendToolCall(db: DB, rec: ToolCallRecord): string {
     status: rec.status,
     result: redact(rec.result ?? "").slice(0, 2000),
     cost_micros: rec.costMicros ?? 0,
+    request_id: String(rec.requestId ?? "").slice(0, 120),
     ts: Date.now(),
   };
   const hash = sha256(prev + canonical(row));
   db.prepare(
-    `INSERT INTO tool_calls(id, agent_id, chat_id, tool, args, as_identity, approval, status, result, cost_micros, ts, prev_hash, hash)
-     VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)`,
-  ).run(row.id, row.agent_id, row.chat_id, row.tool, row.args, row.as_identity, row.approval, row.status, row.result, row.cost_micros, row.ts, prev, hash);
+    `INSERT INTO tool_calls(id, agent_id, chat_id, tool, args, as_identity, approval, status, result, cost_micros, request_id, ts, prev_hash, hash)
+     VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+  ).run(row.id, row.agent_id, row.chat_id, row.tool, row.args, row.as_identity, row.approval, row.status, row.result, row.cost_micros, row.request_id, row.ts, prev, hash);
   return row.id;
 }
 
@@ -74,6 +79,7 @@ export function redact(s: string): string {
   return s
     .replace(/(gh[pousr]_[A-Za-z0-9]{20,})/g, "[redacted]")
     .replace(/(sk-[A-Za-z0-9_-]{16,})/g, "[redacted]")
+    .replace(/(ak_[A-Za-z0-9_-]{12,})/g, "[redacted]")
     .replace(/(xox[abpr]-[A-Za-z0-9-]{10,})/g, "[redacted]")
     .replace(/(ya29\.[A-Za-z0-9._-]{20,})/g, "[redacted]")
     .replace(/(1\/\/[A-Za-z0-9._-]{20,})/g, "[redacted]")
