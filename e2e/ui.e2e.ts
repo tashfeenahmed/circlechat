@@ -2157,15 +2157,15 @@ test("Agent mailbox UI: guided setup wizard, connected card, incoming email card
   assert.ok(!(await page.content()).includes("–"), "no en dashes on email chat");
 });
 
-test("Agent mailbox guide screenshots: real Gmail/Yahoo/iCloud screenshots, lightbox, Outlook fallback, Fastmail rule and guarded seam", async () => {
+test("Agent mailbox guide screenshots: real Gmail/Yahoo/iCloud screenshots, lightbox, Outlook OAuth illustrations, Fastmail rule and guarded seam", async () => {
   const { createServer } = await import("node:http");
-  // Tiny valid 1x1 blue PNG served locally for testing the guarded test seam on Outlook and Fastmail.
+  // Tiny valid 1x1 blue PNG served locally for testing the guarded test seam on Other, Outlook and Fastmail.
   const tinyPng = Buffer.from(
     "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkWPjfDwAEfQHzbpFsPDAAAAAElFTkSuQmCC",
     "base64",
   );
   const imgServer = createServer((req, res) => {
-    if (req.url === "/outlook-1.png") {
+    if (req.url === "/other-1.png") {
       res.writeHead(200, { "content-type": "image/png", "cache-control": "no-store" }).end(tinyPng);
       return;
     }
@@ -2173,7 +2173,7 @@ test("Agent mailbox guide screenshots: real Gmail/Yahoo/iCloud screenshots, ligh
   });
   await new Promise<void>((r) => imgServer.listen(0, "127.0.0.1", r));
   const imgPort = (imgServer.address() as any).port;
-  const shotUrl1 = `http://127.0.0.1:${imgPort}/outlook-1.png`;
+  const shotUrl1 = `http://127.0.0.1:${imgPort}/other-1.png`;
 
   const sage = (await api.get("/api/agents")).json.agents.find((a: any) => a.handle === "sage");
   const p = await browser.newPage();
@@ -2185,12 +2185,20 @@ test("Agent mailbox guide screenshots: real Gmail/Yahoo/iCloud screenshots, ligh
     await p.evaluateOnNewDocument(
       (u1: string) => {
         (window as any).__ccMailGuideShots = {
+          "other-1": {
+            src: u1,
+            width: 1600,
+            height: 1000,
+            alt: "Mail provider IMAP settings",
+            marker: { x: 64, y: 48 },
+            capturedOn: "2026-12-01",
+          },
           "outlook-1": {
             src: u1,
             width: 1600,
             height: 1000,
-            alt: "Microsoft additional security options",
-            marker: { x: 64, y: 48 },
+            alt: "Outlook should never show a screenshot",
+            marker: { x: 50, y: 50 },
             capturedOn: "2026-12-01",
           },
           "fastmail-1": {
@@ -2211,14 +2219,14 @@ test("Agent mailbox guide screenshots: real Gmail/Yahoo/iCloud screenshots, ligh
     await openBtn1.click();
     await p.waitForSelector(".mb-wizard");
 
-    // Check Outlook without ?mailGuideTest=1 ignores window.__ccMailGuideShots and shows 3 illustrations.
-    const [outlookBtn1] = await p.$$("xpath/.//button[contains(., 'Outlook / Microsoft 365')]");
-    await outlookBtn1.click();
+    // Check Other without ?mailGuideTest=1 ignores window.__ccMailGuideShots and shows 3 illustrations.
+    const [otherBtn1] = await p.$$("xpath/.//button[contains(., 'Other')]");
+    await otherBtn1.click();
     const [nextA] = await p.$$("xpath/.//div[contains(@class,'mb-wiz-foot')]//button[normalize-space(.)='Next']");
     await nextA.click();
     await p.waitForSelector(".mb-guide-svg");
     assert.equal((await p.$$(".mb-guide-shot")).length, 0, "test seam ignored without ?mailGuideTest=1");
-    assert.equal((await p.$$(".mb-guide-svg")).length, 3, "Outlook keeps 3 illustrations");
+    assert.equal((await p.$$(".mb-guide-svg")).length, 3, "Other keeps 3 illustrations");
 
     // Check built-in Yahoo real screenshots + caption.
     const [backA] = await p.$$("xpath/.//div[contains(@class,'mb-wiz-foot')]//button[normalize-space(.)='Back']");
@@ -2245,14 +2253,14 @@ test("Agent mailbox guide screenshots: real Gmail/Yahoo/iCloud screenshots, ligh
     const icloudMarker = await p.$eval(".mb-guide-marker", (el) => el.textContent?.trim());
     assert.equal(icloudMarker, "2", "iCloud step 2 shows numbered marker");
 
-    // 2. With ?mailGuideTest=1 on loopback, injected outlook-1 renders real screenshot + marker + fallback illustrations and opens Lightbox.
+    // 2. With ?mailGuideTest=1 on loopback, injected other-1 renders real screenshot + marker + fallback illustrations and opens Lightbox.
     await p.goto(`${h.url}/agents/${sage.id}?mailGuideTest=1`, { waitUntil: "networkidle0" });
     await waitText(p, /Give Sage an email address/, "Sage empty mailbox panel (test seam)");
     const [openBtn2] = await p.$$("xpath/.//button[contains(., 'Connect a mailbox')]");
     await openBtn2.click();
     await p.waitForSelector(".mb-wizard");
-    const [outlookBtn2] = await p.$$("xpath/.//button[contains(., 'Outlook / Microsoft 365')]");
-    await outlookBtn2.click();
+    const [otherBtn2] = await p.$$("xpath/.//button[contains(., 'Other')]");
+    await otherBtn2.click();
     const [nextB] = await p.$$("xpath/.//div[contains(@class,'mb-wiz-foot')]//button[normalize-space(.)='Next']");
     await nextB.click();
 
@@ -2277,7 +2285,7 @@ test("Agent mailbox guide screenshots: real Gmail/Yahoo/iCloud screenshots, ligh
     });
     assert.equal(imgInfo.src, shotUrl1);
     assert.equal(imgInfo.loading, "lazy");
-    assert.equal(imgInfo.alt, "Microsoft additional security options");
+    assert.equal(imgInfo.alt, "Mail provider IMAP settings");
     assert.equal(imgInfo.ok, true, "PNG loaded cleanly");
 
     const markerInfo = await p.$eval(".mb-guide-marker", (el) => {
@@ -2295,7 +2303,19 @@ test("Agent mailbox guide screenshots: real Gmail/Yahoo/iCloud screenshots, ligh
     await waitFor(async () => (await p.$(".lightbox")) === null, "lightbox closed on Escape");
     assert.ok(await p.$(".mb-wizard"), "wizard stays open after closing lightbox with Escape");
 
-    // 3. Fastmail ignores fastmail-1 even when injected and keeps illustrations.
+    // 3. Outlook ignores outlook-1 even when injected and shows its 2 OAuth illustrations when unconfigured.
+    const [backO] = await p.$$("xpath/.//div[contains(@class,'mb-wiz-foot')]//button[normalize-space(.)='Back']");
+    await backO.click();
+    await p.waitForSelector(".mb-prov-grid");
+    const [outlookBtn] = await p.$$("xpath/.//button[contains(., 'Outlook / Microsoft 365')]");
+    await outlookBtn.click();
+    const [nextO] = await p.$$("xpath/.//div[contains(@class,'mb-wiz-foot')]//button[normalize-space(.)='Next']");
+    await nextO.click();
+    await waitText(p, /An admin adds a Microsoft app once[\s\S]*Sign in with Microsoft and approve access to mail/, "Outlook 2-step OAuth guide");
+    assert.equal((await p.$$(".mb-guide-shot")).length, 0, "Outlook never renders screenshots");
+    assert.equal((await p.$$(".mb-guide-svg")).length, 2, "Outlook renders 2 neutral OAuth illustrations");
+
+    // 4. Fastmail ignores fastmail-1 even when injected and keeps illustrations.
     const [backBtn] = await p.$$("xpath/.//div[contains(@class,'mb-wiz-foot')]//button[normalize-space(.)='Back']");
     await backBtn.click();
     await p.waitForSelector(".mb-prov-grid");
@@ -2310,6 +2330,178 @@ test("Agent mailbox guide screenshots: real Gmail/Yahoo/iCloud screenshots, ligh
     await p.close();
     imgServer.closeAllConnections?.();
     await new Promise<void>((r) => imgServer.close(() => r()));
+  }
+});
+
+test("Outlook mailbox OAuth UI: Settings permissions, wizard Sign in with Microsoft flow, connected Microsoft card and reauth state", async () => {
+  const { createSign, generateKeyPairSync } = await import("node:crypto");
+  const { publicKey, privateKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
+  const kid = "e2e-ms-mb-kid";
+  const pubJwk = { ...(publicKey.export({ format: "jwk" }) as Record<string, unknown>), kid, use: "sig", alg: "RS256" };
+  const signJwt = (payload: Record<string, unknown>) => {
+    const hPart = Buffer.from(JSON.stringify({ alg: "RS256", typ: "JWT", kid })).toString("base64url");
+    const pPart = Buffer.from(JSON.stringify(payload)).toString("base64url");
+    const signer = createSign("RSA-SHA256");
+    signer.update(`${hPart}.${pPart}`);
+    return `${hPart}.${pPart}.${signer.sign(privateKey).toString("base64url")}`;
+  };
+
+  const MS_ACCESS = "EwAoA8l6_e2e_outlook_access_tok_9876";
+  const MS_REFRESH = "M.R3_BL2_e2e_outlook_refresh_tok_9876";
+  const MS_CONSUMERS_TID = "9188040d-6c67-4c5b-b112-36a304b66dad";
+  let lastNonce = "";
+  const prevFetch = h.app.oauthFetch;
+  const prevFactory = h.app.mailboxes.clientFactory;
+
+  h.app.mailboxes.clientFactory = {
+    async resolveHost() {
+      return ["52.96.10.10"];
+    },
+    createImap() {
+      return {
+        async connect() {},
+        async mailboxOpen() {
+          return { uidValidity: 10, uidNext: 2, exists: 0 };
+        },
+        async fetchSince() {
+          return [];
+        },
+        async markSeen() {},
+        supportsIdle() {
+          return false;
+        },
+        async idle() {},
+        async logout() {},
+        close() {},
+      };
+    },
+    createSmtp() {
+      return {
+        async verify() {},
+        async sendMail(msg) {
+          return { messageId: msg.messageId };
+        },
+        close() {},
+      };
+    },
+  };
+  h.app.oauthFetch = (async (url: any) => {
+    const u = String(url);
+    if (u.includes("/discovery/v2.0/keys")) {
+      return new Response(JSON.stringify({ keys: [pubJwk] }), { status: 200 });
+    }
+    if (u.includes("/oauth2/v2.0/token")) {
+      return new Response(
+        JSON.stringify({
+          access_token: MS_ACCESS,
+          refresh_token: MS_REFRESH,
+          expires_in: 3600,
+          scope: "offline_access https://outlook.office.com/IMAP.AccessAsUser.All https://outlook.office.com/SMTP.Send",
+          id_token: signJwt({
+            iss: `https://login.microsoftonline.com/${MS_CONSUMERS_TID}/v2.0`,
+            aud: "e2e-ms-client-id",
+            tid: MS_CONSUMERS_TID,
+            sub: "ms-e2e-sage",
+            email: "sage.mail@outlook.com",
+            nonce: lastNonce,
+            exp: Math.floor(Date.now() / 1000) + 600,
+          }),
+        }),
+        { status: 200 },
+      );
+    }
+    return new Response("not found", { status: 404 });
+  }) as typeof fetch;
+
+  const existingAgents = (await api.get("/api/agents")).json.agents as any[];
+  const sage =
+    existingAgents.find((a) => a.handle === "sage") ??
+    (await api.post("/api/agents", { name: "Sage", handle: "sage", engine: "mock", sandbox: "local", roleTitle: "Helper" })).json.agent;
+  const outlookChat = (await api.post("/api/chats", { name: "Outlook Triage", agents: [sage.id] })).json.chat;
+  const p = await browser.newPage();
+  try {
+    await p.setViewport({ width: 1280, height: 860 });
+    await p.setCookie({ name: "cc_session", value: api.cookie.split("=")[1], url: h.url });
+
+    // 1. Settings -> Sign-in and app connections lists the two Outlook mailbox permissions.
+    await p.goto(`${h.url}/settings/oauth`, { waitUntil: "networkidle0" });
+    await waitText(p, /Outlook mailbox permissions/, "Outlook mailbox permissions section in Settings");
+    const permVals = await p.$$eval('input[aria-label^="Microsoft mailbox permission"]', (els) => els.map((e) => (e as HTMLInputElement).value));
+    assert.deepEqual(permVals, [
+      "https://outlook.office.com/IMAP.AccessAsUser.All",
+      "https://outlook.office.com/SMTP.Send",
+    ]);
+
+    // 2. Configure Microsoft OAuth provider so Outlook wizard shows the single "Sign in with Microsoft" button.
+    const savedProv = await api.put("/api/oauth/providers/microsoft", {
+      clientId: "e2e-ms-client-id",
+      clientSecret: "e2e-ms-client-secret-1234",
+      tenant: "common",
+      enabledLogin: false,
+    });
+    assert.equal(savedProv.status, 200);
+
+    await p.setRequestInterception(true);
+    p.on("request", (req) => {
+      const u = req.url();
+      if (u.startsWith("https://login.microsoftonline.com/")) {
+        const parsed = new URL(u);
+        const state = parsed.searchParams.get("state") ?? "";
+        lastNonce = parsed.searchParams.get("nonce") ?? "";
+        const redir = parsed.searchParams.get("redirect_uri") ?? `${h.url}/api/oauth/microsoft/callback`;
+        void req.respond({
+          status: 302,
+          headers: { location: `${redir}?code=e2e_ms_auth_code&state=${encodeURIComponent(state)}` },
+        });
+        return;
+      }
+      void req.continue();
+    });
+
+    await p.goto(`${h.url}/agents/${sage.id}`, { waitUntil: "networkidle0" });
+    await waitText(p, /Give Sage an email address/, "Sage empty mailbox panel");
+    const [openBtn] = await p.$$("xpath/.//button[contains(., 'Connect a mailbox')]");
+    await openBtn.click();
+    await p.waitForSelector(".mb-wizard");
+
+    const [outlookBtn] = await p.$$("xpath/.//button[contains(., 'Outlook / Microsoft 365')]");
+    await outlookBtn.click();
+    const [nextBtn] = await p.$$("xpath/.//div[contains(@class,'mb-wiz-foot')]//button[normalize-space(.)='Next']");
+    await nextBtn.click();
+
+    // Wizard shows "Sign in with Microsoft" and hides the admin setup step when configured.
+    await waitText(p, /Sign in with Microsoft/, "Outlook step shows Sign in with Microsoft");
+    const wizText = await p.$eval(".mb-wizard", (el) => el.textContent ?? "");
+    assert.ok(!wizText.includes("An admin adds a Microsoft app once"), "admin setup step hidden when provider is configured");
+    assert.ok(wizText.includes("Some companies block mail access for other apps"), "honest work account note shown");
+
+    await p.select("#mb-chat", outlookChat.id);
+    const [signInBtn] = await p.$$("xpath/.//div[contains(@class,'mb-wizard')]//button[contains(., 'Sign in with Microsoft')]");
+    assert.ok(signInBtn, "Sign in with Microsoft button in wizard");
+    await Promise.all([p.waitForNavigation({ waitUntil: "networkidle0" }), signInBtn.click()]);
+
+    // 3. Connected card shows Microsoft logo, signed-in address, "Signed in with Microsoft", and zero leaked tokens or em/en dashes.
+    await waitText(
+      p,
+      /sage\.mail@outlook\.com[\s\S]*Connected[\s\S]*Signed in with Microsoft/,
+      "connected Outlook card shows address, Connected and Signed in with Microsoft",
+    );
+    const msLogo = await p.$('.mb-connected-card [role="img"][aria-label="Microsoft"] svg');
+    assert.ok(msLogo, "connected card shows Microsoft logo");
+    const html = await p.content();
+    assert.ok(!html.includes(MS_ACCESS) && !html.includes(MS_REFRESH), "no OAuth tokens in DOM");
+    assert.ok(!html.includes("—") && !html.includes("–"), "no em or en dashes on Outlook mailbox card");
+
+    // 4. Reauth state shows "Needs attention: sign in again" and "Sign in again" button.
+    const mbRec = h.app.mailboxes.getRecordByAgent(sage.id)!;
+    h.app.mailboxes.markOAuthReauthRequired(mbRec.id);
+    await waitText(p, /Needs attention: sign in again[\s\S]*Sign in again/, "reauth state shown on connected card");
+  } finally {
+    await p.close();
+    h.app.oauthFetch = prevFetch;
+    h.app.mailboxes.clientFactory = prevFactory;
+    await api.del(`/api/agents/${sage.id}/mailbox`).catch(() => {});
+    await api.del("/api/oauth/providers/microsoft").catch(() => {});
   }
 });
 

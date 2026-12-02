@@ -1611,12 +1611,30 @@ mark { background: #FFF1B8; border-radius: 3px; color: inherit; }
 .mb-subpanel .input { background: var(--surface); }
 .mb-subpanel .tri { background: var(--surface); }
 .mb-subpanel .toggle:not(.on) { background: #D6DAE4; }
+.mb-oauth-sub { display: flex; align-items: center; gap: 6px; margin-top: 1px; }
+.mb-oauth-pill { display: inline-flex; align-items: center; padding: 2px 9px; border-radius: 99px; background: var(--accent-soft); color: #1E3FA8; font-size: 12px; font-weight: 600; }
+.mb-oauth-setup-box { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; padding: 14px 16px; border-radius: 14px; background: var(--waiting-soft); color: #573300; }
+.mb-oauth-setup-title { font-size: 14.5px; font-weight: 650; color: #4A2B00; margin-bottom: 2px; }
+.mb-oauth-upgrade { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; padding: 12px 14px; border-radius: 14px; background: var(--bg); color: var(--ink-2); }
+.mb-oauth-acct { display: flex; align-items: center; gap: 12px; padding: 12px 14px; border-radius: 14px; background: var(--bg); }
+.mb-oauth-acct-addr { font-size: 16px; font-weight: 650; color: var(--ink); overflow-wrap: anywhere; }
+.mb-perm-wrap { grid-column: 1 / -1; width: 100%; display: flex; flex-direction: column; gap: 6px; padding-top: 2px; }
+.mb-perm-list { display: flex; flex-direction: column; gap: 6px; width: 100%; }
+.mb-perm-list .input { font-size: 12px; }
+.mb-ms-btn { display: inline-flex; align-items: center; justify-content: center; gap: 10px; width: 100%; min-height: 46px; padding: 0 22px; border-radius: 99px; background: var(--ink); color: #fff; font-size: 15px; font-weight: 600; transition: background-color .12s ease; }
+.mb-ms-btn:hover:not(:disabled) { background: #2A2C38; }
+.mb-ms-btn:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.mb-ms-btn:disabled { opacity: .48; cursor: not-allowed; }
+.mb-ms-btn-sm { display: inline-flex; align-items: center; justify-content: center; gap: 8px; min-height: 36px; padding: 0 14px; border-radius: 99px; background: var(--ink); color: #fff; font-size: 13px; font-weight: 600; transition: background-color .12s ease; }
+.mb-ms-btn-sm:hover:not(:disabled) { background: #2A2C38; }
+.mb-ms-btn-sm:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.mb-ms-btn-sm:disabled { opacity: .48; cursor: not-allowed; }
 
 /* Mailbox guided setup wizard */
 .modal.mb-wizard { width: min(700px, 100%); max-height: calc(100vh - 48px); border-radius: 20px; }
 .mb-wiz-head { padding: 18px 22px 14px; background: var(--surface); display: flex; flex-direction: column; gap: 12px; flex: none; }
 .mb-wiz-title { font-size: 19px; font-weight: 700; letter-spacing: -.015em; color: var(--ink); }
-.mb-wiz-progress { display: grid; grid-template-columns: repeat(5, 1fr); gap: 6px; }
+.mb-wiz-progress { display: grid; grid-template-columns: repeat(var(--steps, 5), 1fr); gap: 6px; }
 .mb-wiz-seg { height: 4px; border-radius: 99px; background: var(--sunk); transition: background-color .18s ease; }
 .mb-wiz-seg.on { background: var(--accent); }
 .mb-wiz-body { padding: 12px 22px 22px; flex: 1; min-height: 0; overflow-y: auto; }
@@ -2046,6 +2064,9 @@ mark { background: #FFF1B8; border-radius: 3px; color: inherit; }
   .mb-details summary { min-height: 40px; }
   .mb-attn-box { flex-wrap: wrap; }
   .mb-attn-box .btn { width: 100%; min-height: 40px; }
+  .mb-oauth-setup-box .btn, .mb-oauth-upgrade .btn, .mb-ms-btn-sm { width: 100%; min-height: 40px; }
+  .mb-perm-wrap { padding-left: 0; }
+  .mb-perm-list .copy-row .btn { min-height: 40px; }
   .mb-ext-link { min-height: 40px; }
   .email-card, .email-sent-card { max-width: 100%; }
   .card-f { flex-wrap: wrap; }

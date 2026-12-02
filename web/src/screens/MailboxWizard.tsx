@@ -6,6 +6,7 @@ import {
   type Agent,
   type Chat,
   type Mailbox,
+  type MailboxOAuthProviders,
   type MailboxTestResult,
   type MailProviderId,
 } from "../api.ts";
@@ -22,7 +23,7 @@ import { Lightbox, type LightboxImage } from "../ui/Lightbox.tsx";
 import { GuideIllustration } from "../ui/MailGuideIllustration.tsx";
 import { MailProviderLogo } from "../ui/MailProviderLogo.tsx";
 import { formatMailGuideCaption, getMailGuideShot, hasIllustrationStep, type MailGuideShot } from "../ui/mailGuideShots.ts";
-import { Icon, Seg, type Decision } from "../ui/ui.tsx";
+import { Icon, MicrosoftMark, Seg, type Decision } from "../ui/ui.tsx";
 import { chatTitle } from "./Chats.tsx";
 
 export interface MailboxWizardDraft {
@@ -120,6 +121,7 @@ export function MailboxWizard({
   agent: a,
   existing,
   chats,
+  oauthProviders,
   draft,
   onDraftChange,
   onClose,
@@ -128,12 +130,13 @@ export function MailboxWizard({
   agent: Agent;
   existing: Mailbox | null;
   chats: Chat[];
+  oauthProviders?: MailboxOAuthProviders;
   draft: MailboxWizardDraft;
   onDraftChange: (next: MailboxWizardDraft) => void;
   onClose: () => void;
   onSaved: (mailbox: Mailbox, policies: Record<string, Decision>, createdChat?: Chat) => void;
 }) {
-  const { agent, hosted, fail, toast, reloadChats } = useStore();
+  const { agent, hosted, isAdmin, go, fail, toast, reloadChats } = useStore();
   // Password is kept only while the modal is open, never persisted when closed.
   const [password, setPassword] = useState("");
   const [showPass, setShowPass] = useState(false);
@@ -141,11 +144,17 @@ export function MailboxWizard({
   const [testResult, setTestResult] = useState<MailboxTestResult | null>(null);
   const [testError, setTestError] = useState("");
   const [saving, setSaving] = useState(false);
+  const [oauthStarting, setOauthStarting] = useState(false);
+  const [copiedPerm, setCopiedPerm] = useState<string | null>(null);
   const [lightboxIdx, setLightboxIdx] = useState<number | null>(null);
   const bodyRef = useRef<HTMLDivElement>(null);
 
   const provider = getMailProvider(draft.providerId);
   const step = draft.step;
+  const isOAuthProvider = provider.authMode === "oauth";
+  const isEditingOAuth = !!existing && existing.authKind !== "password";
+  const oauthConfigured = provider.oauthProvider === "microsoft" ? !!oauthProviders?.microsoft?.configured : false;
+  const totalSteps = isOAuthProvider ? 2 : 5;
 
   const stepShots: (MailGuideShot | null)[] = provider.steps.map((s) => getMailGuideShot(provider, s.number));
   const showIllustrationNotice = hasIllustrationStep(provider);
@@ -287,6 +296,82 @@ export function MailboxWizard({
     if (step > 1) goTo((step - 1) as 1 | 2 | 3 | 4);
   };
 
+  const copyPermission = async (perm: string) => {
+    try {
+      await navigator.clipboard.writeText(perm);
+      setCopiedPerm(perm);
+      toast("Permission copied");
+      setTimeout(() => setCopiedPerm((cur) => (cur === perm ? null : cur)), 2000);
+    } catch {
+      toast("Select the permission and copy it", true);
+    }
+  };
+
+  const startOAuthSignIn = async (action: "connect" | "convert" | "reauth") => {
+    if (oauthStarting) return;
+    setOauthStarting(true);
+    try {
+      let targetChatId = draft.chatId || existing?.chatId || "";
+      if (!isEditingOAuth && draft.chatMode === "new") {
+        const res = await api.post<{ chat: Chat }>("/api/chats", {
+          name: draft.newChatName.trim(),
+          agents: [a.id],
+        });
+        targetChatId = res.chat.id;
+        await reloadChats();
+      }
+      const r = await api.post<{ url: string }>(`/api/agents/${a.id}/mailbox/oauth/start`, {
+        provider: provider.oauthProvider ?? "microsoft",
+        action,
+        chatId: targetChatId,
+        instruction: draft.instruction.trim() || DEFAULT_MAILBOX_INSTRUCTION,
+        folder: draft.folder.trim() || "INBOX",
+        mode: draft.mode,
+        allowFrom: draft.allowFrom.trim(),
+        markRead: draft.markRead,
+        allowNewEmail: draft.allowNewEmail,
+        filterFrom: draft.filterFrom.trim(),
+        filterSubject: draft.filterSubject.trim(),
+      });
+      window.location.assign(r.url);
+    } catch (e) {
+      fail(e);
+      setOauthStarting(false);
+    }
+  };
+
+  const handleSaveOAuthEdit = async () => {
+    if (!existing) return;
+    setSaving(true);
+    try {
+      const r = await api.put<{ mailbox: Mailbox; policies: Record<string, Decision> }>(`/api/agents/${a.id}/mailbox`, {
+        chatId: draft.chatId || existing.chatId,
+        address: existing.address,
+        username: existing.username,
+        imapHost: existing.imapHost,
+        imapPort: existing.imapPort,
+        imapSecure: existing.imapSecure,
+        smtpHost: existing.smtpHost,
+        smtpPort: existing.smtpPort,
+        smtpSecure: existing.smtpSecure,
+        folder: draft.folder.trim() || "INBOX",
+        mode: draft.mode,
+        markRead: draft.markRead,
+        allowNewEmail: draft.allowNewEmail,
+        allowFrom: draft.allowFrom.trim(),
+        instruction: draft.instruction.trim() || DEFAULT_MAILBOX_INSTRUCTION,
+        filterFrom: draft.filterFrom.trim(),
+        filterSubject: draft.filterSubject.trim(),
+      });
+      toast("Mailbox updated");
+      onSaved(r.mailbox, r.policies ?? {});
+    } catch (e) {
+      fail(e);
+    } finally {
+      setSaving(false);
+    }
+  };
+
   const handleFinish = async () => {
     setSaving(true);
     try {
@@ -332,7 +417,7 @@ export function MailboxWizard({
     }
   };
 
-  const stepTitle = step === 2 ? provider.guideTitle : STEP_TITLES[step];
+  const stepTitle = isEditingOAuth ? "Mailbox settings" : step === 2 ? provider.guideTitle : STEP_TITLES[step];
 
   // Pick the primary failure advice to show on Step 5
   const primaryAdvice =
@@ -347,33 +432,132 @@ export function MailboxWizard({
       <div className="modal mb-wizard" role="dialog" aria-modal="true" aria-labelledby="mb-wiz-title">
         <div className="mb-wiz-head">
           <div className="row" style={{ gap: 12 }}>
-            {step >= 2 && <MailProviderLogo provider={provider} />}
+            {isEditingOAuth ? (
+              <span className="mb-prov-tile logo" role="img" aria-label="Microsoft" title="Microsoft">
+                <MicrosoftMark size={24} />
+              </span>
+            ) : (
+              step >= 2 && <MailProviderLogo provider={provider} />
+            )}
             <div className="grow" style={{ minWidth: 0 }}>
               <b id="mb-wiz-title" className="mb-wiz-title">
                 {stepTitle}
               </b>
-              {step >= 3 && <div className="small muted">{provider.name}</div>}
+              {(isEditingOAuth || step >= 3) && <div className="small muted">{provider.name}</div>}
             </div>
             <button type="button" className="btn icon ghost" aria-label="Close" onClick={onClose}>
               <Icon n="x" />
             </button>
           </div>
-          <div
-            className="mb-wiz-progress"
-            role="progressbar"
-            aria-label={`Step ${step} of 5`}
-            aria-valuenow={step}
-            aria-valuemin={1}
-            aria-valuemax={5}
-          >
-            {([1, 2, 3, 4, 5] as const).map((n) => (
-              <span key={n} className={"mb-wiz-seg" + (n <= step ? " on" : "")} />
-            ))}
-          </div>
+          {!isEditingOAuth && (
+            <div
+              className="mb-wiz-progress"
+              style={{ "--steps": String(totalSteps) } as CSSProperties}
+              role="progressbar"
+              aria-label={`Step ${Math.min(step, totalSteps)} of ${totalSteps}`}
+              aria-valuenow={Math.min(step, totalSteps)}
+              aria-valuemin={1}
+              aria-valuemax={totalSteps}
+            >
+              {Array.from({ length: totalSteps }, (_, i) => i + 1).map((n) => (
+                <span key={n} className={"mb-wiz-seg" + (n <= step ? " on" : "")} />
+              ))}
+            </div>
+          )}
         </div>
 
         <div className="modal-b mb-wiz-body" ref={bodyRef}>
-          {step === 1 && (
+          {isEditingOAuth && existing && (
+            <div className="form" style={{ gap: 16 }}>
+              <div className="mb-oauth-acct">
+                <div className="grow" style={{ minWidth: 0 }}>
+                  <div className="small muted">Signed in with Microsoft</div>
+                  <div className="mb-oauth-acct-addr">{existing.address}</div>
+                </div>
+                <span className="status done">Verified</span>
+              </div>
+
+              <div className="col" style={{ gap: 8 }}>
+                <label className="label" htmlFor="mb-chat" style={{ marginBottom: 0 }}>
+                  Chat for incoming emails
+                </label>
+                <select
+                  id="mb-chat"
+                  className="input sm"
+                  aria-label="Delivery chat"
+                  value={draft.chatId}
+                  onChange={(e) => setDraft({ chatId: e.target.value })}
+                >
+                  <option value="">Pick a chat</option>
+                  {chats.map((c) => (
+                    <option key={c.id} value={c.id}>
+                      {chatTitle(c, agent)}
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              <div className="col" style={{ gap: 8 }}>
+                <label className="label" htmlFor="mb-inst" style={{ marginBottom: 0 }}>
+                  What should {a.name} do when an email arrives?
+                </label>
+                <div className="mb-inst-presets" role="group" aria-label="Example instructions">
+                  {MAILBOX_INSTRUCTION_PRESETS.map((preset) => {
+                    const active = draft.instruction.trim() === preset.text;
+                    return (
+                      <button
+                        key={preset.label}
+                        type="button"
+                        className={"mb-inst-chip" + (active ? " on" : "")}
+                        onClick={() => setDraft({ instruction: preset.text })}
+                      >
+                        {preset.label}
+                      </button>
+                    );
+                  })}
+                </div>
+                <textarea
+                  id="mb-inst"
+                  className="input"
+                  style={{ minHeight: 88 }}
+                  value={draft.instruction}
+                  onChange={(e) => setDraft({ instruction: e.target.value })}
+                />
+              </div>
+
+              <details className="mb-details">
+                <summary>Folder and sync</summary>
+                <div className="mb-details-body field-row">
+                  <div>
+                    <label className="label" htmlFor="mb-folder">
+                      Folder
+                    </label>
+                    <input
+                      id="mb-folder"
+                      className="input sm"
+                      value={draft.folder}
+                      onChange={(e) => setDraft({ folder: e.target.value })}
+                      placeholder="INBOX"
+                    />
+                  </div>
+                  <div>
+                    <label className="label">New mail</label>
+                    <Seg
+                      full
+                      value={draft.mode}
+                      options={[
+                        ["all", "All new"],
+                        ["unread_only", "Unread only"],
+                      ]}
+                      onChange={(v) => setDraft({ mode: v })}
+                    />
+                  </div>
+                </div>
+              </details>
+            </div>
+          )}
+
+          {!isEditingOAuth && step === 1 && (
             <div className="col" style={{ gap: 14 }}>
               <p className="small muted">Pick where {a.name}&apos;s email account lives. We fill in the server settings for you.</p>
               <div className="mb-prov-grid" role="group" aria-label="Email providers">
@@ -402,7 +586,191 @@ export function MailboxWizard({
             </div>
           )}
 
-          {step === 2 && (
+          {!isEditingOAuth && step === 2 && isOAuthProvider && (
+            <div className="col" style={{ gap: 14 }}>
+              {!oauthConfigured && (
+                <div className="mb-oauth-setup-box">
+                  <div className="grow" style={{ minWidth: 0 }}>
+                    <div className="mb-oauth-setup-title">Microsoft OAuth is not set up yet.</div>
+                    <div className="small">
+                      {isAdmin
+                        ? "Add your workspace's Microsoft app in Settings first, then come back to sign in."
+                        : "Ask an admin to add a Microsoft app in Settings, Sign-in and app connections."}
+                    </div>
+                  </div>
+                  {isAdmin && (
+                    <button
+                      type="button"
+                      className="btn sm primary"
+                      onClick={() => {
+                        onClose();
+                        go("/settings/oauth");
+                      }}
+                    >
+                      Open Settings
+                    </button>
+                  )}
+                </div>
+              )}
+
+              <div className="mb-guide-list">
+                {provider.steps
+                  .filter((s) => !s.onlyWhenProviderUnconfigured || !oauthConfigured)
+                  .map((s) => (
+                    <div key={s.number} className="mb-guide-card">
+                      <div className="mb-guide-copy">
+                        <div className="mb-guide-step-row">
+                          {!oauthConfigured && (
+                            <span className="mb-step-num" aria-hidden="true">
+                              {s.number}
+                            </span>
+                          )}
+                          <p className="mb-guide-text">{s.text}</p>
+                        </div>
+                        {s.onlyWhenProviderUnconfigured && isAdmin && (
+                          <button
+                            type="button"
+                            className="btn sm soft mb-ext-link"
+                            onClick={() => {
+                              onClose();
+                              go("/settings/oauth");
+                            }}
+                          >
+                            Sign-in and app connections
+                            <Icon n="arrow" size="sm" />
+                          </button>
+                        )}
+                      </div>
+                      <div className="mb-guide-media">
+                        <div className="mb-guide-art">
+                          <GuideIllustration scene={s.scene} />
+                        </div>
+                      </div>
+                      {s.permissions && s.permissions.length > 0 && (
+                        <div className="mb-perm-wrap">
+                          <div className="small muted">Add these two permissions in Microsoft Entra:</div>
+                          <div className="mb-perm-list">
+                            {s.permissions.map((perm, idx) => (
+                              <div key={perm} className="copy-row">
+                                <input
+                                  className="input sm mono oauth-copy-input"
+                                  readOnly
+                                  aria-label={`Microsoft mailbox permission ${idx + 1}`}
+                                  value={perm}
+                                  onFocus={(e) => e.currentTarget.select()}
+                                />
+                                <button type="button" className="btn sm" onClick={() => copyPermission(perm)}>
+                                  {copiedPerm === perm ? "Copied" : "Copy"}
+                                </button>
+                              </div>
+                            ))}
+                          </div>
+                        </div>
+                      )}
+                    </div>
+                  ))}
+              </div>
+
+              {oauthConfigured && (
+                <>
+                  <div className="mb-subpanel col" style={{ gap: 12 }}>
+                    <div className="col" style={{ gap: 8 }}>
+                      <label className="label" style={{ marginBottom: 0 }}>
+                        Chat for incoming emails
+                      </label>
+                      {chats.length > 0 && (
+                        <Seg
+                          full
+                          value={draft.chatMode}
+                          options={[
+                            ["existing", "Pick an existing chat"],
+                            ["new", "Create a new chat"],
+                          ]}
+                          onChange={(v) => setDraft({ chatMode: v })}
+                        />
+                      )}
+
+                      {draft.chatMode === "existing" && chats.length > 0 ? (
+                        <select
+                          id="mb-chat"
+                          className="input sm"
+                          aria-label="Delivery chat"
+                          value={draft.chatId}
+                          onChange={(e) => setDraft({ chatId: e.target.value })}
+                        >
+                          <option value="">Pick a chat</option>
+                          {chats.map((c) => (
+                            <option key={c.id} value={c.id}>
+                              {chatTitle(c, agent)}
+                            </option>
+                          ))}
+                        </select>
+                      ) : (
+                        <div>
+                          <input
+                            id="mb-new-chat"
+                            className="input sm"
+                            aria-label="New chat name"
+                            value={draft.newChatName}
+                            onChange={(e) => setDraft({ newChatName: e.target.value })}
+                            placeholder={`${a.name} inbox`}
+                          />
+                          <div className="hint">We will create this chat and add {a.name} to it.</div>
+                        </div>
+                      )}
+                    </div>
+
+                    <div className="col" style={{ gap: 8 }}>
+                      <label className="label" htmlFor="mb-inst" style={{ marginBottom: 0 }}>
+                        What should {a.name} do when an email arrives?
+                      </label>
+                      <div className="mb-inst-presets" role="group" aria-label="Example instructions">
+                        {MAILBOX_INSTRUCTION_PRESETS.map((preset) => {
+                          const active = draft.instruction.trim() === preset.text;
+                          return (
+                            <button
+                              key={preset.label}
+                              type="button"
+                              className={"mb-inst-chip" + (active ? " on" : "")}
+                              onClick={() => setDraft({ instruction: preset.text })}
+                            >
+                              {preset.label}
+                            </button>
+                          );
+                        })}
+                      </div>
+                      <textarea
+                        id="mb-inst"
+                        className="input"
+                        style={{ minHeight: 72 }}
+                        value={draft.instruction}
+                        onChange={(e) => setDraft({ instruction: e.target.value })}
+                      />
+                    </div>
+                  </div>
+
+                  <button
+                    type="button"
+                    className="btn mb-ms-btn"
+                    disabled={oauthStarting || !chatValid}
+                    onClick={() => void startOAuthSignIn(existing ? "convert" : "connect")}
+                  >
+                    <MicrosoftMark size={18} />
+                    <span>{oauthStarting ? "Opening Microsoft..." : "Sign in with Microsoft"}</span>
+                  </button>
+                </>
+              )}
+
+              {provider.note && (
+                <div className="mb-note">
+                  <Icon n="lock" size="sm" />
+                  <span>{provider.note}</span>
+                </div>
+              )}
+            </div>
+          )}
+
+          {!isEditingOAuth && step === 2 && !isOAuthProvider && (
             <div className="col" style={{ gap: 12 }}>
               {showIllustrationNotice && (
                 <div className="mb-guide-caption">
@@ -510,7 +878,7 @@ export function MailboxWizard({
             </div>
           )}
 
-          {step === 3 && (
+          {!isEditingOAuth && step === 3 && (
             <form
               className="form"
               style={{ gap: 14 }}
@@ -835,7 +1203,7 @@ export function MailboxWizard({
             </form>
           )}
 
-          {step === 4 && (
+          {!isEditingOAuth && step === 4 && (
             <div className="form" style={{ gap: 16 }}>
               <div className="col" style={{ gap: 10 }}>
                 <label className="label" style={{ marginBottom: 0 }}>
@@ -913,7 +1281,7 @@ export function MailboxWizard({
             </div>
           )}
 
-          {step === 5 && (
+          {!isEditingOAuth && step === 5 && (
             <div className="col" style={{ gap: 14 }}>
               <div className="mb-test-panel">
                 <div className="mb-test-row">
@@ -1013,40 +1381,69 @@ export function MailboxWizard({
         </div>
 
         <div className="modal-f mb-wiz-foot">
-          {step > 1 ? (
-            <button type="button" className="btn sm ghost" disabled={saving} onClick={handleBack}>
-              Back
-            </button>
-          ) : (
-            <button type="button" className="btn sm ghost" onClick={onClose}>
-              Cancel
-            </button>
-          )}
-          <div className="grow" />
-          {step < 5 ? (
-            <button
-              type="button"
-              className="btn sm primary"
-              disabled={(step === 3 && !detailsValid) || (step === 4 && !chatValid)}
-              onClick={handleNext}
-            >
-              Next
-            </button>
-          ) : (
+          {isEditingOAuth ? (
             <>
-              {!testing && !testResult?.ok && (
-                <button type="button" className="btn sm soft" disabled={saving} onClick={() => void runTest()}>
-                  Test again
+              <button type="button" className="btn sm ghost" disabled={saving || oauthStarting} onClick={onClose}>
+                Cancel
+              </button>
+              <div className="grow" />
+              {oauthConfigured && (
+                <button
+                  type="button"
+                  className="btn sm soft"
+                  disabled={saving || oauthStarting}
+                  onClick={() => void startOAuthSignIn("reauth")}
+                >
+                  Sign in again
                 </button>
               )}
               <button
                 type="button"
                 className="btn sm primary"
-                disabled={testing || saving || !testResult?.ok}
-                onClick={handleFinish}
+                disabled={saving || oauthStarting || !draft.chatId}
+                onClick={handleSaveOAuthEdit}
               >
-                {saving ? "Saving..." : "Finish"}
+                {saving ? "Saving..." : "Save"}
               </button>
+            </>
+          ) : (
+            <>
+              {step > 1 ? (
+                <button type="button" className="btn sm ghost" disabled={saving || oauthStarting} onClick={handleBack}>
+                  Back
+                </button>
+              ) : (
+                <button type="button" className="btn sm ghost" onClick={onClose}>
+                  Cancel
+                </button>
+              )}
+              <div className="grow" />
+              {isOAuthProvider && step === 2 ? null : step < 5 ? (
+                <button
+                  type="button"
+                  className="btn sm primary"
+                  disabled={(step === 3 && !detailsValid) || (step === 4 && !chatValid)}
+                  onClick={handleNext}
+                >
+                  Next
+                </button>
+              ) : (
+                <>
+                  {!testing && !testResult?.ok && (
+                    <button type="button" className="btn sm soft" disabled={saving} onClick={() => void runTest()}>
+                      Test again
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    className="btn sm primary"
+                    disabled={testing || saving || !testResult?.ok}
+                    onClick={handleFinish}
+                  >
+                    {saving ? "Saving..." : "Finish"}
+                  </button>
+                </>
+              )}
             </>
           )}
         </div>

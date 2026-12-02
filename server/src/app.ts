@@ -45,6 +45,8 @@ export interface AppConfig {
   telegramBackoffBaseMs?: number;
   /** Mailbox poll interval in ms (default 2 minutes) */
   mailPollIntervalMs?: number;
+  /** Mailbox OAuth refresh lead time in ms (default 2 minutes; shorter in tests) */
+  mailOAuthRefreshWindowMs?: number;
   /** Injected IMAP/SMTP client factory (for tests) */
   mailClientFactory?: MailClientFactory;
   /** agent network egress policy (shared with agent browsers) */
@@ -149,7 +151,9 @@ export class App {
       dataDir: cfg.dataDir,
       maxUploadBytes: maxUploadBytes(cfg.maxUploadMb),
       pollIntervalMs: cfg.mailPollIntervalMs,
+      oauthRefreshWindowMs: cfg.mailOAuthRefreshWindowMs,
       clientFactory: cfg.mailClientFactory,
+      getOAuthFetch: () => this.oauthFetch,
       isHosted,
     });
     this.gateway.mailboxes = this.mailboxes;

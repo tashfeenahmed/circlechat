@@ -8,12 +8,13 @@ import { ImapFlow } from "imapflow";
 import { simpleParser } from "mailparser";
 import nodemailer from "nodemailer";
 import type { DB } from "../db.ts";
-import { now } from "../db.ts";
+import { json, now } from "../db.ts";
 import { id, type Vault } from "../crypto.ts";
 import type { Services, MessageFileMeta } from "../services.ts";
 import { toMessageFileMeta } from "../services.ts";
 import type { Bus } from "../bus.ts";
 import { escapeHtml } from "../mail.ts";
+import { OAuthInvalidGrantError, getDecryptedOAuthProvider, refreshAccessToken } from "../oauth.ts";
 import { isBlockedIp, resolvePinnedHost, type PinnedHost } from "../watch.ts";
 import {
   inferMailProvider,
@@ -22,7 +23,22 @@ import {
   type MailErrorAdvice,
   type MailProviderId,
 } from "./mailAdvice.ts";
-export { inferMailProvider, mapMailboxErrorToAdvice, normalizeProviderId, type MailErrorAdvice, type MailProviderId };
+import {
+  getOAuthMailboxSpecByAuthKind,
+  isOAuthMailboxAuthKind,
+  normalizeMailboxAuthKind,
+  type MailboxAuthKind,
+  type OAuthMailboxAuthKind,
+} from "./mailboxOAuth.ts";
+export {
+  inferMailProvider,
+  mapMailboxErrorToAdvice,
+  normalizeProviderId,
+  type MailErrorAdvice,
+  type MailProviderId,
+  type MailboxAuthKind,
+  type OAuthMailboxAuthKind,
+};
 import {
   MAX_FILES_PER_MESSAGE,
   FileTooLargeError,
@@ -41,6 +57,7 @@ export const MAX_EMAIL_FULL_CHARS = 20_000;
 export const MAX_NEW_EMAIL_RECIPIENTS = 5;
 export const DEFAULT_MAILBOX_INSTRUCTION = "Read this email. Draft a reply and ask before sending.";
 export const DEFAULT_POLL_INTERVAL_MS = 2 * 60_000;
+export const DEFAULT_OAUTH_REFRESH_WINDOW_MS = 2 * 60_000;
 
 export type MailboxState = "connecting" | "connected" | "checking" | "paused" | "error" | "stopped";
 
@@ -57,6 +74,11 @@ export interface MailboxRecord {
   smtpSecure: boolean;
   username: string;
   passwordEnc: string;
+  authKind: MailboxAuthKind;
+  oauthTokensEnc: string;
+  oauthExpiresAt: number;
+  oauthScopes: string[];
+  oauthReauthRequired: boolean;
   folder: string;
   mode: "all" | "unread_only";
   allowFrom: string;
@@ -79,8 +101,9 @@ export interface MailboxRecord {
   pausedAt: number | null;
 }
 
-export interface MailboxView extends Omit<MailboxRecord, "passwordEnc"> {
+export interface MailboxView extends Omit<MailboxRecord, "passwordEnc" | "oauthTokensEnc"> {
   hasPassword: boolean;
+  hasOAuthTokens: boolean;
   receivedToday: number;
   sentToday: number;
   lastErrorAdvice: MailErrorAdvice | null;
@@ -139,10 +162,57 @@ export interface SmtpClientLike {
   close(): void;
 }
 
+export interface MailClientAuthConfig {
+  host: string;
+  servername?: string;
+  port: number;
+  secure: boolean;
+  requireTls: boolean;
+  user: string;
+  pass?: string;
+  accessToken?: string;
+}
+
 export interface MailClientFactory {
-  createImap(cfg: { host: string; servername?: string; port: number; secure: boolean; requireTls: boolean; user: string; pass: string }): ImapClientLike;
-  createSmtp(cfg: { host: string; servername?: string; port: number; secure: boolean; requireTls: boolean; user: string; pass: string }): SmtpClientLike;
+  createImap(cfg: MailClientAuthConfig): ImapClientLike;
+  createSmtp(cfg: MailClientAuthConfig): SmtpClientLike;
   resolveHost?: (host: string) => Promise<string[]>;
+}
+
+export interface MailboxOAuthUpsertInput {
+  agentId: string;
+  chatId: string;
+  authKind: OAuthMailboxAuthKind;
+  action?: "connect" | "convert" | "reauth";
+  address: string;
+  imapHost: string;
+  imapPort: number;
+  imapSecure: boolean;
+  smtpHost: string;
+  smtpPort: number;
+  smtpSecure: boolean;
+  accessToken: string;
+  refreshToken: string;
+  expiresAt: number;
+  tokenType?: string;
+  scopes: string[];
+  folder?: string;
+  mode?: "all" | "unread_only";
+  allowFrom?: string;
+  markRead?: boolean;
+  allowNewEmail?: boolean;
+  instruction?: string;
+  filterFrom?: string;
+  filterSubject?: string;
+  createdBy: string;
+}
+
+export class MailboxAccountMismatchError extends Error {
+  code = "account_mismatch";
+  constructor(message: string) {
+    super(message);
+    this.name = "MailboxAccountMismatchError";
+  }
 }
 
 export interface MailboxUpsertInput {
@@ -401,13 +471,14 @@ export const defaultMailClientFactory: MailClientFactory = {
       rejectUnauthorized: cfg.requireTls,
       ...(cfg.servername ? { servername: cfg.servername } : {}),
     };
+    const auth = cfg.accessToken ? { user: cfg.user, accessToken: cfg.accessToken } : { user: cfg.user, pass: cfg.pass ?? "" };
     const client = new ImapFlow({
       host: cfg.host,
       servername: cfg.servername,
       port: cfg.port,
       secure: cfg.secure,
       doSTARTTLS: cfg.secure ? undefined : cfg.requireTls,
-      auth: { user: cfg.user, pass: cfg.pass },
+      auth,
       logger: false,
       tls,
     });
@@ -471,6 +542,9 @@ export const defaultMailClientFactory: MailClientFactory = {
       rejectUnauthorized: cfg.requireTls,
       ...(cfg.servername ? { servername: cfg.servername } : {}),
     };
+    const auth = cfg.accessToken
+      ? { type: "OAuth2" as const, user: cfg.user, accessToken: cfg.accessToken }
+      : { user: cfg.user, pass: cfg.pass ?? "" };
     const transport = nodemailer.createTransport({
       host: cfg.host,
       servername: cfg.servername,
@@ -478,7 +552,7 @@ export const defaultMailClientFactory: MailClientFactory = {
       secure: cfg.secure,
       requireTLS: !cfg.secure && cfg.requireTls,
       ignoreTLS: !cfg.secure && !cfg.requireTls,
-      auth: { user: cfg.user, pass: cfg.pass },
+      auth,
       tls,
     });
     return {
@@ -523,7 +597,12 @@ function rowToMailbox(r: any): MailboxRecord {
     smtpPort: Number(r.smtp_port),
     smtpSecure: !!r.smtp_secure,
     username: r.username,
-    passwordEnc: r.password_enc,
+    passwordEnc: r.password_enc ?? "",
+    authKind: normalizeMailboxAuthKind(r.auth_kind),
+    oauthTokensEnc: r.oauth_tokens_enc ?? "",
+    oauthExpiresAt: Number(r.oauth_expires_at ?? 0),
+    oauthScopes: json<string[]>(r.oauth_scopes, []),
+    oauthReauthRequired: !!r.oauth_reauth_required,
     folder: r.folder || "INBOX",
     mode: r.mode === "unread_only" ? "unread_only" : "all",
     allowFrom: r.allow_from ?? "",
@@ -548,10 +627,11 @@ function rowToMailbox(r: any): MailboxRecord {
 }
 
 function toView(m: MailboxRecord, counts: { receivedToday: number; sentToday: number }): MailboxView {
-  const { passwordEnc: _pw, ...rest } = m;
+  const { passwordEnc: _pw, oauthTokensEnc: _ot, ...rest } = m;
   return {
     ...rest,
     hasPassword: !!m.passwordEnc,
+    hasOAuthTokens: !!m.oauthTokensEnc,
     receivedToday: counts.receivedToday,
     sentToday: counts.sentToday,
     lastErrorAdvice: m.lastError ? mapMailboxErrorToAdvice(m.lastError, { host: m.imapHost, address: m.address, channel: "imap" }) : null,
@@ -587,8 +667,10 @@ export interface MailboxManagerOptions {
   dataDir: string;
   maxUploadBytes: number;
   pollIntervalMs?: number;
+  oauthRefreshWindowMs?: number;
   isHosted: () => boolean;
   clientFactory?: MailClientFactory;
+  getOAuthFetch?: () => typeof fetch;
 }
 
 class MailboxRunner {
@@ -646,16 +728,31 @@ class MailboxRunner {
 
   private async loop(): Promise<void> {
     const pollMs = this.mgr.opts.pollIntervalMs ?? DEFAULT_POLL_INTERVAL_MS;
+    const refreshWindowMs = this.mgr.oauthRefreshWindowMs();
     while (!this.closed && !this.mgr.isStopped()) {
       const mb = this.mgr.getRecord(this.mailboxId);
       if (!mb || mb.pausedAt || mb.state === "paused") return;
+      let reconnectImmediately = false;
       const ok = await this.mgr.checkOnce(this.mailboxId, {
-        onIdle: async (client) => {
+        onIdle: async (client, tokenExpiresAt) => {
           if (this.closed || this.mgr.isStopped() || !client.supportsIdle()) return;
+          let idleMs = pollMs;
+          if (tokenExpiresAt) {
+            const untilRefresh = tokenExpiresAt - refreshWindowMs - now();
+            if (untilRefresh <= 0) {
+              // Access token is already near expiry: end this IMAP session so the next iteration refreshes it.
+              reconnectImmediately = true;
+              return;
+            }
+            if (untilRefresh < idleMs) {
+              idleMs = untilRefresh;
+              reconnectImmediately = true;
+            }
+          }
           const ctrl = new AbortController();
           this.abort = ctrl;
           let woke = false;
-          const wakeTimer = setTimeout(() => ctrl.abort(), pollMs);
+          const wakeTimer = setTimeout(() => ctrl.abort(), idleMs);
           wakeTimer.unref?.();
           try {
             await client.idle(ctrl.signal, () => {
@@ -669,6 +766,7 @@ class MailboxRunner {
             this.abort = undefined;
           }
           if (woke && !this.closed && !this.mgr.isStopped()) {
+            reconnectImmediately = false;
             await this.mgr.syncOpenClient(this.mailboxId, client);
           }
         },
@@ -676,6 +774,7 @@ class MailboxRunner {
       if (this.closed || this.mgr.isStopped()) return;
       const after = this.mgr.getRecord(this.mailboxId);
       if (!after || after.pausedAt || after.state === "paused") return;
+      if (ok && reconnectImmediately) continue;
       await this.sleep(ok ? pollMs : Math.min(pollMs, 10_000));
     }
   }
@@ -689,10 +788,19 @@ export class MailboxManager {
   opts: MailboxManagerOptions;
   clientFactory: MailClientFactory;
   private runners = new Map<string, MailboxRunner>();
+  private oauthRefreshes = new Map<string, Promise<{ accessToken: string; expiresAt: number }>>();
   private stopped = false;
 
   isStopped(): boolean {
     return this.stopped;
+  }
+
+  oauthRefreshWindowMs(): number {
+    return this.opts.oauthRefreshWindowMs ?? DEFAULT_OAUTH_REFRESH_WINDOW_MS;
+  }
+
+  private getOAuthFetch(): typeof fetch {
+    return this.opts.getOAuthFetch ? this.opts.getOAuthFetch() : fetch;
   }
 
   constructor(db: DB, svc: Services, bus: Bus, vault: Vault, opts: MailboxManagerOptions) {
@@ -787,6 +895,147 @@ export class MailboxManager {
     return this.vault.open(box);
   }
 
+  private sealOAuthTokens(payload: { accessToken: string; refreshToken: string; expiresAt: number; tokenType: string }): string {
+    return JSON.stringify(this.vault.seal(JSON.stringify(payload)));
+  }
+
+  private openOAuthTokens(enc: string): { accessToken: string; refreshToken: string; expiresAt: number; tokenType: string } {
+    const box = JSON.parse(enc);
+    const parsed = JSON.parse(this.vault.open(box));
+    return {
+      accessToken: typeof parsed?.accessToken === "string" ? parsed.accessToken : "",
+      refreshToken: typeof parsed?.refreshToken === "string" ? parsed.refreshToken : "",
+      expiresAt: Number(parsed?.expiresAt ?? 0),
+      tokenType: typeof parsed?.tokenType === "string" ? parsed.tokenType : "Bearer",
+    };
+  }
+
+  private markPauseNoticesResumed(chatId: string, mailboxId: string): void {
+    const rows = this.db
+      .prepare("SELECT id FROM messages WHERE chat_id = ? AND kind = 'system' AND json_extract(meta, '$.reason') = 'mailbox_paused' AND json_extract(meta, '$.mailboxId') = ?")
+      .all(chatId, mailboxId) as { id: string }[];
+    for (const r of rows) this.svc.updateMessageMeta(r.id, { resumed: true });
+  }
+
+  /**
+   * Pause an OAuth mailbox when the provider returns invalid_grant and post the standard
+   * auto-pause chat notice once so a builder can sign in again.
+   */
+  markOAuthReauthRequired(mailboxId: string): void {
+    const fresh = this.getRecord(mailboxId);
+    if (!fresh) return;
+    const spec = getOAuthMailboxSpecByAuthKind(fresh.authKind);
+    const providerLabel = spec?.displayName ?? "Microsoft";
+    const errText = `Sign in with ${providerLabel} again. Your authorization expired or was revoked.`;
+    const alreadyMarked = fresh.oauthReauthRequired && fresh.state === "paused";
+    this.stopRunner(fresh.id);
+    this.db
+      .prepare(
+        "UPDATE mailboxes SET state = 'paused', paused_at = COALESCE(paused_at, ?), oauth_reauth_required = 1, last_error = ?, last_checked_at = ? WHERE id = ?",
+      )
+      .run(now(), errText, now(), fresh.id);
+    if (!alreadyMarked && this.svc.chat(fresh.chatId)) {
+      this.svc.insertMessage({
+        chatId: fresh.chatId,
+        authorType: "system",
+        authorId: "",
+        kind: "system",
+        body: `Paused mailbox ${fresh.address}. Sign in with ${providerLabel} again to reconnect.`,
+        meta: {
+          reason: "mailbox_paused",
+          reauthRequired: true,
+          mailboxId: fresh.id,
+          agentId: fresh.agentId,
+          address: fresh.address,
+          lastError: errText,
+          resumed: false,
+        },
+      });
+    }
+    this.emitUpdate(fresh.id);
+  }
+
+  /**
+   * Return a valid OAuth access token for an OAuth-backed mailbox, refreshing proactively before expiry.
+   * Serialises concurrent refreshes per mailbox and marks the mailbox paused/reauth-required on invalid_grant.
+   */
+  async getOAuthAccessToken(mailboxId: string, opts: { forceRefresh?: boolean } = {}): Promise<{ accessToken: string; expiresAt: number }> {
+    const mb = this.getRecord(mailboxId);
+    if (!mb || !isOAuthMailboxAuthKind(mb.authKind)) throw new Error("Not an OAuth mailbox");
+    const spec = getOAuthMailboxSpecByAuthKind(mb.authKind);
+    if (!spec) throw new Error("Unsupported OAuth mailbox provider");
+    if (mb.oauthReauthRequired || !mb.oauthTokensEnc) {
+      throw new OAuthInvalidGrantError(`Sign in with ${spec.displayName} again to reconnect this mailbox.`);
+    }
+    const stored = this.openOAuthTokens(mb.oauthTokensEnc);
+    if (!stored.accessToken) {
+      this.markOAuthReauthRequired(mb.id);
+      throw new OAuthInvalidGrantError(`Sign in with ${spec.displayName} again to reconnect this mailbox.`);
+    }
+    const windowMs = this.oauthRefreshWindowMs();
+    if (!opts.forceRefresh && stored.expiresAt && stored.expiresAt - now() > windowMs) {
+      return { accessToken: stored.accessToken, expiresAt: stored.expiresAt };
+    }
+    const inflight = this.oauthRefreshes.get(mailboxId);
+    if (inflight) return inflight;
+
+    const job = (async () => {
+      const fresh = this.getRecord(mailboxId);
+      if (!fresh || fresh.oauthReauthRequired || !fresh.oauthTokensEnc) {
+        throw new OAuthInvalidGrantError(`Sign in with ${spec.displayName} again to reconnect this mailbox.`);
+      }
+      const cur = this.openOAuthTokens(fresh.oauthTokensEnc);
+      if (!opts.forceRefresh && cur.accessToken && cur.expiresAt && cur.expiresAt - now() > windowMs) {
+        return { accessToken: cur.accessToken, expiresAt: cur.expiresAt };
+      }
+      if (!cur.refreshToken) {
+        this.markOAuthReauthRequired(fresh.id);
+        throw new OAuthInvalidGrantError(`Sign in with ${spec.displayName} again to reconnect this mailbox.`);
+      }
+      const prov = getDecryptedOAuthProvider(this.db, this.vault, spec.oauthProviderId);
+      if (!prov) {
+        throw new Error(`${spec.displayName} OAuth is not set up in Settings.`);
+      }
+      try {
+        const next = await refreshAccessToken(
+          {
+            provider: spec.oauthProviderId,
+            clientId: prov.clientId,
+            clientSecret: prov.clientSecret,
+            tenant: prov.tenant,
+            refreshToken: cur.refreshToken,
+            scopes: [...spec.refreshScopes],
+          },
+          this.getOAuthFetch(),
+        );
+        const nextExpiresAt = now() + next.expiresIn * 1000;
+        const sealed = this.sealOAuthTokens({
+          accessToken: next.accessToken,
+          refreshToken: next.refreshToken || cur.refreshToken,
+          expiresAt: nextExpiresAt,
+          tokenType: next.tokenType || "Bearer",
+        });
+        this.db
+          .prepare("UPDATE mailboxes SET oauth_tokens_enc = ?, oauth_expires_at = ?, oauth_reauth_required = 0 WHERE id = ?")
+          .run(sealed, nextExpiresAt, fresh.id);
+        return { accessToken: next.accessToken, expiresAt: nextExpiresAt };
+      } catch (e) {
+        if (e instanceof OAuthInvalidGrantError) {
+          this.markOAuthReauthRequired(fresh.id);
+          throw e;
+        }
+        throw new Error(sanitizeMailError((e as Error).message, cur.accessToken, cur.refreshToken, prov.clientSecret));
+      }
+    })();
+
+    this.oauthRefreshes.set(mailboxId, job);
+    try {
+      return await job;
+    } finally {
+      this.oauthRefreshes.delete(mailboxId);
+    }
+  }
+
   private emitUpdate(mailboxId: string): void {
     const rec = this.getRecord(mailboxId);
     if (!rec) return;
@@ -865,6 +1114,43 @@ export class MailboxManager {
     const instruction = String(input.instruction ?? DEFAULT_MAILBOX_INSTRUCTION).trim().slice(0, 4000) || DEFAULT_MAILBOX_INSTRUCTION;
     const filterFrom = String(input.filterFrom ?? "").trim().slice(0, 200);
     const filterSubject = String(input.filterSubject ?? "").trim().slice(0, 200);
+
+    // Updating an existing OAuth mailbox preserves its verified address, fixed hosts and encrypted tokens.
+    if (existing && isOAuthMailboxAuthKind(existing.authKind)) {
+      if (
+        address !== existing.address.toLowerCase() ||
+        imapHost !== existing.imapHost ||
+        smtpHost !== existing.smtpHost ||
+        allowPrivateNet ||
+        allowInsecure
+      ) {
+        throw new Error("Cannot change the email address or mail server on an OAuth mailbox");
+      }
+      const folderChanged = folder !== existing.folder;
+      this.db
+        .prepare(
+          `UPDATE mailboxes
+              SET chat_id = ?, folder = ?, mode = ?, allow_from = ?, mark_read = ?, allow_new_email = ?,
+                  instruction = ?, filter_from = ?, filter_subject = ?
+                  ${folderChanged ? ", last_uid = 0, uid_validity = 0" : ""}
+            WHERE id = ?`,
+        )
+        .run(
+          input.chatId,
+          folder,
+          mode,
+          allowFrom,
+          markRead ? 1 : 0,
+          allowNewEmail ? 1 : 0,
+          instruction,
+          filterFrom,
+          filterSubject,
+          existing.id,
+        );
+      if (!existing.pausedAt && !existing.oauthReauthRequired) this.startRunner(existing.id);
+      this.emitUpdate(existing.id);
+      return this.viewOf(this.getRecord(existing.id)!);
+    }
 
     // Moving a saved password to another mail host requires re-entering the password.
     if (existing && !input.password && (imapHost !== existing.imapHost || smtpHost !== existing.smtpHost)) {
@@ -955,6 +1241,170 @@ export class MailboxManager {
     return this.viewOf(this.getRecord(mid)!);
   }
 
+  /**
+   * Connect a new OAuth mailbox, convert an existing password mailbox in place,
+   * or complete re-authentication on an existing OAuth mailbox.
+   */
+  async upsertOAuth(input: MailboxOAuthUpsertInput): Promise<{ mailbox: MailboxView; action: "connected" | "converted" | "reconnected" }> {
+    const spec = getOAuthMailboxSpecByAuthKind(input.authKind);
+    if (!spec) throw new Error("Unsupported OAuth mailbox provider");
+    if (!this.svc.agent(input.agentId)) throw new Error("unknown agent");
+    if (!this.svc.chat(input.chatId)) throw new Error("unknown chat");
+    if (!this.svc.isMember(input.chatId, "agent", input.agentId)) {
+      throw new Error("That agent is not in the chosen delivery chat");
+    }
+    const existing = this.getRecordByAgent(input.agentId);
+    if (!existing) {
+      const count = (this.db.prepare("SELECT COUNT(*) AS n FROM mailboxes").get() as { n: number }).n;
+      if (count >= MAX_MAILBOXES_PER_WORKSPACE) {
+        throw new Error(`At most ${MAX_MAILBOXES_PER_WORKSPACE} mailboxes are allowed per workspace`);
+      }
+    }
+
+    const address = input.address.trim().toLowerCase().slice(0, 254);
+    if (!isValidEmailAddress(address)) throw new Error("Signed-in account does not have a valid email address");
+    if (!input.accessToken || !input.refreshToken) throw new Error("OAuth tokens are required");
+
+    // On re-authentication, refuse switching to a different account silently.
+    if (existing && input.action === "reauth" && existing.address.toLowerCase() !== address) {
+      throw new MailboxAccountMismatchError(`Signed in as ${address}, expected ${existing.address}`);
+    }
+
+    const { imapHost, smtpHost, imapPort, smtpPort } = await this.validateConfig({
+      address,
+      imapHost: input.imapHost,
+      imapPort: input.imapPort,
+      imapSecure: input.imapSecure,
+      smtpHost: input.smtpHost,
+      smtpPort: input.smtpPort,
+      smtpSecure: input.smtpSecure,
+      username: address,
+      allowPrivateNet: false,
+      allowInsecure: false,
+    });
+
+    const tokensEnc = this.sealOAuthTokens({
+      accessToken: input.accessToken,
+      refreshToken: input.refreshToken,
+      expiresAt: input.expiresAt,
+      tokenType: input.tokenType || "Bearer",
+    });
+    const scopesJson = JSON.stringify(input.scopes.slice(0, 20));
+
+    if (existing) {
+      const wasPassword = existing.authKind === "password";
+      const folder = (input.folder ?? existing.folder ?? "INBOX").trim().slice(0, 120) || "INBOX";
+      const mode = input.mode ?? existing.mode;
+      const allowFrom = input.allowFrom !== undefined ? String(input.allowFrom).trim().slice(0, 4000) : existing.allowFrom;
+      const markRead = input.markRead !== undefined ? !!input.markRead : existing.markRead;
+      const allowNewEmail = input.allowNewEmail !== undefined ? !!input.allowNewEmail : existing.allowNewEmail;
+      const instruction =
+        input.instruction !== undefined
+          ? String(input.instruction).trim().slice(0, 4000) || DEFAULT_MAILBOX_INSTRUCTION
+          : existing.instruction || DEFAULT_MAILBOX_INSTRUCTION;
+      const filterFrom = input.filterFrom !== undefined ? String(input.filterFrom).trim().slice(0, 200) : existing.filterFrom;
+      const filterSubject = input.filterSubject !== undefined ? String(input.filterSubject).trim().slice(0, 200) : existing.filterSubject;
+      const resetUid = folder !== existing.folder || imapHost !== existing.imapHost || address !== existing.address.toLowerCase();
+
+      this.db
+        .prepare(
+          `UPDATE mailboxes
+              SET chat_id = ?, address = ?, imap_host = ?, imap_port = ?, imap_secure = ?,
+                  smtp_host = ?, smtp_port = ?, smtp_secure = ?, username = ?, password_enc = '',
+                  auth_kind = ?, oauth_tokens_enc = ?, oauth_expires_at = ?, oauth_scopes = ?, oauth_reauth_required = 0,
+                  folder = ?, mode = ?, allow_from = ?, mark_read = ?, allow_new_email = ?,
+                  allow_private_net = 0, allow_insecure = 0, instruction = ?, filter_from = ?, filter_subject = ?,
+                  state = 'connecting', last_error = '', fail_streak = 0, paused_at = NULL
+                  ${resetUid ? ", last_uid = 0, uid_validity = 0" : ""}
+            WHERE id = ?`,
+        )
+        .run(
+          input.chatId,
+          address,
+          imapHost,
+          imapPort,
+          input.imapSecure ? 1 : 0,
+          smtpHost,
+          smtpPort,
+          input.smtpSecure ? 1 : 0,
+          address,
+          input.authKind,
+          tokensEnc,
+          input.expiresAt,
+          scopesJson,
+          folder,
+          mode,
+          allowFrom,
+          markRead ? 1 : 0,
+          allowNewEmail ? 1 : 0,
+          instruction,
+          filterFrom,
+          filterSubject,
+          existing.id,
+        );
+      this.markPauseNoticesResumed(existing.chatId, existing.id);
+      if (input.chatId !== existing.chatId) this.markPauseNoticesResumed(input.chatId, existing.id);
+      this.startRunner(existing.id);
+      this.emitUpdate(existing.id);
+      return {
+        mailbox: this.viewOf(this.getRecord(existing.id)!),
+        action: wasPassword ? "converted" : "reconnected",
+      };
+    }
+
+    const mid = id("mb_");
+    const folder = (input.folder ?? "INBOX").trim().slice(0, 120) || "INBOX";
+    const mode = input.mode === "unread_only" ? "unread_only" : "all";
+    const allowFrom = String(input.allowFrom ?? "").trim().slice(0, 4000);
+    const markRead = !!input.markRead;
+    const allowNewEmail = !!input.allowNewEmail;
+    const instruction = String(input.instruction ?? DEFAULT_MAILBOX_INSTRUCTION).trim().slice(0, 4000) || DEFAULT_MAILBOX_INSTRUCTION;
+    const filterFrom = String(input.filterFrom ?? "").trim().slice(0, 200);
+    const filterSubject = String(input.filterSubject ?? "").trim().slice(0, 200);
+
+    this.db
+      .prepare(
+        `INSERT INTO mailboxes(
+           id, agent_id, chat_id, address, imap_host, imap_port, imap_secure,
+           smtp_host, smtp_port, smtp_secure, username, password_enc,
+           auth_kind, oauth_tokens_enc, oauth_expires_at, oauth_scopes, oauth_reauth_required,
+           folder, mode, allow_from, mark_read, allow_new_email, allow_private_net, allow_insecure,
+           instruction, filter_from, filter_subject, last_uid, uid_validity,
+           state, last_error, fail_streak, last_checked_at, last_email_at, created_by, created_at, paused_at
+         ) VALUES(?,?,?,?,?,?,?,?,?,?,?,'',?,?,?,?,0,?,?,?,?,?,0,0,?,?,?,0,0,'connecting','',0,0,0,?,?,NULL)`,
+      )
+      .run(
+        mid,
+        input.agentId,
+        input.chatId,
+        address,
+        imapHost,
+        imapPort,
+        input.imapSecure ? 1 : 0,
+        smtpHost,
+        smtpPort,
+        input.smtpSecure ? 1 : 0,
+        address,
+        input.authKind,
+        tokensEnc,
+        input.expiresAt,
+        scopesJson,
+        folder,
+        mode,
+        allowFrom,
+        markRead ? 1 : 0,
+        allowNewEmail ? 1 : 0,
+        instruction,
+        filterFrom,
+        filterSubject,
+        input.createdBy,
+        now(),
+      );
+    this.startRunner(mid);
+    this.emitUpdate(mid);
+    return { mailbox: this.viewOf(this.getRecord(mid)!), action: "connected" };
+  }
+
   pause(agentId: string): MailboxView {
     const mb = this.getRecordByAgent(agentId);
     if (!mb) throw new Error("no mailbox connected for this agent");
@@ -967,12 +1417,12 @@ export class MailboxManager {
   resume(agentId: string): MailboxView {
     const mb = this.getRecordByAgent(agentId);
     if (!mb) throw new Error("no mailbox connected for this agent");
+    if (mb.oauthReauthRequired) {
+      const spec = getOAuthMailboxSpecByAuthKind(mb.authKind);
+      throw new Error(`Sign in with ${spec?.displayName ?? "Microsoft"} again to reconnect this mailbox.`);
+    }
     this.db.prepare("UPDATE mailboxes SET state = 'connecting', paused_at = NULL, fail_streak = 0, last_error = '' WHERE id = ?").run(mb.id);
-    // Mark any auto-pause system notices in chat as resumed.
-    const rows = this.db
-      .prepare("SELECT id FROM messages WHERE chat_id = ? AND kind = 'system' AND json_extract(meta, '$.reason') = 'mailbox_paused' AND json_extract(meta, '$.mailboxId') = ?")
-      .all(mb.chatId, mb.id) as { id: string }[];
-    for (const r of rows) this.svc.updateMessageMeta(r.id, { resumed: true });
+    this.markPauseNoticesResumed(mb.chatId, mb.id);
     this.startRunner(mb.id);
     this.emitUpdate(mb.id);
     return this.viewOf(this.getRecord(mb.id)!);
@@ -996,19 +1446,33 @@ export class MailboxManager {
     smtp: { ok: boolean; detail: string; advice?: MailErrorAdvice };
   }> {
     const existing = this.getRecordByAgent(agentId);
-    const address = String(input.address ?? existing?.address ?? "").trim();
-    const username = String(input.username ?? existing?.username ?? address).trim();
-    const password = input.password ? String(input.password) : existing ? this.openPassword(existing.passwordEnc) : "";
-    if (!password) throw new Error("Password is required");
+    const useOAuth = !input.password && !!existing && isOAuthMailboxAuthKind(existing.authKind);
+    const address = String(useOAuth ? existing.address : (input.address ?? existing?.address ?? "")).trim();
+    const username = String(useOAuth ? existing.username : (input.username ?? existing?.username ?? address)).trim();
+    let password = "";
+    let accessToken = "";
+    let refreshToken = "";
+    if (useOAuth) {
+      const tok = await this.getOAuthAccessToken(existing.id);
+      accessToken = tok.accessToken;
+      if (existing.oauthTokensEnc) {
+        try {
+          refreshToken = this.openOAuthTokens(existing.oauthTokensEnc).refreshToken;
+        } catch {}
+      }
+    } else {
+      password = input.password ? String(input.password) : existing && existing.passwordEnc ? this.openPassword(existing.passwordEnc) : "";
+      if (!password) throw new Error("Password is required");
+    }
 
-    const imapHostRaw = String(input.imapHost ?? existing?.imapHost ?? "");
-    const smtpHostRaw = String(input.smtpHost ?? existing?.smtpHost ?? "");
-    const imapPortRaw = input.imapPort ?? existing?.imapPort ?? 993;
-    const smtpPortRaw = input.smtpPort ?? existing?.smtpPort ?? 465;
-    const imapSecure = input.imapSecure ?? existing?.imapSecure ?? true;
-    const smtpSecure = input.smtpSecure ?? existing?.smtpSecure ?? true;
-    const allowPrivateNet = input.allowPrivateNet ?? existing?.allowPrivateNet ?? false;
-    const allowInsecure = input.allowInsecure ?? existing?.allowInsecure ?? false;
+    const imapHostRaw = String(useOAuth ? existing.imapHost : (input.imapHost ?? existing?.imapHost ?? ""));
+    const smtpHostRaw = String(useOAuth ? existing.smtpHost : (input.smtpHost ?? existing?.smtpHost ?? ""));
+    const imapPortRaw = useOAuth ? existing.imapPort : (input.imapPort ?? existing?.imapPort ?? 993);
+    const smtpPortRaw = useOAuth ? existing.smtpPort : (input.smtpPort ?? existing?.smtpPort ?? 465);
+    const imapSecure = useOAuth ? existing.imapSecure : (input.imapSecure ?? existing?.imapSecure ?? true);
+    const smtpSecure = useOAuth ? existing.smtpSecure : (input.smtpSecure ?? existing?.smtpSecure ?? true);
+    const allowPrivateNet = useOAuth ? false : (input.allowPrivateNet ?? existing?.allowPrivateNet ?? false);
+    const allowInsecure = useOAuth ? false : (input.allowInsecure ?? existing?.allowInsecure ?? false);
     const folder = (input.folder ?? existing?.folder ?? "INBOX").trim() || "INBOX";
     const providerHint = normalizeProviderId(input.provider);
 
@@ -1026,6 +1490,7 @@ export class MailboxManager {
     });
     const requireTls = !allowInsecure;
     const hosted = this.opts.isHosted();
+    const authFields = accessToken ? { accessToken } : { pass: password };
 
     let imapRes: { ok: boolean; detail: string; advice?: MailErrorAdvice } = { ok: false, detail: "" };
     try {
@@ -1042,7 +1507,7 @@ export class MailboxManager {
         secure: imapSecure,
         requireTls,
         user: username,
-        pass: password,
+        ...authFields,
       });
       try {
         await imap.connect();
@@ -1053,7 +1518,7 @@ export class MailboxManager {
         imap.close();
       }
     } catch (e) {
-      const detail = sanitizeMailError((e as Error).message, password);
+      const detail = sanitizeMailError((e as Error).message, password, accessToken, refreshToken);
       imapRes = {
         ok: false,
         detail,
@@ -1076,7 +1541,7 @@ export class MailboxManager {
         secure: smtpSecure,
         requireTls,
         user: username,
-        pass: password,
+        ...authFields,
       });
       try {
         await smtp.verify();
@@ -1085,7 +1550,7 @@ export class MailboxManager {
         smtp.close();
       }
     } catch (e) {
-      const detail = sanitizeMailError((e as Error).message, password);
+      const detail = sanitizeMailError((e as Error).message, password, accessToken, refreshToken);
       smtpRes = {
         ok: false,
         detail,
@@ -1099,24 +1564,37 @@ export class MailboxManager {
   // ---------------------------------------------------------------- receiving / syncing
 
   /** Run a single IMAP sync cycle. Used by MailboxRunner and directly in tests. */
-  async checkOnce(mailboxId: string, opts: { onIdle?: (client: ImapClientLike) => Promise<void> } = {}): Promise<boolean> {
+  async checkOnce(mailboxId: string, opts: { onIdle?: (client: ImapClientLike, tokenExpiresAt?: number) => Promise<void> } = {}): Promise<boolean> {
     if (this.stopped) return false;
     const mb = this.getRecord(mailboxId);
     if (!mb || mb.pausedAt || mb.state === "paused") return false;
 
     const hosted = this.opts.isHosted();
+    const isOAuth = isOAuthMailboxAuthKind(mb.authKind);
     let password = "";
+    let accessToken = "";
+    let tokenExpiresAt: number | undefined;
     let imapTarget: PinnedHost;
     try {
-      password = this.openPassword(mb.passwordEnc);
+      if (isOAuth) {
+        const tok = await this.getOAuthAccessToken(mb.id);
+        accessToken = tok.accessToken;
+        tokenExpiresAt = tok.expiresAt;
+      } else {
+        password = this.openPassword(mb.passwordEnc);
+      }
       imapTarget = await resolveMailHost(mb.imapHost, {
         hosted,
-        allowPrivateNet: mb.allowPrivateNet,
+        allowPrivateNet: isOAuth ? false : mb.allowPrivateNet,
         requireResolved: true,
         resolveHost: this.clientFactory.resolveHost,
       });
     } catch (e) {
-      if (!this.stopped) this.recordFailure(mb, sanitizeMailError((e as Error).message, password));
+      if (e instanceof OAuthInvalidGrantError) {
+        // markOAuthReauthRequired has already paused the mailbox and posted the notice.
+        return false;
+      }
+      if (!this.stopped) this.recordFailure(mb, sanitizeMailError((e as Error).message, password, accessToken));
       return false;
     }
 
@@ -1127,9 +1605,9 @@ export class MailboxManager {
       servername: imapTarget.servername,
       port: mb.imapPort,
       secure: mb.imapSecure,
-      requireTls: !mb.allowInsecure,
+      requireTls: isOAuth ? true : !mb.allowInsecure,
       user: mb.username,
-      pass: password,
+      ...(isOAuth ? { accessToken } : { pass: password }),
     });
 
     try {
@@ -1137,15 +1615,16 @@ export class MailboxManager {
       if (this.stopped) return false;
       await this.syncOpenClient(mb.id, client);
       if (this.stopped) return false;
-      this.db
-        .prepare("UPDATE mailboxes SET state = 'connected', last_error = '', fail_streak = 0, last_checked_at = ? WHERE id = ?")
+      const upd = this.db
+        .prepare("UPDATE mailboxes SET state = 'connected', last_error = '', fail_streak = 0, last_checked_at = ? WHERE id = ? AND paused_at IS NULL AND oauth_reauth_required = 0")
         .run(now(), mb.id);
+      if (upd.changes === 0) return false;
       this.emitUpdate(mb.id);
-      if (opts.onIdle && !this.stopped) await opts.onIdle(client);
+      if (opts.onIdle && !this.stopped) await opts.onIdle(client, tokenExpiresAt);
       await client.logout();
       return true;
     } catch (e) {
-      if (!this.stopped) this.recordFailure(mb, sanitizeMailError((e as Error).message, password));
+      if (!this.stopped) this.recordFailure(mb, sanitizeMailError((e as Error).message, password, accessToken));
       return false;
     } finally {
       client.close();
@@ -1524,14 +2003,29 @@ export class MailboxManager {
       throw new Error(`Daily send limit reached (${MAX_SENT_PER_DAY} emails per day)`);
     }
     const hosted = this.opts.isHosted();
+    const isOAuth = isOAuthMailboxAuthKind(mb.authKind);
     const smtpTarget = await resolveMailHost(mb.smtpHost, {
       hosted,
-      allowPrivateNet: mb.allowPrivateNet,
+      allowPrivateNet: isOAuth ? false : mb.allowPrivateNet,
       requireResolved: true,
       resolveHost: this.clientFactory.resolveHost,
     });
 
-    const password = this.openPassword(mb.passwordEnc);
+    let password = "";
+    let accessToken = "";
+    if (isOAuth) {
+      try {
+        const tok = await this.getOAuthAccessToken(mb.id);
+        accessToken = tok.accessToken;
+      } catch (e) {
+        if (e instanceof OAuthInvalidGrantError) {
+          throw new Error("Mailbox needs attention: sign in with Microsoft again on the agent's profile.");
+        }
+        throw e;
+      }
+    } else {
+      password = this.openPassword(mb.passwordEnc);
+    }
     const domain = mb.address.split("@")[1] || "circlechat.local";
     const msgIdHeader = `<${randomBytes(12).toString("hex")}.${Date.now()}@${domain}>`;
     const inReplyTo = opts.inReplyToEmail?.messageIdHeader || "";
@@ -1545,9 +2039,9 @@ export class MailboxManager {
       servername: smtpTarget.servername,
       port: mb.smtpPort,
       secure: mb.smtpSecure,
-      requireTls: !mb.allowInsecure,
+      requireTls: isOAuth ? true : !mb.allowInsecure,
       user: mb.username,
-      pass: password,
+      ...(isOAuth ? { accessToken } : { pass: password }),
     });
 
     let finalMessageId = msgIdHeader;
@@ -1565,7 +2059,7 @@ export class MailboxManager {
       });
       if (sent?.messageId) finalMessageId = normalizeMsgId(sent.messageId);
     } catch (e) {
-      throw new Error(sanitizeMailError((e as Error).message, password));
+      throw new Error(sanitizeMailError((e as Error).message, password, accessToken));
     } finally {
       smtp.close();
     }
@@ -1622,8 +2116,14 @@ export class MailboxManager {
   }
 }
 
-function sanitizeMailError(msg: string, secret?: string): string {
+function sanitizeMailError(msg: string, ...secrets: (string | undefined)[]): string {
   let out = String(msg ?? "Mail error");
-  if (secret && secret.length >= 3) out = out.split(secret).join("[redacted]");
-  return out.replace(/password\s*[:=]\s*\S+/gi, "password=[redacted]").slice(0, 300);
+  for (const secret of secrets) {
+    if (secret && secret.length >= 3) out = out.split(secret).join("[redacted]");
+  }
+  return out
+    .replace(/password\s*[:=]\s*\S+/gi, "password=[redacted]")
+    .replace(/bearer\s+\S+/gi, "Bearer [redacted]")
+    .replace(/xoauth2\s+[A-Za-z0-9+/=]+/gi, "XOAUTH2 [redacted]")
+    .slice(0, 300);
 }

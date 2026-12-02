@@ -6,6 +6,7 @@ import { api, type AlwaysAskRule, type ApiKey, type BrowserImageStatus, type Cat
 import { useBus, useStore } from "../store.tsx";
 import { triggerInstall, usePwaInstall } from "../pwa.ts";
 import { AgentAv, COLOURS, EngIcon, Empty, GoogleMark, Icon, MicrosoftMark, Modal, Seg, Toggle, UserAv, ago, dollars, formatCallPrice, formatEur } from "../ui/ui.tsx";
+import { OUTLOOK_MAILBOX_PERMISSIONS } from "../ui/mailProviders.ts";
 import {
   DICTATION_SHORTCUT_LABEL,
   MAX_SPEECH_RATE,
@@ -2297,6 +2298,7 @@ function OAuthProviderCard({
   const [domains, setDomains] = useState(provider.allowedDomains.join(", "));
   const [busy, setBusy] = useState(false);
   const [copied, setCopied] = useState(false);
+  const [copiedPerm, setCopiedPerm] = useState<string | null>(null);
   const [confirmRemove, setConfirmRemove] = useState(false);
 
   useEffect(() => {
@@ -2315,6 +2317,17 @@ function OAuthProviderCard({
       setTimeout(() => setCopied(false), 2000);
     } catch {
       toast("Select the URL and copy it", true);
+    }
+  };
+
+  const copyPermission = async (perm: string) => {
+    try {
+      await navigator.clipboard.writeText(perm);
+      setCopiedPerm(perm);
+      toast("Permission copied");
+      setTimeout(() => setCopiedPerm((cur) => (cur === perm ? null : cur)), 2000);
+    } catch {
+      toast("Select the permission and copy it", true);
     }
   };
 
@@ -2416,6 +2429,31 @@ function OAuthProviderCard({
             </button>
           </div>
         </div>
+        {provider.id === "microsoft" && (
+          <div style={{ marginTop: 12 }}>
+            <div className="label">Outlook mailbox permissions (delegated)</div>
+            <div className="small muted" style={{ marginBottom: 6 }}>
+              Add these two permissions under API permissions in Entra if you want to connect Outlook agent mailboxes.
+            </div>
+            <div className="mb-perm-list">
+              {OUTLOOK_MAILBOX_PERMISSIONS.map((perm, idx) => (
+                <div key={perm} className="copy-row">
+                  <input
+                    id={`oauth-ms-perm-${idx}`}
+                    className="input sm mono oauth-copy-input"
+                    readOnly
+                    aria-label={`Microsoft mailbox permission ${idx + 1}`}
+                    value={perm}
+                    onFocus={(e) => e.currentTarget.select()}
+                  />
+                  <button type="button" className="btn sm" onClick={() => copyPermission(perm)}>
+                    {copiedPerm === perm ? "Copied" : "Copy"}
+                  </button>
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
       </div>
 
       <div className="field-row">

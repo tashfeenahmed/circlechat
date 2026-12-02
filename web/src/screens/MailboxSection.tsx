@@ -2,12 +2,12 @@
 // Agent profile Mailbox section: friendly not-connected panel, clear status card with plain-English rules,
 // and launch point for the guided setup wizard.
 import { useCallback, useEffect, useMemo, useState } from "react";
-import { api, type Agent, type Chat, type Mailbox } from "../api.ts";
+import { api, type Agent, type Chat, type Mailbox, type MailboxOAuthProviders } from "../api.ts";
 import { useBus, useStore } from "../store.tsx";
 import { MailboxHeroIllustration } from "../ui/MailGuideIllustration.tsx";
 import { MailProviderLogo } from "../ui/MailProviderLogo.tsx";
 import { getMailProvider, matchProviderByHosts } from "../ui/mailProviders.ts";
-import { Icon, Toggle, Tri, ago, type Decision } from "../ui/ui.tsx";
+import { Icon, MicrosoftMark, Toggle, Tri, ago, type Decision } from "../ui/ui.tsx";
 import { chatTitle } from "./Chats.tsx";
 import {
   MailboxWizard,
@@ -20,14 +20,40 @@ function cap(s: string): string {
   return s ? s.charAt(0).toUpperCase() + s.slice(1) : "";
 }
 
-function mailboxStatusMeta(mb: Mailbox): { cls: string; icon: string; label: string; needsAttention: boolean } {
+function mailboxOAuthErrorText(code: string): string {
+  switch (code) {
+    case "cancelled":
+      return "Microsoft sign-in was cancelled.";
+    case "state_invalid":
+      return "That sign-in session expired. Try signing in again.";
+    case "provider_disabled":
+      return "Microsoft OAuth is not set up in Settings.";
+    case "no_refresh_token":
+      return "Microsoft did not grant offline access. Try signing in again and approve mail access.";
+    case "wrong_account_type":
+      return "That Microsoft account is not allowed by this workspace's tenant setting, or has no mailbox address.";
+    case "missing_permissions":
+      return "Mail permissions were not approved. Allow IMAP and SMTP access and try again.";
+    case "account_mismatch":
+      return "You signed in with a different Microsoft account. Sign in with the same mailbox address.";
+    case "unauthorized":
+      return "You do not have permission to connect a mailbox for this chat.";
+    default:
+      return "Could not connect the Microsoft mailbox. Try again.";
+  }
+}
+
+function mailboxStatusMeta(mb: Mailbox): { cls: string; icon: string; label: string; needsAttention: boolean; needsReauth: boolean } {
+  if (mb.oauthReauthRequired) {
+    return { cls: "blocked", icon: "alert", label: "Needs attention: sign in again", needsAttention: true, needsReauth: true };
+  }
   const hasErr = !!mb.lastError && (mb.state === "error" || (mb.state === "paused" && mb.failStreak > 0));
   if (hasErr || mb.state === "error") {
-    return { cls: "blocked", icon: "alert", label: "Needs attention", needsAttention: true };
+    return { cls: "blocked", icon: "alert", label: "Needs attention", needsAttention: true, needsReauth: false };
   }
-  if (mb.state === "connected") return { cls: "done", icon: "check", label: "Connected", needsAttention: false };
-  if (mb.state === "checking" || mb.state === "connecting") return { cls: "working", icon: "refresh", label: "Checking", needsAttention: false };
-  return { cls: "off", icon: "pause", label: "Paused", needsAttention: false };
+  if (mb.state === "connected") return { cls: "done", icon: "check", label: "Connected", needsAttention: false, needsReauth: false };
+  if (mb.state === "checking" || mb.state === "connecting") return { cls: "working", icon: "refresh", label: "Checking", needsAttention: false, needsReauth: false };
+  return { cls: "off", icon: "pause", label: "Paused", needsAttention: false, needsReauth: false };
 }
 
 export function MailboxSection({
@@ -39,9 +65,11 @@ export function MailboxSection({
   chats: Chat[];
   onChatCreated?: (chat: Chat) => void;
 }) {
-  const { agent, chat, go, isBuilder, hosted, fail, toast } = useStore();
+  const { agent, chat, go, isBuilder, isAdmin, hosted, fail, toast } = useStore();
   const [mailbox, setMailbox] = useState<Mailbox | null>(null);
   const [policies, setPolicies] = useState<Record<string, Decision>>({});
+  const [oauthProviders, setOauthProviders] = useState<MailboxOAuthProviders>({ microsoft: { configured: false } });
+  const [oauthNotice, setOauthNotice] = useState<{ kind: "ok" | "err"; code: string } | null>(null);
   const [loaded, setLoaded] = useState(false);
   const [busy, setBusy] = useState(false);
   const [wizardOpen, setWizardOpen] = useState(false);
@@ -51,12 +79,26 @@ export function MailboxSection({
 
   const selectableChats = useMemo(() => chats.filter((c) => c.kind !== "agents"), [chats]);
 
+  useEffect(() => {
+    const params = new URLSearchParams(window.location.search);
+    const ok = params.get("mailbox_oauth");
+    const err = params.get("mailbox_oauth_error");
+    if (ok || err) {
+      setOauthNotice(ok ? { kind: "ok", code: ok } : { kind: "err", code: err || "failed" });
+      params.delete("mailbox_oauth");
+      params.delete("mailbox_oauth_error");
+      const nextSearch = params.toString();
+      window.history.replaceState(null, "", window.location.pathname + (nextSearch ? `?${nextSearch}` : "") + window.location.hash);
+    }
+  }, [a.id]);
+
   const load = useCallback(() => {
     api
-      .get<{ mailbox: Mailbox | null; policies: Record<string, Decision> }>(`/api/agents/${a.id}/mailbox`)
+      .get<{ mailbox: Mailbox | null; policies: Record<string, Decision>; oauthProviders?: MailboxOAuthProviders }>(`/api/agents/${a.id}/mailbox`)
       .then((r) => {
         setMailbox(r.mailbox);
         setPolicies(r.policies ?? {});
+        if (r.oauthProviders) setOauthProviders(r.oauthProviders);
         setAllowFromEnabled(!!r.mailbox?.allowFrom);
         setAllowFromDraft(r.mailbox?.allowFrom ?? "");
         setLoaded(true);
@@ -89,6 +131,22 @@ export function MailboxSection({
   const openEdit = (mb: Mailbox, startStep: 1 | 2 | 3 | 4 | 5 = 3) => {
     setWizardDraft((cur) => (cur ? { ...cur, step: startStep } : createDraftFromMailbox(mb, startStep)));
     setWizardOpen(true);
+  };
+
+  const startMicrosoftOAuth = async (action: "convert" | "reauth") => {
+    if (!mailbox || busy) return;
+    setBusy(true);
+    try {
+      const r = await api.post<{ url: string }>(`/api/agents/${a.id}/mailbox/oauth/start`, {
+        provider: "microsoft",
+        action,
+        chatId: mailbox.chatId,
+      });
+      window.location.assign(r.url);
+    } catch (e) {
+      fail(e);
+      setBusy(false);
+    }
   };
 
   const saveRulePatch = async (patch: Partial<Pick<Mailbox, "allowNewEmail" | "markRead" | "allowFrom">>, okMsg = "Saved") => {
@@ -176,16 +234,45 @@ export function MailboxSection({
   const deliveryChatName = deliveryChat ? chatTitle(deliveryChat, agent) : "chat";
   const status = mailbox ? mailboxStatusMeta(mailbox) : null;
   const connectedProvider = mailbox ? getMailProvider(matchProviderByHosts(mailbox.imapHost, mailbox.smtpHost)) : null;
+  const isOAuthMicrosoft = mailbox?.authKind === "oauth_microsoft";
+  const isPasswordOutlook = !!mailbox && mailbox.authKind === "password" && connectedProvider?.id === "outlook";
+  const msConfigured = !!oauthProviders.microsoft?.configured;
+
+  const oauthBannerText =
+    oauthNotice?.kind === "ok"
+      ? oauthNotice.code === "converted"
+        ? `Switched ${mailbox?.address || "this mailbox"} to Sign in with Microsoft.`
+        : oauthNotice.code === "reconnected"
+          ? `Signed in again as ${mailbox?.address || "this mailbox"}.`
+          : `Connected ${mailbox?.address || "this mailbox"} with Microsoft.`
+      : oauthNotice?.kind === "err"
+        ? mailboxOAuthErrorText(oauthNotice.code)
+        : "";
 
   return (
     <>
       <div className="sect">Mailbox</div>
+      {oauthNotice && (
+        <div className={`oauth-banner ${oauthNotice.kind}`} role="status" style={{ marginTop: 0, marginBottom: 12 }}>
+          <Icon n={oauthNotice.kind === "ok" ? "check" : "alert"} size="sm" />
+          <span className="grow">{oauthBannerText}</span>
+          <button type="button" className="btn icon ghost sm" aria-label="Dismiss" onClick={() => setOauthNotice(null)}>
+            <Icon n="x" size="sm" />
+          </button>
+        </div>
+      )}
       {!loaded ? (
         <div className="mb-card small muted">Loading...</div>
       ) : mailbox && status && connectedProvider ? (
         <div className="mb-card mb-connected-card">
           <div className="mb-conn-top">
-            <MailProviderLogo provider={connectedProvider} />
+            {isOAuthMicrosoft ? (
+              <span className="mb-prov-tile logo" role="img" aria-label="Microsoft" title="Microsoft">
+                <MicrosoftMark size={24} />
+              </span>
+            ) : (
+              <MailProviderLogo provider={connectedProvider} />
+            )}
             <div className="mb-conn-info">
               <div className="mb-conn-addr-row">
                 <div className="mb-address-lg">{mailbox.address}</div>
@@ -194,6 +281,11 @@ export function MailboxSection({
                   {status.label}
                 </span>
               </div>
+              {isOAuthMicrosoft && (
+                <div className="mb-oauth-sub">
+                  <span className="mb-oauth-pill">Signed in with Microsoft</span>
+                </div>
+              )}
               <div className="small muted mb-conn-meta">
                 Emails arrive in{" "}
                 <button type="button" className="linkbtn mb-chat-link" onClick={() => go(`/chats/${mailbox.chatId}`)}>
@@ -213,15 +305,63 @@ export function MailboxSection({
             <div className="mb-attn-box">
               <div className="grow" style={{ minWidth: 0 }}>
                 <div className="mb-attn-title">
-                  {mailbox.lastErrorAdvice?.summary || "There is a problem connecting to this mailbox."}
+                  {status.needsReauth
+                    ? "Needs attention: sign in again"
+                    : mailbox.lastErrorAdvice?.summary || "There is a problem connecting to this mailbox."}
                 </div>
-                {mailbox.lastErrorAdvice?.fix && <div className="small">{mailbox.lastErrorAdvice.fix}</div>}
+                <div className="small">
+                  {status.needsReauth
+                    ? "Microsoft access expired or was revoked. Sign in again to reconnect this mailbox."
+                    : mailbox.lastErrorAdvice?.fix}
+                </div>
               </div>
-              {isBuilder && (
-                <button type="button" className="btn sm primary" disabled={busy} onClick={() => openEdit(mailbox, 3)}>
-                  Fix
-                </button>
-              )}
+              {isBuilder &&
+                (status.needsReauth ? (
+                  msConfigured ? (
+                    <button
+                      type="button"
+                      className="btn sm primary"
+                      disabled={busy}
+                      onClick={() => void startMicrosoftOAuth("reauth")}
+                    >
+                      Sign in again
+                    </button>
+                  ) : isAdmin ? (
+                    <button type="button" className="btn sm primary" onClick={() => go("/settings/oauth")}>
+                      Open Settings
+                    </button>
+                  ) : null
+                ) : (
+                  <button type="button" className="btn sm primary" disabled={busy} onClick={() => openEdit(mailbox, 3)}>
+                    Fix
+                  </button>
+                ))}
+            </div>
+          )}
+
+          {isPasswordOutlook && (
+            <div className="mb-oauth-upgrade">
+              <div className="grow small" style={{ minWidth: 0 }}>
+                Microsoft no longer accepts passwords for most Outlook accounts.
+              </div>
+              {isBuilder &&
+                (msConfigured ? (
+                  <button
+                    type="button"
+                    className="btn sm mb-ms-btn-sm"
+                    disabled={busy}
+                    onClick={() => void startMicrosoftOAuth("convert")}
+                  >
+                    <MicrosoftMark size={15} />
+                    <span>Sign in with Microsoft</span>
+                  </button>
+                ) : isAdmin ? (
+                  <button type="button" className="btn sm soft" onClick={() => go("/settings/oauth")}>
+                    Set up Microsoft in Settings
+                  </button>
+                ) : (
+                  <span className="small muted">Ask an admin to set up Microsoft in Settings.</span>
+                ))}
             </div>
           )}
 
@@ -381,7 +521,7 @@ export function MailboxSection({
 
           {isBuilder && (
             <div className="row mb-form-actions" style={{ gap: 8, flexWrap: "wrap" }}>
-              {mailbox.pausedAt || mailbox.state === "paused" ? (
+              {status.needsReauth ? null : mailbox.pausedAt || mailbox.state === "paused" ? (
                 <button type="button" className="btn sm primary" disabled={busy} onClick={() => togglePause(false)}>
                   <Icon n="play" size="sm" />
                   Resume
@@ -448,6 +588,7 @@ export function MailboxSection({
           agent={a}
           existing={mailbox}
           chats={selectableChats}
+          oauthProviders={oauthProviders}
           draft={wizardDraft}
           onDraftChange={setWizardDraft}
           onClose={() => setWizardOpen(false)}

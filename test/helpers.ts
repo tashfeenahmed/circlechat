@@ -29,6 +29,7 @@ export async function startApp(
     telegramPollTimeoutSec?: number;
     telegramBackoffBaseMs?: number;
     mailPollIntervalMs?: number;
+    mailOAuthRefreshWindowMs?: number;
     mailClientFactory?: MailClientFactory;
     egressMode?: "open" | "none" | "allowlist";
     egressAllow?: string[];
@@ -63,6 +64,7 @@ export async function startApp(
     telegramPollTimeoutSec: opts.telegramPollTimeoutSec ?? 1,
     telegramBackoffBaseMs: opts.telegramBackoffBaseMs ?? 50,
     mailPollIntervalMs: opts.mailPollIntervalMs ?? 60_000,
+    mailOAuthRefreshWindowMs: opts.mailOAuthRefreshWindowMs,
     mailClientFactory: opts.mailClientFactory,
     egressMode: opts.egressMode,
     egressAllow: opts.egressAllow,
