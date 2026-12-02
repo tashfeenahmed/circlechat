@@ -13,7 +13,7 @@ import {
   type WatchSummary,
 } from "../api.ts";
 import { useBus, usePhone, useStore } from "../store.tsx";
-import { AgentAv, Empty, Filters, Icon, Modal, Pagination, Seg, Toggle, Tri, shortWhen, hhmm, dollars, type Decision } from "../ui/ui.tsx";
+import { AgentAv, Empty, Filters, Icon, Modal, Pagination, Seg, Toggle, Tri, shortWhen, hhmm, dollars, formatCallPrice, type Decision } from "../ui/ui.tsx";
 import { ChatAvatar, MemberChip, argsSummary, chatTitle } from "./Chats.tsx";
 import {
   DAY_OPTIONS,
@@ -256,7 +256,7 @@ function buildCatalogUrl(state: { page: number; q: string; cat: string }, catego
 }
 
 export function Apps() {
-  const { fail, toast, user, me, isBuilder, isAdmin, go } = useStore();
+  const { fail, toast, user, me, isBuilder, isAdmin, hosted, go } = useStore();
   const isPhone = usePhone();
   const gname = useGrantName();
   const initCat = useMemo(() => readCatalogUrlState(), []);
@@ -297,7 +297,17 @@ export function Apps() {
       .get<CatalogStatus>("/api/catalog/status")
       .then((s) => setCatStatus(s))
       .catch(() => {});
-  }, []);
+    if (hosted && isAdmin) {
+      api
+        .get<{ empty?: boolean }>("/api/hosting/credits")
+        .then((cr) => {
+          if (typeof cr?.empty === "boolean") {
+            setCatStatus((prev) => (prev?.managed ? { ...prev, outOfCredits: cr.empty } : prev));
+          }
+        })
+        .catch(() => {});
+    }
+  }, [hosted, isAdmin]);
   const load = useCallback(
     () =>
       api
@@ -363,7 +373,7 @@ export function Apps() {
 
   const fetchCatalogPage = useCallback(
     async (opts: { q: string; category: string; page: number; pageSize: number }) => {
-      if (!catStatus?.configured) return;
+      if (!catStatus?.configured || catStatus.unavailable) return;
       setCatLoading(true);
       setCatErr("");
       try {
@@ -374,12 +384,20 @@ export function Apps() {
         qs.set("pageSize", String(opts.pageSize));
         const r = await api.get<{
           configured: boolean;
+          unavailable?: boolean;
+          unavailableReason?: string;
           syncing: boolean;
           apps: ComposioCatalogApp[];
           page: number;
           pageCount: number;
           categories: { id: string; label: string }[];
         }>(`/api/catalog?${qs.toString()}`);
+        if (r.unavailable) {
+          setCatStatus((prev) => (prev ? { ...prev, unavailable: true, unavailableReason: r.unavailableReason ?? prev.unavailableReason } : prev));
+          setCatApps([]);
+          setCatPageCount(0);
+          return;
+        }
         setCatApps(r.apps);
         setCatPageCount(r.pageCount);
         if (r.page !== opts.page) setCatPage(r.page);
@@ -398,13 +416,13 @@ export function Apps() {
         setCatLoading(false);
       }
     },
-    [catStatus?.configured],
+    [catStatus?.configured, catStatus?.unavailable],
   );
 
   useEffect(() => {
-    if (!catStatus?.configured) return;
+    if (!catStatus?.configured || catStatus.unavailable) return;
     void fetchCatalogPage({ q: catDebouncedQ, category: catCategory, page: catPage, pageSize: catPageSize });
-  }, [catStatus?.configured, catDebouncedQ, catCategory, catPage, catPageSize, fetchCatalogPage]);
+  }, [catStatus?.configured, catStatus?.unavailable, catDebouncedQ, catCategory, catPage, catPageSize, fetchCatalogPage]);
 
   const selectCategory = (nextCat: string) => {
     setCatCategory(nextCat);
@@ -427,10 +445,16 @@ export function Apps() {
     try {
       const r = await api.post<{ ok: boolean; status: CatalogStatus }>("/api/catalog/refresh");
       setCatStatus(r.status);
-      await fetchCatalogPage({ q: catDebouncedQ, category: catCategory, page: catPage, pageSize: catPageSize });
+      if (!r.status.unavailable) {
+        await fetchCatalogPage({ q: catDebouncedQ, category: catCategory, page: catPage, pageSize: catPageSize });
+      }
       toast("App catalog refreshed");
     } catch (e) {
       fail(e);
+      api
+        .get<CatalogStatus>("/api/catalog/status")
+        .then((s) => setCatStatus(s))
+        .catch(() => {});
     } finally {
       setCatRefreshing(false);
     }
@@ -677,7 +701,7 @@ export function Apps() {
       <section ref={moreAppsSectionRef} className="cat-section" aria-label="More apps">
         <div className="cat-head">
           <h3 ref={moreAppsHeadingRef} tabIndex={-1} className="sect">More apps</h3>
-          {catStatus?.configured && (
+          {catStatus?.configured && !catStatus.unavailable && (
             <div className="cat-head-actions">
               <input
                 className="cat-search"
@@ -693,7 +717,7 @@ export function Apps() {
                   {catRefreshing ? "Refreshing…" : "Refresh"}
                 </button>
               )}
-              {isAdmin && (
+              {isAdmin && !catStatus.managed && (
                 <button type="button" className="btn sm ghost" onClick={() => go("/settings/catalog")}>
                   Key settings
                 </button>
@@ -702,7 +726,37 @@ export function Apps() {
           )}
         </div>
 
-        {catStatus && !catStatus.configured ? (
+        {catStatus?.managed && !catStatus.unavailable && typeof catStatus.pricePerCallEur === "number" && (
+          <div className="cat-price-line">
+            <span>Each tool call uses {formatCallPrice(catStatus.pricePerCallEur)} of AI credits.</span>
+            {isAdmin && (
+              <button
+                type="button"
+                className="cat-price-link"
+                onClick={() => go(hosted ? "/settings/credits" : "/settings/catalog")}
+              >
+                See usage
+              </button>
+            )}
+          </div>
+        )}
+
+        {catStatus?.managed && catStatus.unavailable ? (
+          <div className="cat-empty-card" role="status">
+            <span className="cat-empty-ic">
+              <Icon n="alert" />
+            </span>
+            <div className="grow" style={{ minWidth: 200 }}>
+              <b>App catalog unavailable</b>
+              <p>{catStatus.unavailableReason || "The app catalog is temporarily unavailable. Try again shortly."}</p>
+            </div>
+            {isBuilder && (
+              <button type="button" className="btn sm" disabled={catRefreshing} onClick={refreshCatalog}>
+                {catRefreshing ? "Trying…" : "Try again"}
+              </button>
+            )}
+          </div>
+        ) : catStatus && !catStatus.configured && !catStatus.managed ? (
           <div className="cat-empty-card">
             <span className="cat-empty-ic">
               <Icon n="grid" />
@@ -727,6 +781,29 @@ export function Apps() {
           </div>
         ) : catStatus?.configured ? (
           <>
+            {catStatus.managed && catStatus.outOfCredits && (
+              <div className="cat-credits-banner" role="status">
+                <span className="cat-credits-ic" aria-hidden="true">
+                  <Icon n="alert" size="sm" />
+                </span>
+                <span className="grow">
+                  Out of AI credits. Agents cannot run catalog tools until credits are topped up.
+                </span>
+                {isAdmin ? (
+                  <button
+                    type="button"
+                    className="btn sm primary"
+                    onClick={() => go(hosted ? "/settings/credits" : "/settings/catalog")}
+                  >
+                    Top up
+                  </button>
+                ) : (
+                  <span className="small" style={{ fontWeight: 600 }}>
+                    Ask an owner
+                  </span>
+                )}
+              </div>
+            )}
             {catCategories.length > 0 && (
               <div className="cat-chips" role="tablist" aria-label="App categories">
                 <button
@@ -884,6 +961,8 @@ export function Apps() {
           totalEnabledCatalogTools={totalEnabledCatalogTools}
           toolCap={catStatus?.enabledToolCap ?? 80}
           isBuilder={isBuilder}
+          managed={!!catStatus?.managed}
+          pricePerCallEur={catStatus?.pricePerCallEur ?? null}
           onClose={() => setCatPanel(null)}
           onChanged={() => {
             load();
@@ -951,6 +1030,8 @@ function CatalogDetailPanel({
   totalEnabledCatalogTools,
   toolCap,
   isBuilder,
+  managed,
+  pricePerCallEur,
   onClose,
   onChanged,
   onConnected,
@@ -963,6 +1044,8 @@ function CatalogDetailPanel({
   totalEnabledCatalogTools: number;
   toolCap: number;
   isBuilder: boolean;
+  managed: boolean;
+  pricePerCallEur: number | null;
   onClose: () => void;
   onChanged: () => void;
   onConnected: (c: Connection) => void;
@@ -1399,19 +1482,26 @@ function CatalogDetailPanel({
             </>
           ) : (
             <>
-              <button type="button" className="btn ghost" style={{ marginLeft: "auto" }} onClick={onClose}>
-                Cancel
-              </button>
-              {isBuilder && (
-                <button
-                  type="button"
-                  className="btn primary"
-                  disabled={busy || loadingDetail || !apiFieldsReady || detail?.authMode === "unsupported"}
-                  onClick={() => void doConnect()}
-                >
-                  {busy ? "Connecting…" : "Connect"}
-                </button>
+              {managed && pricePerCallEur !== null && (
+                <span className="cat-panel-price">
+                  {formatCallPrice(pricePerCallEur)} of AI credits per tool call
+                </span>
               )}
+              <div className="cat-panel-f-btns">
+                <button type="button" className="btn ghost" onClick={onClose}>
+                  Cancel
+                </button>
+                {isBuilder && (
+                  <button
+                    type="button"
+                    className="btn primary"
+                    disabled={busy || loadingDetail || !apiFieldsReady || detail?.authMode === "unsupported"}
+                    onClick={() => void doConnect()}
+                  >
+                    {busy ? "Connecting…" : "Connect"}
+                  </button>
+                )}
+              </div>
             </>
           )}
         </div>
@@ -1703,7 +1793,7 @@ function AccessModal({ c, catalog, onClose }: { c: Connection; catalog: CatalogA
     <Modal
       title={`${c.name}: access`}
       sub="Step 2 of 2 · New connections are off everywhere until you choose"
-      icon={<AppLogo app={c.app} preset={c.config?.preset} />}
+      icon={<AppLogo app={c.app} preset={c.config?.preset} slug={c.app === "composio" ? c.config?.slug : undefined} label={c.name} />}
       onClose={onClose}
       width={640}
       footer={

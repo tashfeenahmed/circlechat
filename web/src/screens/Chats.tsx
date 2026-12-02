@@ -1329,13 +1329,14 @@ function Thread({
   onOpenLightbox: (images: LightboxImage[], index: number) => void;
   onOpenBrowser: (agentId: string, focusControl?: boolean) => void;
 }) {
-  const { me } = useStore();
+  const { me, isAdmin } = useStore();
+  const visibleMsgs = msgs.filter((m) => !(m.kind === "system" && m.meta?.ownerOnly && !isAdmin));
   const out: ReactNode[] = [];
   const authorKey = (m: Message) => (m.kind === "approval" ? `ap:${approvals[m.meta.approvalId]?.agentId ?? ""}` : `${m.authorType}:${m.authorId}`);
-  for (let i = 0; i < msgs.length; i++) {
-    const m = msgs[i];
-    const prev = msgs[i - 1];
-    const next = msgs[i + 1];
+  for (let i = 0; i < visibleMsgs.length; i++) {
+    const m = visibleMsgs[i];
+    const prev = visibleMsgs[i - 1];
+    const next = visibleMsgs[i + 1];
     if (!prev || m.ts - prev.ts > 30 * 60_000 || new Date(m.ts).toDateString() !== new Date(prev.ts).toDateString())
       out.push(
         <div key={"w" + m.id} className="when">
@@ -1870,7 +1871,7 @@ function Bubble({
 }
 
 function CentredNote({ m }: { m: Message }) {
-  const { agent, go, me, isBuilder, fail, toast } = useStore();
+  const { agent, go, me, isBuilder, isAdmin, hosted, fail, toast } = useStore();
   const [busy, setBusy] = useState(false);
   if (m.kind === "handoff") {
     const from = agent(m.meta.from);
@@ -1909,6 +1910,18 @@ function CentredNote({ m }: { m: Message }) {
         {m.body}
       </div>
     );
+  if (m.kind === "system" && m.meta.reason === "out_of_credits") {
+    if (!isAdmin) return null;
+    return (
+      <div className="credit-chat-note" role="status">
+        <Icon n="alert" size="sm" />
+        <span className="grow">{m.body}</span>
+        <button type="button" className="btn sm primary" onClick={() => go(hosted ? "/settings/credits" : "/settings/catalog")}>
+          Top up
+        </button>
+      </div>
+    );
+  }
   if (m.kind === "system" && m.meta.reason === "trigger_paused" && m.meta.triggerId) {
     const canResume = isBuilder || (!!m.meta.requestedBy && m.meta.requestedBy === me.id);
     const resume = async () => {

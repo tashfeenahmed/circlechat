@@ -5,7 +5,7 @@ import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } fro
 import { api, type AlwaysAskRule, type ApiKey, type CatalogStatus, type MailSettings, type OAuthProviderConfig, type OAuthProviderId, type PushDevice } from "../api.ts";
 import { useStore } from "../store.tsx";
 import { triggerInstall, usePwaInstall } from "../pwa.ts";
-import { AgentAv, COLOURS, EngIcon, Empty, GoogleMark, Icon, MicrosoftMark, Modal, Seg, Toggle, UserAv, ago, dollars } from "../ui/ui.tsx";
+import { AgentAv, COLOURS, EngIcon, Empty, GoogleMark, Icon, MicrosoftMark, Modal, Seg, Toggle, UserAv, ago, dollars, formatCallPrice, formatEur } from "../ui/ui.tsx";
 import {
   DICTATION_SHORTCUT_LABEL,
   MAX_SPEECH_RATE,
@@ -50,8 +50,8 @@ export function SettingsScreen({ section, id }: { section: string; id?: string }
           {it("voice", "mic", "Voice", "Dictation, reading aloud, voice mode")}
           {it("keys", "key", "API keys", "Personal keys for scripts")}
           {isAdmin && it("oauth", "lock", "Sign-in and app connections", "Google and Microsoft OAuth")}
-          {isAdmin && it("catalog", "grid", "App catalog", "Composio key and usage")}
-          {hosted && isAdmin && it("credits", "dollar", "Credits", "AI credits for CircleChat models")}
+          {isAdmin && it("catalog", "grid", "App catalog", hosted ? "Managed catalog and usage" : "Composio key and usage")}
+          {hosted && isAdmin && it("credits", "dollar", "Credits", "AI credits for models and apps")}
           {hosted && isAdmin && it("hosting", "globe", "Hosting", "Plan, backups, server, domain")}
           {it("engines", "cpu", "Engines", "The CLI agents on this server")}
           {it("models", "sliders", "Models and keys", "Providers and spending")}
@@ -2035,10 +2035,33 @@ export interface CreditsInfo {
   plan: string;
   low: boolean;
   empty: boolean;
+  /** Optional catalog call totals reported by the control plane. */
+  catalog?: { calls?: number; count?: number; eur?: number };
+  catalogCalls?: { calls?: number; count?: number; eur?: number } | number;
+  catalogEur?: number;
+  byKind?: Record<string, { calls?: number; count?: number; eur?: number }>;
+}
+
+function readCatalogCreditUsage(c: CreditsInfo): { count: number; eur: number } | null {
+  const fromCatalog = c.catalog;
+  if (fromCatalog && (typeof fromCatalog.calls === "number" || typeof fromCatalog.count === "number" || typeof fromCatalog.eur === "number")) {
+    return { count: Number(fromCatalog.calls ?? fromCatalog.count ?? 0), eur: Number(fromCatalog.eur ?? 0) };
+  }
+  if (c.catalogCalls && typeof c.catalogCalls === "object") {
+    return { count: Number(c.catalogCalls.calls ?? c.catalogCalls.count ?? 0), eur: Number(c.catalogCalls.eur ?? 0) };
+  }
+  if (typeof c.catalogCalls === "number") {
+    return { count: c.catalogCalls, eur: Number(c.catalogEur ?? 0) };
+  }
+  const byKind = c.byKind?.catalog_call;
+  if (byKind && (typeof byKind.calls === "number" || typeof byKind.count === "number" || typeof byKind.eur === "number")) {
+    return { count: Number(byKind.calls ?? byKind.count ?? 0), eur: Number(byKind.eur ?? 0) };
+  }
+  return null;
 }
 
 function Credits() {
-  const { fail, toast } = useStore();
+  const { fail, toast, go } = useStore();
   const [c, setC] = useState<CreditsInfo | null>(null);
   const [busy, setBusy] = useState(0);
   const load = useCallback(() => api.get<CreditsInfo>("/api/hosting/credits").then(setC).catch(fail), [fail]);
@@ -2065,13 +2088,14 @@ function Credits() {
   const dayPct = (u: CreditsInfo["usage"][number]) => u.pct ?? (pool > 0 ? (u.eur / pool) * 100 : 0);
   const maxDay = Math.max(0.1, ...c.usage.map(dayPct));
   const n = (x: number) => x.toLocaleString();
+  const catUsage = readCatalogCreditUsage(c);
   return (
     <div className="page">
       <h2 className="h2">Credits</h2>
-      <p className="muted" style={{ marginTop: 4 }}>Agents on CircleChat models use AI credits. Your own keys in Models and keys don't.</p>
+      <p className="muted" style={{ marginTop: 4 }}>Agents on CircleChat models and managed catalog apps use AI credits. Your own keys in Models and keys don't.</p>
       {(c.low || c.empty) && (
         <div className="credit-alert" role="status">
-          {c.empty ? "Credits are used up. Agents on CircleChat models will say so until you top up." : "Credits are running low."}
+          {c.empty ? "Credits are used up. Agents on CircleChat models and managed catalog apps will wait until you top up." : "Credits are running low."}
         </div>
       )}
       <div className="group" style={{ padding: 22, marginTop: 18 }}>
@@ -2098,7 +2122,18 @@ function Credits() {
 
       <div className="sect">Used per day</div>
       <div className="group">
-        {c.usage.length === 0 && <div className="it small muted">Nothing used yet.</div>}
+        {catUsage && (
+          <div className="it">
+            <span className="small grow">
+              App catalog calls this month:{" "}
+              <button type="button" className="cat-price-link" onClick={() => go("/settings/catalog")}>
+                {n(catUsage.count)} {catUsage.count === 1 ? "call" : "calls"}
+              </button>
+            </span>
+            <span className="small num" style={{ fontWeight: 600 }}>{formatEur(catUsage.eur)}</span>
+          </div>
+        )}
+        {c.usage.length === 0 && !catUsage && <div className="it small muted">Nothing used yet.</div>}
         {c.usage.map((u) => (
           <div className="it" key={u.day}>
             <span style={{ width: 110 }} className="small">{new Date(u.day + "T12:00:00Z").toLocaleDateString(undefined, { day: "numeric", month: "short" })}</span>
@@ -2418,7 +2453,7 @@ function OAuthProviderCard({
 
 // ---------------------------------------------------------------- Composio app catalog key (admin)
 function CatalogKeySettings() {
-  const { fail, toast, go } = useStore();
+  const { fail, toast, go, hosted } = useStore();
   const [status, setStatus] = useState<CatalogStatus | null>(null);
   const [apiKey, setApiKey] = useState("");
   const [busy, setBusy] = useState(false);
@@ -2491,12 +2526,30 @@ function CatalogKeySettings() {
       toast("App catalog refreshed");
     } catch (err) {
       fail(err);
+      load();
     } finally {
       setRefreshing(false);
     }
   };
 
   const configured = !!status?.configured;
+  const managed = !!status?.managed || status?.source === "managed";
+  const unavailable = managed && !!status?.unavailable;
+  const pricePerCallEur = managed && typeof status?.pricePerCallEur === "number" ? status.pricePerCallEur : null;
+  const callsToday = status?.callsToday ?? 0;
+  const callsMonth = status?.callsMonth ?? 0;
+  const costToday =
+    typeof status?.costTodayEur === "number"
+      ? status.costTodayEur
+      : pricePerCallEur !== null
+        ? callsToday * pricePerCallEur
+        : null;
+  const costMonth =
+    typeof status?.costMonthEur === "number"
+      ? status.costMonthEur
+      : pricePerCallEur !== null
+        ? callsMonth * pricePerCallEur
+        : null;
   const fromSettings = status?.source === "settings";
   const fromEnv = status?.source === "env";
 
@@ -2510,87 +2563,131 @@ function CatalogKeySettings() {
         </button>
       </div>
       <p className="muted" style={{ marginTop: 4 }}>
-        Add one Composio API key so builders can connect about 2,000 more apps. The key stays encrypted in this server's vault.
+        {managed
+          ? "Connect about 2,000 more apps using your workspace AI credits. No separate API key is needed."
+          : "Add one Composio API key so builders can connect about 2,000 more apps. The key stays encrypted in this server's vault."}
       </p>
 
-      <div className="sect">Composio API key</div>
-      <form className="cat-key-card" onSubmit={save}>
-        <div className="row" style={{ gap: 12, flexWrap: "wrap" }}>
-          <span className="oauth-brand-ic">
-            <Icon n="grid" />
-          </span>
-          <div className="grow" style={{ minWidth: 0 }}>
-            <b style={{ fontSize: 16, fontWeight: 600 }}>{status?.projectName || "Composio"}</b>
-            <div className="small muted">
-              {configured
-                ? fromEnv
-                  ? "Key is set through the CIRCLECHAT_COMPOSIO_KEY environment variable."
-                  : "Key is set and encrypted in the vault."
-                : "No key is saved yet."}
+      {managed ? (
+        <>
+          <div className="sect">Hosting</div>
+          <div className="cat-key-card">
+            <div className="row" style={{ gap: 12, flexWrap: "wrap" }}>
+              <span className="oauth-brand-ic">
+                <Icon n="grid" />
+              </span>
+              <div className="grow" style={{ minWidth: 0 }}>
+                <b style={{ fontSize: 16, fontWeight: 600 }}>Managed by CircleChat hosting</b>
+                <div className="small muted">
+                  {unavailable
+                    ? status?.unavailableReason || "The app catalog is temporarily unavailable. Try again shortly."
+                    : pricePerCallEur !== null
+                      ? `Each tool call uses ${formatCallPrice(pricePerCallEur)} of AI credits.`
+                      : "Powered by CircleChat hosting."}
+                </div>
+              </div>
+              <span className={`status ${unavailable ? "blocked" : "done"}`}>
+                <Icon n={unavailable ? "alert" : "check"} />
+                {unavailable ? "Unavailable" : "Active"}
+              </span>
             </div>
+            {hosted && (
+              <div className="row" style={{ gap: 8, flexWrap: "wrap" }}>
+                <button type="button" className="btn sm" onClick={() => go("/settings/credits")}>
+                  Credits
+                </button>
+              </div>
+            )}
           </div>
-          <span className={`status ${configured ? "done" : "sleeping"}`}>
-            <Icon n={configured ? "check" : "key"} />
-            {configured ? "Key is set" : "Not set"}
-          </span>
-        </div>
+        </>
+      ) : (
+        <>
+          <div className="sect">Composio API key</div>
+          <form className="cat-key-card" onSubmit={save}>
+            <div className="row" style={{ gap: 12, flexWrap: "wrap" }}>
+              <span className="oauth-brand-ic">
+                <Icon n="grid" />
+              </span>
+              <div className="grow" style={{ minWidth: 0 }}>
+                <b style={{ fontSize: 16, fontWeight: 600 }}>{status?.projectName || "Composio"}</b>
+                <div className="small muted">
+                  {configured
+                    ? fromEnv
+                      ? "Key is set through the CIRCLECHAT_COMPOSIO_KEY environment variable."
+                      : "Key is set and encrypted in the vault."
+                    : "No key is saved yet."}
+                </div>
+              </div>
+              <span className={`status ${configured ? "done" : "sleeping"}`}>
+                <Icon n={configured ? "check" : "key"} />
+                {configured ? "Key is set" : "Not set"}
+              </span>
+            </div>
 
-        <div>
-          <label className="label" htmlFor="composio-api-key">
-            {configured ? "Replace API key" : "Composio project API key"}
-          </label>
-          <input
-            id="composio-api-key"
-            className="input sm mono"
-            type="password"
-            value={apiKey}
-            onChange={(e) => setApiKey(e.target.value)}
-            placeholder={configured ? "Paste a new API key" : "Paste Composio API key"}
-            autoComplete="off"
-          />
-          <div className="hint">Never shown again after saving. Built-in apps keep working with or without a key.</div>
-        </div>
+            <div>
+              <label className="label" htmlFor="composio-api-key">
+                {configured ? "Replace API key" : "Composio project API key"}
+              </label>
+              <input
+                id="composio-api-key"
+                className="input sm mono"
+                type="password"
+                value={apiKey}
+                onChange={(e) => setApiKey(e.target.value)}
+                placeholder={configured ? "Paste a new API key" : "Paste Composio API key"}
+                autoComplete="off"
+              />
+              <div className="hint">Never shown again after saving. Built-in apps keep working with or without a key.</div>
+            </div>
 
-        {testRes && <div className={testRes.ok ? "ok-msg" : "err-msg"}>{testRes.detail}</div>}
+            {testRes && <div className={testRes.ok ? "ok-msg" : "err-msg"}>{testRes.detail}</div>}
 
-        <div className="row" style={{ gap: 8, flexWrap: "wrap" }}>
-          <button type="button" className="btn sm" disabled={testing || (!configured && !apiKey.trim())} onClick={test}>
-            {testing ? "Testing…" : "Test"}
-          </button>
-          {fromSettings &&
-            (confirmRemove ? (
-              <>
-                <button type="button" className="btn sm ghost" onClick={() => setConfirmRemove(false)}>
-                  Cancel
-                </button>
-                <button type="button" className="btn sm danger" disabled={busy} onClick={remove}>
-                  Confirm remove
-                </button>
-              </>
-            ) : (
-              <button type="button" className="btn sm ghost danger" disabled={busy} onClick={() => setConfirmRemove(true)}>
-                Remove
+            <div className="row" style={{ gap: 8, flexWrap: "wrap" }}>
+              <button type="button" className="btn sm" disabled={testing || (!configured && !apiKey.trim())} onClick={test}>
+                {testing ? "Testing…" : "Test"}
               </button>
-            ))}
-          <button type="submit" className="btn sm primary" style={{ marginLeft: "auto" }} disabled={busy || !apiKey.trim()}>
-            {busy ? "Saving…" : "Save key"}
-          </button>
-        </div>
-      </form>
+              {fromSettings &&
+                (confirmRemove ? (
+                  <>
+                    <button type="button" className="btn sm ghost" onClick={() => setConfirmRemove(false)}>
+                      Cancel
+                    </button>
+                    <button type="button" className="btn sm danger" disabled={busy} onClick={remove}>
+                      Confirm remove
+                    </button>
+                  </>
+                ) : (
+                  <button type="button" className="btn sm ghost danger" disabled={busy} onClick={() => setConfirmRemove(true)}>
+                    Remove
+                  </button>
+                ))}
+              <button type="submit" className="btn sm primary" style={{ marginLeft: "auto" }} disabled={busy || !apiKey.trim()}>
+                {busy ? "Saving…" : "Save key"}
+              </button>
+            </div>
+          </form>
+        </>
+      )}
 
       <div className="sect">Catalog usage</div>
       <div className="cat-key-card">
         <div className="cat-stats-grid">
           <div className="cat-stat-tile">
             <span className="cat-stat-lbl">Catalog tool calls today</span>
-            <span className="cat-stat-val">{(status?.callsToday ?? 0).toLocaleString()}</span>
+            <span className="cat-stat-val">{callsToday.toLocaleString()}</span>
+            {managed && costToday !== null && <span className="cat-stat-cost">{formatEur(costToday)}</span>}
           </div>
           <div className="cat-stat-tile">
             <span className="cat-stat-lbl">This month</span>
-            <span className="cat-stat-val">{(status?.callsMonth ?? 0).toLocaleString()}</span>
+            <span className="cat-stat-val">{callsMonth.toLocaleString()}</span>
+            {managed && costMonth !== null && <span className="cat-stat-cost">{formatEur(costMonth)}</span>}
           </div>
         </div>
-        <div className="small muted">Composio bills by tool call. CircleChat counts every catalog tool run here.</div>
+        <div className="small muted">
+          {managed
+            ? "Only successful catalog tool calls use AI credits. Browsing and connecting apps are free."
+            : "Composio bills by tool call. CircleChat counts every catalog tool run here."}
+        </div>
       </div>
 
       {configured && (

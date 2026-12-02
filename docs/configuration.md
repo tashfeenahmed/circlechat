@@ -29,7 +29,9 @@ The server reads these in `server/src/index.ts`. The operator commands in `serve
 | `CIRCLECHAT_SMTP_URL` | none | Outgoing SMTP fallback URL (`smtp://` or `smtps://`) when email settings are not saved in Settings, Email. |
 | `CIRCLECHAT_MAIL_FROM` | none | Default sender address for `CIRCLECHAT_SMTP_URL`, for example `CircleChat <noreply@example.com>`. |
 | `CIRCLECHAT_PUBLIC_URL` | none | Public base URL (for example `https://chat.example.com`) used when the Telegram bridge links back to CircleChat cards and `public_url` is not saved in workspace settings. |
-| `CIRCLECHAT_COMPOSIO_KEY` | none | Fallback Composio API key for the extended app catalog when no key is saved in **Settings, App catalog**. |
+| `CIRCLECHAT_COMPOSIO_KEY` | none | Self-hosted fallback Composio API key for the extended app catalog when no key is saved in **Settings, App catalog**. Ignored when managed catalog mode is active. |
+| `CIRCLECHAT_CATALOG_URL` | none | Hosted managed app catalog gateway base URL (for example `https://cloud.circlechat.co/apps/v1`). Must use `https://` (`http://` is allowed only for loopback in local/test mode). Used together with `CIRCLECHAT_CATALOG_TOKEN`. |
+| `CIRCLECHAT_CATALOG_TOKEN` | none | Hosted managed app catalog gateway Bearer token. When set alongside `CIRCLECHAT_CATALOG_URL`, CircleChat uses the managed gateway with `Authorization: Bearer` (no `x-api-key`), hides self-hosted key controls, ignores any stored own key, and fetches per-call pricing from `GET <base>/_meta` at startup and hourly. |
 
 Other variables used only by tools and tests:
 

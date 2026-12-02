@@ -59,6 +59,9 @@ export interface AppConfig {
   browserAskTimeoutMs?: number;
   /** Test seams for the Composio app catalog. */
   composioBaseUrl?: string;
+  composioManagedUrl?: string;
+  composioManagedToken?: string;
+  composioMetaRefreshIntervalMs?: number;
   composioLogoHost?: string;
   composioFetch?: typeof fetch;
   composioRetryBaseMs?: number;
@@ -159,6 +162,9 @@ export class App {
     this.composio = new ComposioService(this.db, this.vault, {
       dataDir: cfg.dataDir,
       baseUrl: cfg.composioBaseUrl,
+      managedUrl: cfg.composioManagedUrl,
+      managedToken: cfg.composioManagedToken,
+      metaRefreshIntervalMs: cfg.composioMetaRefreshIntervalMs,
       logoHost: cfg.composioLogoHost,
       fetchImpl: cfg.composioFetch,
       retryBaseMs: cfg.composioRetryBaseMs,
@@ -184,7 +190,7 @@ export class App {
     void this.startBridges();
     this.telegram.startAll();
     this.mailboxes.startAll();
-    this.composio.maybeStartBackgroundSync();
+    this.composio.start();
     this.svc.cleanupOrphanFiles(this.cfg.dataDir);
     this.orphanTimer = setInterval(() => {
       if (!this.stopped) this.svc.cleanupOrphanFiles(this.cfg.dataDir);
@@ -194,6 +200,7 @@ export class App {
   async stop(): Promise<void> {
     this.stopped = true;
     clearInterval(this.orphanTimer);
+    this.composio.stop();
     for (const b of this.bridges.values()) b.stop();
     await Promise.all([
       this.triggers.shutdown(),

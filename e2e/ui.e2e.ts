@@ -6,7 +6,7 @@ import assert from "node:assert/strict";
 import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 import puppeteer, { type Browser, type Page } from "puppeteer-core";
-import { startApp, Client, waitFor, type Harness } from "../test/helpers.ts";
+import { startApp, setupOwner, mockAgent, Client, waitFor, type Harness } from "../test/helpers.ts";
 import { setMailTransportForTests, type SentMail } from "../server/src/mail.ts";
 import { setPushSenderForTests } from "../server/src/push.ts";
 import { FakeBrowserBackend } from "../server/src/browser/fake.ts";
@@ -3092,5 +3092,212 @@ test("composer + menu: popover on desktop, keyboard nav, Mention someone at curs
     await waitFor(async () => !(await phoneP.$(".plus-sheet")), "phone bottom sheet closes on Escape");
   } finally {
     await phoneP.close();
+  }
+});
+
+test("managed app catalog UI: price line, no key panel, detail price, settings managed view, out-of-credits banner and chat notices without prices", async () => {
+  const { createServer } = await import("node:http");
+  const { setHosting } = await import("../server/src/hosting.ts");
+  const { id } = await import("../server/src/crypto.ts");
+  const TOKEN = "cctok_e2e_managed_555";
+  const PNG_1PX = Buffer.from(
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8/5+hHgAHggJ/PchI7wAAAABJRU5ErkJggg==",
+    "base64",
+  );
+  let baseUrl = "";
+  let creditsEmpty = false;
+  const fakeGw = createServer((req, res) => {
+    const u = new URL(req.url!, "http://127.0.0.1");
+    if (u.pathname.startsWith("/logos/")) {
+      res.writeHead(200, { "content-type": "image/png" }).end(PNG_1PX);
+      return;
+    }
+    if (u.pathname.startsWith("/api/hosted/")) {
+      res.writeHead(200, { "content-type": "application/json" }).end(
+        JSON.stringify({
+          usedPct: creditsEmpty ? 100 : 35,
+          creditsPerEur: 100,
+          monthlyCredits: 1000,
+          balanceEur: creditsEmpty ? 0 : 6.5,
+          included: { grantEur: 10, leftEur: creditsEmpty ? 0 : 6.5, usedEur: creditsEmpty ? 10 : 3.5, periodStart: "2026-12-01" },
+          topupEur: 0,
+          usage: [{ day: new Date().toISOString().slice(0, 10), eur: 0.42, pct: 4.2 }],
+          packs: [10, 25, 50],
+          plan: "pro",
+          low: creditsEmpty,
+          empty: creditsEmpty,
+          catalog: { calls: 42, eur: 0.42 },
+        }),
+      );
+      return;
+    }
+    if (req.headers["x-api-key"] !== undefined || req.headers["authorization"] !== `Bearer ${TOKEN}`) {
+      res.writeHead(401, { "content-type": "application/json" }).end(JSON.stringify({ error: { message: "Unauthorized" } }));
+      return;
+    }
+    if (req.method === "GET" && u.pathname === "/apps/v1/_meta") {
+      res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ pricePerCallEur: 0.01, managed: true }));
+      return;
+    }
+    if (req.method === "GET" && u.pathname === "/apps/v1/toolkits") {
+      const items = [
+        {
+          slug: "hackernews",
+          name: "Hacker News",
+          auth_schemes: ["NO_AUTH"],
+          composio_managed_auth_schemes: [],
+          no_auth: true,
+          meta: { description: "Read top stories from Hacker News", logo: `${baseUrl}/logos/hackernews`, tools_count: 2, categories: [{ id: "news", name: "news" }] },
+        },
+        {
+          slug: "pipedrive",
+          name: "Pipedrive",
+          auth_schemes: ["OAUTH2"],
+          composio_managed_auth_schemes: ["OAUTH2"],
+          no_auth: false,
+          meta: { description: "Sales CRM pipeline and deals", logo: `${baseUrl}/logos/pipedrive`, tools_count: 5, categories: [{ id: "crm", name: "crm" }] },
+        },
+      ];
+      res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ items, total_items: items.length, next_cursor: null }));
+      return;
+    }
+    if (req.method === "GET" && u.pathname.startsWith("/apps/v1/toolkits/")) {
+      const slug = decodeURIComponent(u.pathname.slice("/apps/v1/toolkits/".length));
+      const noAuth = slug === "hackernews";
+      res.writeHead(200, { "content-type": "application/json" }).end(
+        JSON.stringify({
+          slug,
+          name: noAuth ? "Hacker News" : "Pipedrive",
+          auth_schemes: noAuth ? ["NO_AUTH"] : ["OAUTH2"],
+          composio_managed_auth_schemes: noAuth ? [] : ["OAUTH2"],
+          no_auth: noAuth,
+          meta: { description: noAuth ? "Read top stories from Hacker News" : "Sales CRM pipeline and deals", logo: `${baseUrl}/logos/${slug}`, categories: [{ id: noAuth ? "news" : "crm", name: noAuth ? "news" : "crm" }] },
+        }),
+      );
+      return;
+    }
+    if (req.method === "GET" && u.pathname === "/apps/v1/tools") {
+      res.writeHead(200, { "content-type": "application/json" }).end(
+        JSON.stringify({
+          items: [
+            { slug: "HACKERNEWS_GET_STORIES", name: "Get stories", description: "Fetch top stories", tags: ["important", "readOnlyHint"], input_parameters: { type: "object", properties: {} } },
+          ],
+          total_items: 1,
+          next_cursor: null,
+        }),
+      );
+      return;
+    }
+    res.writeHead(404, { "content-type": "application/json" }).end(JSON.stringify({ error: { message: "Not found" } }));
+  });
+  await new Promise<void>((r) => fakeGw.listen(0, "127.0.0.1", r));
+  const gwPort = (fakeGw.address() as any).port;
+  baseUrl = `http://127.0.0.1:${gwPort}`;
+
+  const mh = await startApp({
+    composioManagedUrl: `${baseUrl}/apps/v1`,
+    composioManagedToken: TOKEN,
+    composioLogoHost: `127.0.0.1:${gwPort}`,
+    composioRetryBaseMs: 10,
+  });
+  const ctx = await browser.createBrowserContext();
+  try {
+    const mc = await setupOwner(mh);
+    setHosting(mh.app, { consoleUrl: baseUrl, instanceId: "inst_e2e_1", secret: "host_secret_e2e" });
+    await waitFor(async () => (await mc.get("/api/catalog/status")).json.appCount >= 2, "managed catalog sync");
+
+    // Seed realistic call counters for Settings > App catalog
+    const todayStr = new Date().toISOString().slice(0, 10);
+    mh.app.db.prepare("INSERT OR REPLACE INTO catalog_calls(day, count) VALUES(?, ?)").run(todayStr, 42);
+
+    const p = await ctx.newPage();
+    await p.setViewport({ width: 1280, height: 860 });
+    await p.goto(`${mh.url}/`, { waitUntil: "networkidle0" });
+    await p.setCookie({ name: "cc_session", value: mc.cookie.split("=")[1], url: mh.url });
+
+    // 1. Managed Apps screen: price line + See usage, NO key panel, NO Key settings button
+    await p.goto(`${mh.url}/settings/apps`, { waitUntil: "networkidle0" });
+    await waitText(p, /Each tool call uses 1 cent of AI credits\.[\s\S]*See usage/, "managed price line");
+    const appsBody = await text(p);
+    assert.ok(!appsBody.includes("Add a Composio key"), "no key panel in managed mode");
+    assert.ok(!appsBody.includes("Key settings"), "no Key settings button in managed mode");
+
+    // 2. Detail panel repeats price next to Connect; connected tool list header has no per-call price wording
+    const [hnBtn] = await p.$$("xpath/.//section[@aria-label='More apps']//button[contains(., 'Hacker News')]");
+    assert.ok(hnBtn, "Hacker News card present");
+    await hnBtn.click();
+    await p.waitForSelector(".cat-panel", { timeout: 5000 });
+    await waitText(p, /1 cent of AI credits per tool call/, "price next to Connect");
+    const [connBtn] = await p.$$("xpath/.//div[contains(@class,'cat-panel-f')]//button[normalize-space(.)='Connect']");
+    await connBtn.click();
+    await waitText(p, /Switched-on tools load directly for granted agents/, "connected tool list header");
+    assert.ok(!(await text(p)).includes("cost 1 cent"), "tool list header omits per-call cost wording");
+    await p.keyboard.press("Escape");
+
+    // 3. Settings > App catalog: Managed by CircleChat hosting, EUR cost, no key field
+    await p.goto(`${mh.url}/settings/catalog`, { waitUntil: "networkidle0" });
+    await waitText(p, /Managed by CircleChat hosting[\s\S]*€0\.42/, "managed catalog settings with cost");
+    assert.equal(await p.$("#composio-api-key"), null, "no API key field in managed mode");
+
+    // 4. Settings > Credits shows catalog calls line from control plane
+    await p.goto(`${mh.url}/settings/credits`, { waitUntil: "networkidle0" });
+    await waitText(p, /App catalog calls this month:[\s\S]*42 calls[\s\S]*€0\.42/, "credits screen shows catalog calls");
+
+    // 5. Out-of-credits banner on Apps screen (catalog stays browsable)
+    creditsEmpty = true;
+    mh.app.composio.setOutOfCredits(true);
+    await p.goto(`${mh.url}/settings/apps`, { waitUntil: "networkidle0" });
+    await waitText(p, /Out of AI credits\. Agents cannot run catalog tools until credits are topped up\.[\s\S]*Top up/, "out-of-credits banner");
+    const cards = await p.$$("section[aria-label='More apps'] .cat-card");
+    assert.ok(cards.length >= 2, "catalog stays browsable when out of credits");
+
+    // 6. Chat shows approval card and auto_action note with NO prices, plus owner out-of-credits notice
+    const pip = await mockAgent(mc, "pip");
+    const chat = (await mc.post("/api/chats", { dmAgent: pip.id })).json.chat;
+    const ap = mh.app.svc.createApproval({
+      agentId: pip.id,
+      chatId: chat.id,
+      source: "gateway",
+      title: "Pip wants to use pipedrive_create_deal",
+      detail: { tool: "pipedrive_create_deal", args: { title: "Acme" }, identity: "Pipedrive", category: "write" },
+      options: [{ id: "allow_once", label: "Approve once" }, { id: "deny", label: "Deny" }],
+    });
+    const tsBase = Date.now();
+    mh.app.db
+      .prepare("INSERT INTO messages(id, chat_id, author_type, author_id, kind, body, meta, ts) VALUES(?,?,?,?,?,?,?,?)")
+      .run(id("m_"), chat.id, "system", "", "approval", ap.title, JSON.stringify({ approvalId: ap.id }), tsBase + 10);
+    mh.app.db
+      .prepare("INSERT INTO messages(id, chat_id, author_type, author_id, kind, body, meta, ts) VALUES(?,?,?,?,?,?,?,?)")
+      .run(
+        id("m_"),
+        chat.id,
+        "system",
+        "",
+        "auto_action",
+        "Pip ran pipedrive_list_deals without asking",
+        JSON.stringify({ agentId: pip.id, agentName: pip.name, tool: "pipedrive_list_deals", args: {}, status: "ok" }),
+        tsBase + 20,
+      );
+    mh.app.gateway.postOutOfCreditsNotice(chat.id, "pipedrive_list_deals");
+
+    await p.goto(`${mh.url}/chats/${chat.id}`, { waitUntil: "networkidle0" });
+    await waitText(p, /Pip wants to use pipedrive_create_deal/, "approval card visible");
+    await waitText(p, /Pip ran pipedrive_list_deals without asking/, "auto_action visible");
+    await waitText(p, /This workspace is out of AI credits\.[\s\S]*Top up/, "chat owner credit notice");
+    const chatText = await text(p);
+    assert.ok(!chatText.includes("1 cent"), "chat must not show price marks");
+    assert.equal(await p.$(".cost-mark"), null, "no cost-mark element in chat");
+
+    // No em dashes or en dashes in managed catalog UI
+    const html = await p.content();
+    assert.ok(!html.includes("—"), "no em dashes");
+    assert.ok(!html.includes("–"), "no en dashes");
+  } finally {
+    await ctx.close();
+    await mh.close();
+    await new Promise<void>((r) => {
+      fakeGw.closeAllConnections?.();
+      fakeGw.close(() => r());
+    });
   }
 });

@@ -212,7 +212,7 @@ function Routes() {
 }
 
 function Shell({ rail, back, children }: { rail: string; back: string | null; children: ReactNode }) {
-  const { go, pending, chats, me } = useStore();
+  const { go, path, pending, chats, me } = useStore();
   const phone = usePhone();
   const lowCredits = useLowCredits();
   const [noteHidden, setNoteHidden] = useState(false);
@@ -320,7 +320,7 @@ function Shell({ rail, back, children }: { rail: string; back: string | null; ch
           </button>
         </div>
       )}
-      {lowCredits && !noteHidden && (
+      {lowCredits && !noteHidden && !path.startsWith("/settings/credits") && !path.startsWith("/settings/apps") && (
         <div className="credit-note" role="status">
           <span>{lowCredits.empty ? "AI credits are used up." : `AI credits are running low: ${Math.round(lowCredits.usedPct)}% used.`}</span>
           <a href="/settings/credits" onClick={(e) => { e.preventDefault(); go("/settings/credits"); }}>Top up</a>

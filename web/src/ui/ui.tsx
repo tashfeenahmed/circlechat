@@ -582,3 +582,22 @@ export function withMentions(text: string): ReactNode[] {
   const parts = text.split(/((?:^|(?<=[^\w@]))@[a-z][a-z0-9_-]{1,30})/gi);
   return parts.map((p, i) => (/^@[a-z]/i.test(p) ? <span key={i} className="mention">{p}</span> : p));
 }
+
+/** Format a per-call catalog price in EUR as plain English (e.g. 0.01 -> "1 cent"). */
+export function formatCallPrice(eur: number): string {
+  if (!Number.isFinite(eur) || eur <= 0) return "0 cents";
+  const cents = eur * 100;
+  if (eur < 1 && cents >= 1 && Math.abs(cents - Math.round(cents)) < 1e-6) {
+    const n = Math.round(cents);
+    return n === 1 ? "1 cent" : `${n} cents`;
+  }
+  if (eur < 0.01) return `€${eur.toFixed(3)}`;
+  return `€${eur.toFixed(2)}`;
+}
+
+/** Format a EUR total for Settings > App catalog and Credits. */
+export function formatEur(eur: number): string {
+  if (!Number.isFinite(eur) || eur <= 0) return "€0.00";
+  if (eur < 0.01) return `€${eur.toFixed(3)}`;
+  return `€${eur.toFixed(2)}`;
+}

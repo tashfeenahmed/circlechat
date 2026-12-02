@@ -2121,7 +2121,9 @@ export function buildApi(app: App): Hono<Env> {
     const u = c.get("user");
     const chat = canSee(u, c.req.param("id"));
     const before = c.req.query("before") ? Number(c.req.query("before")) : undefined;
-    return c.json({ messages: svc.messagesWithReactions(chat.id, u.id, before, Math.min(Number(c.req.query("limit") ?? 100), 200)) });
+    const raw = svc.messagesWithReactions(chat.id, u.id, before, Math.min(Number(c.req.query("limit") ?? 100), 200));
+    const messages = RANK[u.role] >= RANK.admin ? raw : raw.filter((m) => !m.meta?.ownerOnly);
+    return c.json({ messages });
   });
   api.post("/api/chats/:id/files", async (c) => {
     const u = c.get("user");
@@ -2762,13 +2764,15 @@ export function buildApi(app: App): Hono<Env> {
   };
 
   // ---------------------------------------------------------------- Composio app catalog
-  api.get("/api/catalog/status", (c) => {
+  api.get("/api/catalog/status", async (c) => {
     const u = c.get("user");
+    await app.composio.ensureMeta();
     return c.json(app.composio.statusFor(u.role));
   });
   api.put("/api/catalog/key", async (c) => {
     const u = c.get("user");
     requireRole(u, "admin");
+    if (app.composio.isManaged()) throw bad("App catalog is managed by CircleChat hosting. Custom API keys cannot be set here.");
     const b = await c.req.json();
     const apiKey = String(need(b.apiKey, "apiKey"));
     try {
@@ -2780,6 +2784,7 @@ export function buildApi(app: App): Hono<Env> {
   });
   api.post("/api/catalog/key/test", async (c) => {
     requireRole(c.get("user"), "admin");
+    if (app.composio.isManaged()) return c.json(await app.composio.testKey());
     let b: any = {};
     try {
       b = await c.req.json();
@@ -2790,6 +2795,7 @@ export function buildApi(app: App): Hono<Env> {
   api.delete("/api/catalog/key", (c) => {
     const u = c.get("user");
     requireRole(u, "admin");
+    if (app.composio.isManaged()) throw bad("App catalog is managed by CircleChat hosting.");
     app.composio.removeApiKey();
     return c.json({ ok: true, status: app.composio.statusFor(u.role) });
   });
@@ -2804,7 +2810,8 @@ export function buildApi(app: App): Hono<Env> {
       throw bad((e as Error).message);
     }
   });
-  api.get("/api/catalog", (c) => {
+  api.get("/api/catalog", async (c) => {
+    await app.composio.ensureMeta();
     const q = c.req.query("q") ?? "";
     const category = c.req.query("category") ?? c.req.query("cat") ?? "";
     const page = c.req.query("page") ?? "";
@@ -2836,6 +2843,11 @@ export function buildApi(app: App): Hono<Env> {
     const u = c.get("user");
     requireRole(u, "builder");
     if (!app.composio.isConfigured()) throw bad("Add a Composio API key first.");
+    await app.composio.ensureMeta();
+    if (app.composio.isUnavailable()) {
+      const reason = String(app.composio.statusFor("member").unavailableReason ?? "");
+      throw bad(reason || "The app catalog is temporarily unavailable.");
+    }
     const b = await c.req.json();
     const rawSlug = String(need(b.slug, "slug")).trim().toLowerCase();
     if (!/^[a-z0-9][a-z0-9_-]{0,80}$/.test(rawSlug)) throw bad("Invalid app slug");
@@ -4173,6 +4185,14 @@ export function buildApi(app: App): Hono<Env> {
     if (r.status === 401 || r.status === 403) {
       await r.body?.cancel();
       throw new HttpError(502, "CircleChat Cloud didn't accept this workspace's request");
+    }
+    if (c.req.method === "GET" && rest === "credits" && r.ok) {
+      const text = await r.text();
+      try {
+        const parsed = JSON.parse(text);
+        if (typeof parsed?.empty === "boolean") app.composio.setOutOfCredits(parsed.empty);
+      } catch {}
+      return new Response(text, { status: r.status, headers });
     }
     return new Response(r.body, { status: r.status, headers });
   });

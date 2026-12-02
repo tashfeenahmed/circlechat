@@ -7,7 +7,15 @@ import assert from "node:assert/strict";
 import { createServer, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
 import { startApp, setupOwner, Client, mockAgent, agentReply, waitFor } from "./helpers.ts";
-import { classifyCatalogTool, validateArgsAgainstSchema, formatCatalogResult, formatCategoryLabel, isHiddenCatalogApp, MAX_TOOL_RESULT_BYTES } from "../server/src/composio.ts";
+import {
+  classifyCatalogTool,
+  validateArgsAgainstSchema,
+  formatCatalogResult,
+  formatCategoryLabel,
+  isHiddenCatalogApp,
+  validateManagedCatalogUrl,
+  MAX_TOOL_RESULT_BYTES,
+} from "../server/src/composio.ts";
 
 const VALID_PNG = Buffer.from([
   0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52,
@@ -37,7 +45,11 @@ interface FakeToolkit {
   }[];
 }
 
-async function startFakeComposio(validKey: string, extraEvilServerUrl?: string) {
+async function startFakeComposio(
+  validKey: string,
+  extraEvilServerUrl?: string,
+  modeOpts: { managedToken?: string; pricePerCallEur?: number; metaFail?: boolean; catalogUnavailableMsg?: string } = {},
+) {
   const calls: { method: string; url: string; headers: any; body: any }[] = [];
   const connectedAccounts = new Map<string, any>();
   const authConfigs = new Map<string, any>();
@@ -49,6 +61,14 @@ async function startFakeComposio(validKey: string, extraEvilServerUrl?: string) 
   let nextExecError: { status: number; body: any } | null = null;
   let execResultOverride: ((toolSlug: string, args: any) => any) | null = null;
   let toolkitListCount = 0;
+  const isManaged = !!modeOpts.managedToken;
+  const apiPrefix = isManaged ? "/apps/v1" : "/api/v3.1";
+  let pricePerCallEur = modeOpts.pricePerCallEur ?? 0.01;
+  let metaFail = !!modeOpts.metaFail;
+  let catalogUnavailableMsg = modeOpts.catalogUnavailableMsg ?? "";
+  let outOfCredits = false;
+  let ownership404 = false;
+  let metaFetchCount = 0;
 
   let baseUrl = "";
   const buildToolkits = (): FakeToolkit[] => {
@@ -308,11 +328,40 @@ async function startFakeComposio(validKey: string, extraEvilServerUrl?: string) 
 
       calls.push({ method: req.method!, url: req.url!, headers: req.headers, body });
 
-      // API key check
-      if (req.headers["x-api-key"] !== validKey) {
+      // Auth check: managed mode uses Authorization: Bearer (and must never receive x-api-key)
+      if (isManaged) {
+        if (req.headers["x-api-key"] !== undefined) {
+          res.writeHead(400, { "content-type": "application/json" }).end(JSON.stringify({ error: { message: "x-api-key must not be sent in managed mode" } }));
+          return;
+        }
+        if (req.headers["authorization"] !== `Bearer ${modeOpts.managedToken}`) {
+          res
+            .writeHead(401, { "content-type": "application/json", "x-request-id": "req_unauth" })
+            .end(JSON.stringify({ error: { message: `Invalid token ${req.headers["authorization"] ?? ""}` } }));
+          return;
+        }
+      } else if (req.headers["x-api-key"] !== validKey) {
         res
           .writeHead(401, { "content-type": "application/json", "x-request-id": "req_unauth" })
           .end(JSON.stringify({ error: { message: "Invalid API key", slug: "Auth_InvalidApiKey", status: 401 } }));
+        return;
+      }
+
+      if (catalogUnavailableMsg) {
+        res
+          .writeHead(403, { "content-type": "application/json", "x-request-id": "req_403" })
+          .end(JSON.stringify({ error: { code: "catalog_unavailable", message: catalogUnavailableMsg } }));
+        return;
+      }
+
+      // Managed gateway metadata endpoint
+      if (isManaged && req.method === "GET" && p === `${apiPrefix}/_meta`) {
+        metaFetchCount++;
+        if (metaFail) {
+          res.writeHead(503, { "content-type": "application/json" }).end(JSON.stringify({ error: { message: "Meta temporarily unavailable" } }));
+          return;
+        }
+        res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ pricePerCallEur, managed: true }));
         return;
       }
 
@@ -324,8 +373,11 @@ async function startFakeComposio(validKey: string, extraEvilServerUrl?: string) 
         return;
       }
 
-      // GET /api/v3.1/toolkits (paged at 25 per page to force multi-page sync!)
-      if (req.method === "GET" && p === "/api/v3.1/toolkits") {
+      // Normalize prefix so both /api/v3.1/* and /apps/v1/* share the exact same Composio paths
+      const rel = p.startsWith(apiPrefix) ? p.slice(apiPrefix.length) : p;
+
+      // GET /toolkits (paged at 25 per page to force multi-page sync!)
+      if (req.method === "GET" && rel === "/toolkits") {
         toolkitListCount++;
         const limit = Math.min(25, Math.max(1, Number(urlObj.searchParams.get("limit")) || 25));
         const offset = Number(urlObj.searchParams.get("cursor") || 0);
@@ -353,9 +405,9 @@ async function startFakeComposio(validKey: string, extraEvilServerUrl?: string) 
         return;
       }
 
-      // GET /api/v3.1/toolkits/:slug
-      if (req.method === "GET" && p.startsWith("/api/v3.1/toolkits/")) {
-        const slug = decodeURIComponent(p.slice("/api/v3.1/toolkits/".length));
+      // GET /toolkits/:slug
+      if (req.method === "GET" && rel.startsWith("/toolkits/")) {
+        const slug = decodeURIComponent(rel.slice("/toolkits/".length));
         const tk = toolkits.find((t) => t.slug === slug);
         if (!tk) {
           res.writeHead(404, { "content-type": "application/json" }).end(JSON.stringify({ error: { message: "Toolkit not found" } }));
@@ -375,8 +427,8 @@ async function startFakeComposio(validKey: string, extraEvilServerUrl?: string) 
         return;
       }
 
-      // GET /api/v3.1/tools
-      if (req.method === "GET" && p === "/api/v3.1/tools") {
+      // GET /tools
+      if (req.method === "GET" && rel === "/tools") {
         const slug = urlObj.searchParams.get("toolkit_slug") ?? "";
         const importantOnly = urlObj.searchParams.get("important") === "true";
         const tk = toolkits.find((t) => t.slug === slug);
@@ -396,14 +448,14 @@ async function startFakeComposio(validKey: string, extraEvilServerUrl?: string) 
         return;
       }
 
-      // POST /api/v3.1/tool_router/session
-      if (req.method === "POST" && p === "/api/v3.1/tool_router/session") {
+      // POST /tool_router/session
+      if (req.method === "POST" && rel === "/tool_router/session") {
         res.writeHead(201, { "content-type": "application/json" }).end(JSON.stringify({ session_id: `trs_${Date.now()}` }));
         return;
       }
 
-      // POST /api/v3.1/tool_router/session/:id/link
-      if (req.method === "POST" && /^\/api\/v3\.1\/tool_router\/session\/[^/]+\/link$/.test(p)) {
+      // POST /tool_router/session/:id/link
+      if (req.method === "POST" && /^\/tool_router\/session\/[^/]+\/link$/.test(rel)) {
         const caId = `ca_fake_${nextCa++}`;
         connectedAccounts.set(caId, {
           id: caId,
@@ -424,16 +476,16 @@ async function startFakeComposio(validKey: string, extraEvilServerUrl?: string) 
         return;
       }
 
-      // GET /api/v3.1/auth_configs
-      if (req.method === "GET" && p === "/api/v3.1/auth_configs") {
+      // GET /auth_configs
+      if (req.method === "GET" && rel === "/auth_configs") {
         const slug = urlObj.searchParams.get("toolkit_slug") ?? "";
         const items = [...authConfigs.values()].filter((a) => a.toolkit.slug === slug);
         res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ items }));
         return;
       }
 
-      // POST /api/v3.1/auth_configs
-      if (req.method === "POST" && p === "/api/v3.1/auth_configs") {
+      // POST /auth_configs
+      if (req.method === "POST" && rel === "/auth_configs") {
         const acid = `ac_fake_${nextAc++}`;
         const ac = { id: acid, toolkit: body.toolkit, auth_scheme: body.auth_config?.authScheme ?? "API_KEY", is_disabled: false };
         authConfigs.set(acid, ac);
@@ -441,8 +493,8 @@ async function startFakeComposio(validKey: string, extraEvilServerUrl?: string) 
         return;
       }
 
-      // POST /api/v3.1/connected_accounts (API key connect)
-      if (req.method === "POST" && p === "/api/v3.1/connected_accounts") {
+      // POST /connected_accounts (API key connect)
+      if (req.method === "POST" && rel === "/connected_accounts") {
         const val = body?.connection?.state?.val ?? {};
         if (val.api_key === "bad-key") {
           res.writeHead(400, { "content-type": "application/json" }).end(
@@ -466,36 +518,53 @@ async function startFakeComposio(validKey: string, extraEvilServerUrl?: string) 
         return;
       }
 
-      // GET /api/v3.1/connected_accounts/:id
-      if (req.method === "GET" && /^\/api\/v3\.1\/connected_accounts\/[^/]+$/.test(p)) {
-        const caId = decodeURIComponent(p.slice("/api/v3.1/connected_accounts/".length));
-        const ca = connectedAccounts.get(caId);
+      // GET /connected_accounts/:id
+      if (req.method === "GET" && /^\/connected_accounts\/[^/]+$/.test(rel)) {
+        const caId = decodeURIComponent(rel.slice("/connected_accounts/".length));
+        const ca = ownership404 ? undefined : connectedAccounts.get(caId);
         if (!ca) {
-          res.writeHead(404, { "content-type": "application/json" }).end(JSON.stringify({ error: { message: "Connected account not found", slug: "ConnectedAccount_NotFound" } }));
+          res.writeHead(404, { "content-type": "application/json" }).end(JSON.stringify({ error: { code: "not_found", message: "Not found" } }));
           return;
         }
         res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify(ca));
         return;
       }
 
-      // POST /api/v3.1/connected_accounts/:id/revoke
-      if (req.method === "POST" && /^\/api\/v3\.1\/connected_accounts\/[^/]+\/revoke$/.test(p)) {
+      // POST /connected_accounts/:id/revoke
+      if (req.method === "POST" && /^\/connected_accounts\/[^/]+\/revoke$/.test(rel)) {
         res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ revoked: true }));
         return;
       }
 
-      // DELETE /api/v3.1/connected_accounts/:id
-      if (req.method === "DELETE" && /^\/api\/v3\.1\/connected_accounts\/[^/]+$/.test(p)) {
-        const caId = decodeURIComponent(p.slice("/api/v3.1/connected_accounts/".length));
+      // DELETE /connected_accounts/:id
+      if (req.method === "DELETE" && /^\/connected_accounts\/[^/]+$/.test(rel)) {
+        const caId = decodeURIComponent(rel.slice("/connected_accounts/".length));
         connectedAccounts.delete(caId);
         res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ deleted: true }));
         return;
       }
 
-      // POST /api/v3.1/tools/execute/:tool_slug
-      if (req.method === "POST" && p.startsWith("/api/v3.1/tools/execute/")) {
-        const toolSlug = decodeURIComponent(p.slice("/api/v3.1/tools/execute/".length));
+      // POST /tools/execute/:tool_slug
+      if (req.method === "POST" && rel.startsWith("/tools/execute/")) {
+        const toolSlug = decodeURIComponent(rel.slice("/tools/execute/".length));
         const reqId = `log_comp_${nextExecId++}`;
+        if (outOfCredits) {
+          res.writeHead(402, { "content-type": "application/json", "x-request-id": reqId }).end(
+            JSON.stringify({
+              error: {
+                code: "out_of_credits",
+                message: "This workspace is out of AI credits. An owner can top up in Settings, Credits.",
+              },
+            }),
+          );
+          return;
+        }
+        if (ownership404) {
+          res.writeHead(404, { "content-type": "application/json", "x-request-id": reqId }).end(
+            JSON.stringify({ error: { code: "not_found", message: "Not found" } }),
+          );
+          return;
+        }
         if (nextExecError) {
           const e = nextExecError;
           nextExecError = null;
@@ -531,11 +600,27 @@ async function startFakeComposio(validKey: string, extraEvilServerUrl?: string) 
 
   return {
     baseUrl,
-    apiBase: `${baseUrl}/api/v3.1`,
+    apiBase: `${baseUrl}${apiPrefix}`,
     logoHost: `127.0.0.1:${port}`,
     calls,
     connectedAccounts,
     getToolkitListCount: () => toolkitListCount,
+    getMetaFetchCount: () => metaFetchCount,
+    setPricePerCallEur: (v: number) => {
+      pricePerCallEur = v;
+    },
+    setMetaFail: (v: boolean) => {
+      metaFail = v;
+    },
+    setCatalogUnavailableMsg: (msg: string) => {
+      catalogUnavailableMsg = msg;
+    },
+    setOutOfCredits: (v: boolean) => {
+      outOfCredits = v;
+    },
+    setOwnership404: (v: boolean) => {
+      ownership404 = v;
+    },
     setRateLimitOnce: (v: boolean) => {
       rateLimitOnce = v;
     },
@@ -1046,6 +1131,284 @@ test("Composio API key env fallback works without DB key", async () => {
     assert.equal(st.json.source, "env");
     assert.ok(!JSON.stringify(st.json).includes(ENV_KEY));
     await waitFor(async () => (await owner.get("/api/catalog/status")).json.appCount >= 50, "env-backed sync");
+  } finally {
+    await h.close();
+    await fake.close();
+  }
+});
+
+test("managed catalog URL validation: requires https or loopback http, no embedded credentials", () => {
+  assert.equal(validateManagedCatalogUrl("https://cloud.circlechat.co/apps/v1/"), "https://cloud.circlechat.co/apps/v1");
+  assert.equal(validateManagedCatalogUrl("http://127.0.0.1:4100/apps/v1"), "http://127.0.0.1:4100/apps/v1");
+  assert.equal(validateManagedCatalogUrl("http://localhost:4100/apps/v1"), "http://localhost:4100/apps/v1");
+  assert.equal(validateManagedCatalogUrl("http://[::1]:4100/apps/v1"), "http://[::1]:4100/apps/v1");
+  assert.throws(() => validateManagedCatalogUrl("http://cloud.circlechat.co/apps/v1"), /https/);
+  assert.throws(() => validateManagedCatalogUrl("ftp://cloud.circlechat.co/apps/v1"), /https/);
+  assert.throws(() => validateManagedCatalogUrl("https://user:pass@cloud.circlechat.co/apps/v1"), /credentials/);
+  assert.throws(() => validateManagedCatalogUrl("not a url"), /valid URL/);
+});
+
+test("managed catalog end to end: Bearer auth, no x-api-key, _meta pricing, own key ignored, 402/403/429/404, idempotency key, logos and token hygiene", async () => {
+  const MANAGED_TOKEN = "cctok_managed_secret_987654321";
+  const OWN_KEY = "ak_ignored_own_key_112233";
+  const fake = await startFakeComposio("unused_key", undefined, {
+    managedToken: MANAGED_TOKEN,
+    pricePerCallEur: 0.01,
+  });
+  const h = await startApp({
+    composioManagedUrl: fake.apiBase,
+    composioManagedToken: MANAGED_TOKEN,
+    composioLogoHost: fake.logoHost,
+    composioRetryBaseMs: 10,
+    composioEnvKey: () => OWN_KEY,
+  });
+
+  try {
+    const owner = await setupOwner(h);
+
+    // Plant a stored DB own-key to prove managed mode completely ignores both DB key and env key
+    const secId = h.app.gateway.putSecret("composio:api_key", OWN_KEY);
+    h.app.db
+      .prepare("INSERT OR REPLACE INTO settings(key, value) VALUES('composio_config', ?)")
+      .run(JSON.stringify({ secretId: secId, projectName: "Old self-host project" }));
+
+    // Create builder and member accounts for permission checks
+    await owner.post("/api/users", { email: "bea@lumen.test", name: "Bea", role: "builder", password: "builder-password" });
+    await owner.post("/api/users", { email: "sam@lumen.test", name: "Sam", role: "member", password: "member-password" });
+    const builder = new Client(h.url);
+    assert.equal((await builder.post("/api/login", { email: "bea@lumen.test", password: "builder-password" })).status, 200);
+    const member = new Client(h.url);
+    assert.equal((await member.post("/api/login", { email: "sam@lumen.test", password: "member-password" })).status, 200);
+
+    // 1. Managed startup: _meta fetched, source is managed, price comes from _meta, catalog syncs
+    await waitFor(async () => (await owner.get("/api/catalog/status")).json.appCount >= 50, "managed catalog sync");
+    const stOwner = await owner.get("/api/catalog/status");
+    assert.equal(stOwner.status, 200);
+    assert.equal(stOwner.json.configured, true);
+    assert.equal(stOwner.json.managed, true);
+    assert.equal(stOwner.json.source, "managed");
+    assert.equal(stOwner.json.pricePerCallEur, 0.01);
+    assert.equal(stOwner.json.unavailable, false);
+    assert.equal(stOwner.json.outOfCredits, false);
+    assert.equal(stOwner.json.costTodayEur, 0);
+    assert.equal(stOwner.json.costMonthEur, 0);
+
+    // Member sees managed price & status without admin-only counters
+    const stMember = await member.get("/api/catalog/status");
+    assert.equal(stMember.status, 200);
+    assert.equal(stMember.json.managed, true);
+    assert.equal(stMember.json.pricePerCallEur, 0.01);
+    assert.equal(stMember.json.callsToday, undefined);
+    assert.equal(stMember.json.source, undefined);
+
+    // Own-key endpoints refused in managed mode
+    assert.equal((await owner.put("/api/catalog/key", { apiKey: OWN_KEY })).status, 400);
+    assert.equal((await owner.del("/api/catalog/key")).status, 400);
+
+    // Verify EVERY call to gateway used Bearer token and NEVER sent x-api-key
+    assert.ok(fake.calls.length > 0);
+    for (const call of fake.calls) {
+      assert.equal(call.headers["authorization"], `Bearer ${MANAGED_TOKEN}`);
+      assert.equal(call.headers["x-api-key"], undefined, "x-api-key must never be sent in managed mode");
+    }
+
+    // 1b. Managed-mode logo proxy: catalog entries keep their logo URL and serve real logos with no key/token
+    const logoRes1 = await fetch(`${h.url}/api/catalog/logo/pipedrive`, { headers: { cookie: owner.cookie } });
+    assert.equal(logoRes1.status, 200);
+    assert.equal(logoRes1.headers.get("content-type"), "image/png");
+    assert.equal(logoRes1.headers.get("x-circlechat-logo"), "fetched");
+    assert.equal(logoRes1.headers.get("x-content-type-options"), "nosniff");
+    const logoRes2 = await fetch(`${h.url}/api/catalog/logo/pipedrive`, { headers: { cookie: owner.cookie } });
+    assert.equal(logoRes2.status, 200);
+    assert.equal(logoRes2.headers.get("content-type"), "image/png");
+    assert.equal(logoRes2.headers.get("x-circlechat-logo"), "cached");
+    // Letter tile fallback is only used when the app has no usable logo
+    const noLogoRes = await fetch(`${h.url}/api/catalog/logo/no_logo`, { headers: { cookie: owner.cookie } });
+    assert.equal(noLogoRes.status, 200);
+    assert.equal(noLogoRes.headers.get("x-circlechat-logo"), "fallback");
+
+    // 2. Connect Pipedrive (OAuth) + grant to shared chat with owner and member
+    const startRaw = await fetch(`${h.url}/api/catalog/connect`, {
+      method: "POST",
+      headers: { "content-type": "application/json", cookie: builder.cookie },
+      body: JSON.stringify({ slug: "pipedrive", identity: "agent" }),
+    });
+    assert.equal(startRaw.status, 200);
+    const bindCookie = (startRaw.headers.getSetCookie?.() ?? [startRaw.headers.get("set-cookie") ?? ""])
+      .find((s) => s.startsWith("cc_cat_bind="))!
+      .split(";")[0];
+    const startJson = (await startRaw.json()) as any;
+    const state = new URL(new URL(startJson.url).searchParams.get("cb")!).searchParams.get("state")!;
+    const okCb = await fetch(`${h.url}/api/catalog/callback?state=${encodeURIComponent(state)}`, {
+      redirect: "manual",
+      headers: { cookie: `${builder.cookie}; ${bindCookie}` },
+    });
+    const pipedriveConnId = new URL(okCb.headers.get("location")!, h.url).searchParams.get("catalog_connected")!;
+
+    const samUser = (await owner.get("/api/users")).json.users.find((u: any) => u.email === "sam@lumen.test");
+    const pip = await mockAgent(owner, "pip");
+    const chat = (await owner.post("/api/chats", { name: "Deals", users: [samUser.id], agents: [pip.id] })).json.chat;
+    await builder.put(`/api/connections/${pipedriveConnId}/grants`, { grants: [{ type: "chat", id: chat.id }] });
+    await builder.put(`/api/connections/${pipedriveConnId}/tools`, {
+      enabledTools: ["pipedrive_list_deals", "pipedrive_create_deal"],
+    });
+
+    // 3. Idempotency-Key: present on execute, identical across 429 retry, distinct on next call
+    fake.setRateLimitOnce(true);
+    const beforeRetryCalls = fake.calls.length;
+    const mRetry = (await owner.post(`/api/chats/${chat.id}/messages`, { body: '!tool pipedrive_list_deals {"limit":3}' })).json.message;
+    const rRetry = await agentReply(owner, chat.id, pip.id, mRetry.ts);
+    assert.match(rRetry.body, /PIPEDRIVE_LIST_DEALS/);
+
+    const retryExecs = fake.calls.slice(beforeRetryCalls).filter((c) => c.url.includes("/tools/execute/PIPEDRIVE_LIST_DEALS"));
+    assert.equal(retryExecs.length, 2, "429 should retry once and succeed");
+    const key1 = retryExecs[0].headers["idempotency-key"];
+    const key2 = retryExecs[1].headers["idempotency-key"];
+    assert.ok(typeof key1 === "string" && key1.length >= 16, "Idempotency-Key must be sent");
+    assert.equal(key1, key2, "Idempotency-Key must stay identical across client retries");
+
+    // Second distinct tool execution gets a different Idempotency-Key
+    const beforeCall2 = fake.calls.length;
+    const mCall2 = (await owner.post(`/api/chats/${chat.id}/messages`, { body: '!tool pipedrive_list_deals {"limit":5}' })).json.message;
+    await agentReply(owner, chat.id, pip.id, mCall2.ts);
+    const exec2 = fake.calls.slice(beforeCall2).find((c) => c.url.includes("/tools/execute/PIPEDRIVE_LIST_DEALS"));
+    assert.ok(exec2?.headers["idempotency-key"]);
+    assert.notEqual(exec2.headers["idempotency-key"], key1, "distinct tool call must get a new Idempotency-Key");
+
+    // Cost counters reflect 2 successful calls at 0.01 EUR each
+    const stAfter2 = await owner.get("/api/catalog/status");
+    assert.equal(stAfter2.json.callsToday, 2);
+    assert.equal(stAfter2.json.costTodayEur, 0.02);
+    assert.equal(stAfter2.json.costMonthEur, 0.02);
+
+    // 4. Approval card and auto_action note do NOT carry prices in chat (cost is calculated in Settings only)
+    const mAsk = (await owner.post(`/api/chats/${chat.id}/messages`, { body: '!tool pipedrive_create_deal {"title":"Kestrel"}' })).json.message;
+    const ap = await waitFor(
+      async () => (await owner.get("/api/approvals?state=pending")).json.approvals.find((a: any) => a.detail?.tool === "pipedrive_create_deal"),
+      "managed approval card",
+    );
+    assert.equal(ap.detail.catalogCostEur, undefined, "approval detail must not carry chat cost mark");
+    const apMsgs = (await owner.get(`/api/chats/${chat.id}/messages`)).json.messages as any[];
+    const apMsg = apMsgs.find((m) => m.kind === "approval" && m.meta?.approvalId === ap.id);
+    assert.equal(apMsg?.meta?.catalogCostEur, undefined, "approval message meta must not carry chat cost mark");
+    await owner.post(`/api/approvals/${ap.id}/decide`, { decision: "allow_once" });
+    await agentReply(owner, chat.id, pip.id, mAsk.ts);
+
+    // Switch Pip to Work on its own -> auto_action note does not carry prices
+    await owner.patch(`/api/agents/${pip.id}`, { autonomy: "auto" });
+    const mAuto = (await owner.post(`/api/chats/${chat.id}/messages`, { body: '!tool pipedrive_create_deal {"title":"Northstar"}' })).json.message;
+    await agentReply(owner, chat.id, pip.id, mAuto.ts);
+    const msgsAfterAuto = (await owner.get(`/api/chats/${chat.id}/messages`)).json.messages as any[];
+    const autoNote = msgsAfterAuto.find((m) => m.kind === "auto_action" && m.meta?.tool === "pipedrive_create_deal");
+    assert.equal(autoNote?.meta?.catalogCostEur, undefined, "auto_action note must not carry chat cost mark");
+
+    // 5. Out-of-credits flow (402 out_of_credits): no retry, not counted, agent message, 1 notice per chat per hour (owners/admins only), Connect still works
+    fake.setOutOfCredits(true);
+    const callsBefore402 = fake.calls.length;
+    const statsBefore402 = (await owner.get("/api/catalog/status")).json.callsToday;
+    const m402a = (await owner.post(`/api/chats/${chat.id}/messages`, { body: '!tool pipedrive_list_deals {}' })).json.message;
+    const r402a = await agentReply(owner, chat.id, pip.id, m402a.ts);
+    assert.match(r402a.body, /The workspace is out of AI credits, so I could not run pipedrive_list_deals\. An owner can top up in Settings, Credits\./);
+
+    const execs402 = fake.calls.slice(callsBefore402).filter((c) => c.url.includes("/tools/execute/"));
+    assert.equal(execs402.length, 1, "402 out_of_credits must NOT be retried");
+    assert.equal((await owner.get("/api/catalog/status")).json.callsToday, statsBefore402, "failed 402 call must not be counted");
+    assert.equal((await owner.get("/api/catalog/status")).json.outOfCredits, true);
+
+    // Second 402 in the same chat within 1 hour must NOT post a second notice
+    const m402b = (await owner.post(`/api/chats/${chat.id}/messages`, { body: '!tool pipedrive_list_deals {}' })).json.message;
+    await agentReply(owner, chat.id, pip.id, m402b.ts);
+
+    const ownerMsgs = (await owner.get(`/api/chats/${chat.id}/messages`)).json.messages as any[];
+    const ownerNotices = ownerMsgs.filter((m) => m.kind === "system" && m.meta?.reason === "out_of_credits");
+    assert.equal(ownerNotices.length, 1, "at most one out-of-credits chat notice per chat per hour");
+
+    // Regular member in the same chat does NOT see the owner-only out-of-credits notice
+    const memberMsgs = (await member.get(`/api/chats/${chat.id}/messages`)).json.messages as any[];
+    assert.equal(memberMsgs.filter((m) => m.kind === "system" && m.meta?.reason === "out_of_credits").length, 0, "member must not see owner-only credit notice");
+
+    // While out of credits, browsing and connecting STILL work
+    const browseWhileEmpty = await owner.get("/api/catalog?q=hacker");
+    assert.equal(browseWhileEmpty.status, 200);
+    assert.ok(browseWhileEmpty.json.apps.some((a: any) => a.slug === "hackernews"));
+    const hnWhileEmpty = await builder.post("/api/catalog/connect", { slug: "hackernews", identity: "agent" });
+    assert.equal(hnWhileEmpty.status, 200);
+
+    // Restore credits -> next successful tool call clears outOfCredits
+    fake.setOutOfCredits(false);
+    const mOk = (await owner.post(`/api/chats/${chat.id}/messages`, { body: '!tool pipedrive_list_deals {}' })).json.message;
+    await agentReply(owner, chat.id, pip.id, mOk.ts);
+    assert.equal((await owner.get("/api/catalog/status")).json.outOfCredits, false);
+
+    // 6. Ownership 404 on execute marks connection needs_reconnect
+    fake.setOwnership404(true);
+    const m404 = (await owner.post(`/api/chats/${chat.id}/messages`, { body: '!tool pipedrive_list_deals {}' })).json.message;
+    const r404 = await agentReply(owner, chat.id, pip.id, m404.ts);
+    assert.match(r404.body, /needs reconnecting/i);
+    const pConnAfter404 = (await builder.get("/api/connections")).json.connections.find((c: any) => c.id === pipedriveConnId);
+    assert.equal(pConnAfter404.status, "needs_reconnect");
+    fake.setOwnership404(false);
+
+    // 7. 403 catalog_unavailable marks catalog unavailable with gateway's message, and Refresh recovers
+    fake.setCatalogUnavailableMsg("Activate your trial or paid plan to use the app catalog.");
+    const refFail = await builder.post("/api/catalog/refresh");
+    assert.equal(refFail.status, 400);
+    const stUnavail = await owner.get("/api/catalog/status");
+    assert.equal(stUnavail.json.unavailable, true);
+    assert.match(stUnavail.json.unavailableReason, /Activate your trial or paid plan/);
+    assert.equal((await builder.post("/api/catalog/connect", { slug: "hackernews" })).status, 400);
+
+    fake.setCatalogUnavailableMsg("");
+    fake.setPricePerCallEur(0.02);
+    const refOk = await builder.post("/api/catalog/refresh");
+    assert.equal(refOk.status, 200);
+    assert.equal(refOk.json.status.unavailable, false);
+    assert.equal(refOk.json.status.pricePerCallEur, 0.02);
+
+    // 8. Token hygiene: managed token NEVER leaked in API responses, tool log or DB
+    for (const ep of ["/api/catalog/status", "/api/catalog", "/api/connections", "/api/toollog", "/api/settings", "/api/state"]) {
+      const r = await owner.get(ep);
+      assert.ok(!JSON.stringify(r.json).includes(MANAGED_TOKEN), `managed token leaked in ${ep}`);
+    }
+    const allToolLogs = h.app.db.prepare("SELECT * FROM tool_calls").all();
+    assert.ok(!JSON.stringify(allToolLogs).includes(MANAGED_TOKEN), "managed token leaked in tool_calls");
+    assert.equal((await owner.get("/api/toollog/verify")).json.ok, true);
+  } finally {
+    await h.close();
+    await fake.close();
+  }
+});
+
+test("managed catalog: _meta failure marks catalog temporarily unavailable without guessing a price", async () => {
+  const MANAGED_TOKEN = "cctok_meta_fail_test_12345";
+  const fake = await startFakeComposio("unused", undefined, {
+    managedToken: MANAGED_TOKEN,
+    metaFail: true,
+  });
+  const h = await startApp({
+    composioManagedUrl: fake.apiBase,
+    composioManagedToken: MANAGED_TOKEN,
+    composioLogoHost: fake.logoHost,
+    composioRetryBaseMs: 10,
+  });
+  try {
+    const owner = await setupOwner(h);
+    const st = await owner.get("/api/catalog/status");
+    assert.equal(st.status, 200);
+    assert.equal(st.json.managed, true);
+    assert.equal(st.json.unavailable, true);
+    assert.equal(st.json.pricePerCallEur, null, "must never guess a price when _meta fails");
+    assert.match(st.json.unavailableReason, /temporarily unavailable/i);
+    const list = await owner.get("/api/catalog");
+    assert.equal(list.json.unavailable, true);
+    assert.deepEqual(list.json.apps, []);
+
+    // Recover when _meta comes back up
+    fake.setMetaFail(false);
+    const ref = await owner.post("/api/catalog/refresh");
+    assert.equal(ref.status, 200);
+    assert.equal(ref.json.status.unavailable, false);
+    assert.equal(ref.json.status.pricePerCallEur, 0.01);
   } finally {
     await h.close();
     await fake.close();

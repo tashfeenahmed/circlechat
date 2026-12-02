@@ -298,16 +298,23 @@ export interface WebsiteLogin {
 
 export interface CatalogStatus {
   configured: boolean;
+  managed?: boolean;
   appCount: number;
+  pricePerCallEur?: number | null;
+  unavailable?: boolean;
+  unavailableReason?: string;
+  outOfCredits?: boolean;
   syncing?: boolean;
   lastSyncAt?: number;
   lastSyncError?: string;
   enabledToolCap?: number;
-  source?: "settings" | "env" | "none";
+  source?: "managed" | "settings" | "env" | "none";
   projectName?: string;
   updatedAt?: number;
   callsToday?: number;
   callsMonth?: number;
+  costTodayEur?: number | null;
+  costMonthEur?: number | null;
 }
 export interface AlwaysAskRule {
   id: string;

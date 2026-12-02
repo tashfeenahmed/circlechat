@@ -93,6 +93,7 @@ export class Gateway {
   private mcpClients = new Map<string, Client>();
   private waiters = new Map<string, (ap: any) => void>();
   private oauthRefreshes = new Map<string, Promise<string>>();
+  private outOfCreditsNoticeAt = new Map<string, number>();
   publicUrl = "http://127.0.0.1:0"; // set by the http server once it listens
   agentReachableUrl = ""; // url agents in docker use (host.docker.internal)
   triggers?: Triggers; // wired by App for built-in schedule tools
@@ -2128,9 +2129,40 @@ export class Gateway {
     return undefined;
   }
 
-  /** Mark a Composio connection as needing reconnection after an expired/revoked error. */
+  /** Mark a Composio connection as needing reconnection after an expired/revoked or ownership 404 error. */
   markConnectionNeedsReconnect(connId: string): void {
     this.db.prepare("UPDATE connections SET status = 'needs_reconnect' WHERE id = ?").run(connId);
+  }
+
+  /**
+   * Post at most one out-of-credits notice per chat per hour for owners/admins.
+   * Checks both memory and DB so restarts cannot spam duplicate notices.
+   */
+  postOutOfCreditsNotice(chatId: string, toolName: string): void {
+    if (!chatId) return;
+    const t = now();
+    const lastMem = this.outOfCreditsNoticeAt.get(chatId) ?? 0;
+    if (t - lastMem < 60 * 60_000) return;
+    const row = this.db
+      .prepare("SELECT ts FROM messages WHERE chat_id = ? AND kind = 'system' AND meta LIKE '%\"out_of_credits\"%' ORDER BY ts DESC LIMIT 1")
+      .get(chatId) as { ts: number } | undefined;
+    if (row && t - Number(row.ts) < 60 * 60_000) {
+      this.outOfCreditsNoticeAt.set(chatId, Number(row.ts));
+      return;
+    }
+    this.outOfCreditsNoticeAt.set(chatId, t);
+    this.svc.insertMessage({
+      chatId,
+      authorType: "system",
+      authorId: "",
+      kind: "system",
+      body: "This workspace is out of AI credits. Agents cannot run catalog tools until credits are topped up.",
+      meta: {
+        reason: "out_of_credits",
+        ownerOnly: true,
+        tool: toolName,
+      },
+    });
   }
 
   private askApproval(t: ToolDef, args: any, ctx: CallContext, identity: string, extraDetail: Record<string, any> = {}): Promise<any> {
@@ -2274,7 +2306,7 @@ function buildCatalogToolDef(c: any, cfg: any, td: CatalogToolDef, finalName: st
     resource,
     description: td.description || td.name,
     inputSchema: td.inputSchema ?? { type: "object", properties: {} },
-    run: async (rawArgs, _ctx, meta) => {
+    run: async (rawArgs, ctx, meta) => {
       if (!gw.composio) throw new Error("App catalog is not available.");
       const validArgs = validateArgsAgainstSchema(rawArgs, td.inputSchema, finalName);
       const composioUserId = String(cfg.composioUserId || gw.composio.composioUserIdFor(c.identity === "user" ? "user" : "agent", c.owner_user_id));
@@ -2290,10 +2322,17 @@ function buildCatalogToolDef(c: any, cfg: any, td: CatalogToolDef, finalName: st
       } catch (e) {
         if (e instanceof ComposioError) {
           if (meta && e.requestId) meta.requestId = e.requestId;
-          if (e.isExpiredConnection) {
+          if (e.isOutOfCredits) {
+            gw.postOutOfCreditsNotice(ctx.chatId, finalName);
+            throw new Error(`The workspace is out of AI credits, so I could not run ${finalName}. An owner can top up in Settings, Credits.`);
+          }
+          if (e.isCatalogUnavailable) {
+            throw new Error(e.message || "The app catalog is not available on this workspace.");
+          }
+          if (e.isExpiredConnection || (e.status === 404 && !cfg.noAuth && !!cfg.connectedAccountId)) {
             gw.markConnectionNeedsReconnect(c.id);
             throw new Error(
-              `${c.name} needs reconnecting because its authorization expired or was revoked. Ask a builder or admin to reconnect ${c.name} in Settings, Apps.`,
+              `${c.name} needs reconnecting because its authorization expired or is no longer valid. Ask a builder or admin to reconnect ${c.name} in Settings, Apps.`,
             );
           }
         }

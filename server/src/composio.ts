@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Composio v3.1 REST client, catalog cache, logo proxy, connection flows and tool execution.
-// Uses plain fetch (no SDK dependency). The Composio API key lives in the encrypted vault
-// (or CIRCLECHAT_COMPOSIO_KEY env fallback) and never enters logs, responses or sandboxes.
+// Uses plain fetch (no SDK dependency). Supports self-hosted API keys (vault or CIRCLECHAT_COMPOSIO_KEY)
+// and managed hosted gateway mode (CIRCLECHAT_CATALOG_URL + CIRCLECHAT_CATALOG_TOKEN with Bearer auth).
+// Secrets never enter logs, responses, exports or sandboxes.
+import { randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { DB } from "./db.ts";
@@ -12,6 +14,7 @@ import { APP_CATALOG } from "./apps.ts";
 export const COMPOSIO_API_BASE = "https://backend.composio.dev/api/v3.1";
 export const COMPOSIO_LOGO_HOST = "logos.composio.dev";
 export const CATALOG_REFRESH_TTL_MS = 24 * 60 * 60_000;
+export const META_REFRESH_TTL_MS = 60 * 60_000;
 export const CATALOG_DEFAULT_PAGE_SIZE = 24;
 export const CATALOG_MAX_PAGE_SIZE = 48;
 export const DEFAULT_ENABLED_TOOLS = 20;
@@ -23,6 +26,29 @@ export const EXEC_TIMEOUT_MS = 60_000;
 export const CATALOG_STATE_TTL_MS = 10 * 60_000;
 
 const SLUG_RE = /^[a-z0-9][a-z0-9_-]{0,80}$/i;
+const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "::1", "[::1]"]);
+
+/**
+ * Validate CIRCLECHAT_CATALOG_URL at startup.
+ * Requires https://, allowing http:// only for loopback hosts in local/test mode.
+ */
+export function validateManagedCatalogUrl(raw: string): string {
+  const trimmed = String(raw ?? "").trim();
+  let u: URL;
+  try {
+    u = new URL(trimmed);
+  } catch {
+    throw new Error("CIRCLECHAT_CATALOG_URL must be a valid URL.");
+  }
+  if (u.username || u.password) {
+    throw new Error("CIRCLECHAT_CATALOG_URL must not include credentials.");
+  }
+  const isLoopback = LOOPBACK_HOSTS.has(u.hostname.toLowerCase());
+  if (u.protocol !== "https:" && !(u.protocol === "http:" && isLoopback)) {
+    throw new Error("CIRCLECHAT_CATALOG_URL must use https:// (http:// is allowed only for loopback hosts).");
+  }
+  return u.toString().replace(/\/+$/, "");
+}
 
 /** Normalized names of the 32 built-in apps (9 OAuth + GitHub + 22 token apps). */
 export const BUILTIN_APP_NAMES: ReadonlySet<string> = new Set([
@@ -180,6 +206,8 @@ export interface ComposioErrorOpts {
   isRateLimited?: boolean;
   isExpiredConnection?: boolean;
   isBadArgs?: boolean;
+  isOutOfCredits?: boolean;
+  isCatalogUnavailable?: boolean;
 }
 
 export class ComposioError extends Error {
@@ -191,6 +219,8 @@ export class ComposioError extends Error {
   isRateLimited: boolean;
   isExpiredConnection: boolean;
   isBadArgs: boolean;
+  isOutOfCredits: boolean;
+  isCatalogUnavailable: boolean;
 
   constructor(message: string, opts: ComposioErrorOpts) {
     super(message);
@@ -203,6 +233,8 @@ export class ComposioError extends Error {
     this.isRateLimited = !!opts.isRateLimited;
     this.isExpiredConnection = !!opts.isExpiredConnection;
     this.isBadArgs = !!opts.isBadArgs;
+    this.isOutOfCredits = !!opts.isOutOfCredits;
+    this.isCatalogUnavailable = !!opts.isCatalogUnavailable;
   }
 }
 
@@ -458,6 +490,12 @@ interface StoredComposioSettings {
 export interface ComposioOptions {
   dataDir: string;
   baseUrl?: string;
+  /** Hosted managed catalog gateway URL (defaults to CIRCLECHAT_CATALOG_URL). */
+  managedUrl?: string;
+  /** Hosted managed catalog gateway Bearer token (defaults to CIRCLECHAT_CATALOG_TOKEN). */
+  managedToken?: string;
+  /** Refresh interval for /_meta in managed mode (default 1 hour). */
+  metaRefreshIntervalMs?: number;
   /** Test seam: allow fetching logos from this host (and http: when explicitly set for local fake server). */
   logoHost?: string;
   fetchImpl?: typeof fetch;
@@ -472,6 +510,17 @@ export class ComposioService {
   private vault: Vault;
   private dataDir: string;
   private baseUrl: string;
+  private managed: boolean;
+  private managedToken: string;
+  private metaRefreshIntervalMs: number;
+  private metaTimer?: NodeJS.Timeout;
+  private metaPromise: Promise<boolean> | null = null;
+  private metaAttempted = false;
+  private metaFetchedAt = 0;
+  private pricePerCallEur: number | null = null;
+  private unavailable = false;
+  private unavailableReason = "";
+  private outOfCredits = false;
   private logoHost: string;
   private allowHttpLogo: boolean;
   private fetchImpl: typeof fetch;
@@ -484,7 +533,21 @@ export class ComposioService {
     this.db = db;
     this.vault = vault;
     this.dataDir = opts.dataDir;
-    this.baseUrl = (opts.baseUrl ?? COMPOSIO_API_BASE).replace(/\/+$/, "");
+    const rawManagedUrl = (opts.managedUrl !== undefined ? opts.managedUrl : (process.env.CIRCLECHAT_CATALOG_URL ?? "")).trim();
+    const rawManagedToken = (opts.managedToken !== undefined ? opts.managedToken : (process.env.CIRCLECHAT_CATALOG_TOKEN ?? "")).trim();
+    if (rawManagedUrl && rawManagedToken) {
+      this.baseUrl = validateManagedCatalogUrl(rawManagedUrl);
+      this.managed = true;
+      this.managedToken = rawManagedToken;
+    } else {
+      if (rawManagedUrl) {
+        validateManagedCatalogUrl(rawManagedUrl);
+      }
+      this.managed = false;
+      this.managedToken = "";
+      this.baseUrl = (opts.baseUrl ?? COMPOSIO_API_BASE).replace(/\/+$/, "");
+    }
+    this.metaRefreshIntervalMs = opts.metaRefreshIntervalMs ?? META_REFRESH_TTL_MS;
     this.logoHost = (opts.logoHost ?? COMPOSIO_LOGO_HOST).toLowerCase();
     this.allowHttpLogo = !!opts.logoHost && opts.logoHost.toLowerCase() !== COMPOSIO_LOGO_HOST;
     this.fetchImpl = opts.fetchImpl ?? fetch;
@@ -517,7 +580,29 @@ export class ComposioService {
     this.db.prepare("DELETE FROM secrets WHERE id = ?").run(sid);
   }
 
-  keySource(): "settings" | "env" | "none" {
+  isManaged(): boolean {
+    return this.managed;
+  }
+
+  currentPricePerCallEur(): number | null {
+    return this.managed ? this.pricePerCallEur : null;
+  }
+
+  isUnavailable(): boolean {
+    return this.managed && this.unavailable;
+  }
+
+  isOutOfCredits(): boolean {
+    return this.managed && this.outOfCredits;
+  }
+
+  setOutOfCredits(empty: boolean): void {
+    if (!this.managed) return;
+    this.outOfCredits = !!empty;
+  }
+
+  keySource(): "managed" | "settings" | "env" | "none" {
+    if (this.managed) return "managed";
     const cfg = this.getConfig();
     if (cfg.secretId && this.openSecret(cfg.secretId)) return "settings";
     if (this.getEnvKey()) return "env";
@@ -529,6 +614,7 @@ export class ComposioService {
   }
 
   getApiKey(): string {
+    if (this.managed) return "";
     const cfg = this.getConfig();
     if (cfg.secretId) {
       try {
@@ -539,6 +625,84 @@ export class ComposioService {
       }
     }
     return this.getEnvKey();
+  }
+
+  /** Start background tasks: in managed mode fetch /_meta now and hourly, then sync the catalog. */
+  start(): void {
+    if (this.managed) {
+      void this.fetchMeta()
+        .then((ok) => {
+          if (ok) this.maybeStartBackgroundSync();
+        })
+        .catch(() => {});
+      if (this.metaRefreshIntervalMs > 0 && !this.metaTimer) {
+        this.metaTimer = setInterval(() => {
+          void this.fetchMeta().catch(() => {});
+        }, this.metaRefreshIntervalMs);
+        this.metaTimer.unref();
+      }
+      return;
+    }
+    this.maybeStartBackgroundSync();
+  }
+
+  stop(): void {
+    if (this.metaTimer) {
+      clearInterval(this.metaTimer);
+      this.metaTimer = undefined;
+    }
+  }
+
+  async ensureMeta(): Promise<void> {
+    if (!this.managed) return;
+    if (this.metaPromise) {
+      await this.metaPromise;
+      return;
+    }
+    const stale = this.metaFetchedAt > 0 && this.metaRefreshIntervalMs > 0 && now() - this.metaFetchedAt >= this.metaRefreshIntervalMs;
+    if (!this.metaAttempted || stale) {
+      await this.fetchMeta();
+    }
+  }
+
+  async fetchMeta(): Promise<boolean> {
+    if (!this.managed) return false;
+    if (this.metaPromise) return this.metaPromise;
+    this.metaPromise = this.doFetchMeta().finally(() => {
+      this.metaPromise = null;
+    });
+    return this.metaPromise;
+  }
+
+  private async doFetchMeta(): Promise<boolean> {
+    this.metaAttempted = true;
+    try {
+      const { body } = await this.request<any>("GET", "/_meta", {
+        timeoutMs: API_TIMEOUT_MS,
+        retry: false,
+      });
+      const price = body?.pricePerCallEur;
+      if (typeof price === "number" && Number.isFinite(price) && price >= 0) {
+        this.pricePerCallEur = price;
+        this.metaFetchedAt = now();
+        this.unavailable = false;
+        this.unavailableReason = "";
+        return true;
+      }
+      this.pricePerCallEur = null;
+      this.unavailable = true;
+      this.unavailableReason = "The app catalog is temporarily unavailable. Try again shortly.";
+      return false;
+    } catch (e) {
+      this.pricePerCallEur = null;
+      this.unavailable = true;
+      if (e instanceof ComposioError && e.isCatalogUnavailable && e.message) {
+        this.unavailableReason = cleanCopy(e.message).slice(0, 300);
+      } else {
+        this.unavailableReason = "The app catalog is temporarily unavailable. Try again shortly.";
+      }
+      return false;
+    }
   }
 
   workspaceComposioUserId(): string {
@@ -581,14 +745,25 @@ export class ComposioService {
 
   statusFor(role: "owner" | "admin" | "builder" | "member"): Record<string, unknown> {
     const configured = this.isConfigured();
+    const managed = this.managed;
     const appCount = this.cachedAppCount();
+    const managedFields = managed
+      ? {
+          managed: true,
+          pricePerCallEur: this.pricePerCallEur,
+          unavailable: this.unavailable,
+          unavailableReason: this.unavailable ? this.unavailableReason : "",
+          outOfCredits: this.outOfCredits,
+        }
+      : {};
     if (role === "member") {
-      return { configured, appCount };
+      return { configured, appCount, ...managedFields };
     }
     const cfg = this.getConfig();
     const base = {
       configured,
       appCount,
+      ...managedFields,
       syncing: !!this.syncPromise,
       lastSyncAt: cfg.lastSyncAt ?? 0,
       lastSyncError: cfg.lastSyncError ?? "",
@@ -597,17 +772,27 @@ export class ComposioService {
     if (role === "builder") return base;
     const stats = this.callStats();
     const source = this.keySource();
+    const costFields = managed
+      ? {
+          costTodayEur: this.pricePerCallEur !== null ? Number((stats.today * this.pricePerCallEur).toFixed(4)) : null,
+          costMonthEur: this.pricePerCallEur !== null ? Number((stats.month * this.pricePerCallEur).toFixed(4)) : null,
+        }
+      : {};
     return {
       ...base,
       source,
-      projectName: cfg.projectName || (configured ? "Composio project" : ""),
-      updatedAt: cfg.updatedAt ?? 0,
+      projectName: managed ? "Managed by CircleChat hosting" : cfg.projectName || (configured ? "Composio project" : ""),
+      updatedAt: managed ? this.metaFetchedAt : cfg.updatedAt ?? 0,
       callsToday: stats.today,
       callsMonth: stats.month,
+      ...costFields,
     };
   }
 
   async setApiKey(rawKey: string, updatedBy: string): Promise<{ projectName: string; totalApps: number }> {
+    if (this.managed) {
+      throw new Error("App catalog is managed by CircleChat hosting. Custom API keys cannot be set here.");
+    }
     const apiKey = String(rawKey ?? "").trim();
     if (!apiKey || apiKey.length > 512 || /\s/.test(apiKey)) {
       throw new Error("Enter a valid Composio API key without spaces.");
@@ -633,6 +818,9 @@ export class ComposioService {
   }
 
   removeApiKey(): void {
+    if (this.managed) {
+      throw new Error("App catalog is managed by CircleChat hosting.");
+    }
     const prev = this.getConfig();
     if (prev.secretId) this.deleteSecret(prev.secretId);
     this.saveConfig({
@@ -646,6 +834,13 @@ export class ComposioService {
   }
 
   async testKey(overrideKey?: string): Promise<{ ok: boolean; detail: string; projectName?: string; totalApps?: number }> {
+    if (this.managed) {
+      const ok = await this.fetchMeta();
+      if (!ok) {
+        return { ok: false, detail: this.unavailableReason || "The app catalog is temporarily unavailable." };
+      }
+      return { ok: true, projectName: "Managed by CircleChat hosting", detail: "Connected to the managed app catalog." };
+    }
     const key = overrideKey !== undefined ? String(overrideKey).trim() : this.getApiKey();
     if (!key) {
       return { ok: false, detail: "No Composio API key is set." };
@@ -683,14 +878,23 @@ export class ComposioService {
   private async request<T = any>(
     method: string,
     path: string,
-    opts: { body?: unknown; timeoutMs?: number; apiKey?: string; retry?: boolean } = {},
+    opts: { body?: unknown; timeoutMs?: number; apiKey?: string; retry?: boolean; idempotencyKey?: string } = {},
   ): Promise<{ body: T; headers: Headers; status: number; requestId: string }> {
-    const key = opts.apiKey ?? this.getApiKey();
-    if (!key) {
-      throw new ComposioError("Composio API key is not set. Ask an admin to add one in Settings, App catalog.", {
-        status: 401,
-        isBadKey: true,
-      });
+    let authHeaders: Record<string, string>;
+    let secretToRedact: string;
+    if (this.managed) {
+      authHeaders = { authorization: `Bearer ${this.managedToken}` };
+      secretToRedact = this.managedToken;
+    } else {
+      const key = opts.apiKey ?? this.getApiKey();
+      if (!key) {
+        throw new ComposioError("Composio API key is not set. Ask an admin to add one in Settings, App catalog.", {
+          status: 401,
+          isBadKey: true,
+        });
+      }
+      authHeaders = { "x-api-key": key };
+      secretToRedact = key;
     }
     const url = `${this.baseUrl}${path.startsWith("/") ? path : "/" + path}`;
     const maxAttempts = opts.retry === false ? 1 : 3;
@@ -703,9 +907,10 @@ export class ComposioService {
         res = await this.fetchImpl(url, {
           method,
           headers: {
-            "x-api-key": key,
+            ...authHeaders,
             accept: "application/json",
             ...(opts.body !== undefined ? { "content-type": "application/json" } : {}),
+            ...(opts.idempotencyKey ? { "Idempotency-Key": opts.idempotencyKey } : {}),
           },
           body: opts.body !== undefined ? JSON.stringify(opts.body) : undefined,
           redirect: "manual",
@@ -714,9 +919,9 @@ export class ComposioService {
       } catch (e: any) {
         const isTimeout = e?.name === "TimeoutError" || e?.name === "AbortError" || /timed out|abort/i.test(String(e?.message ?? ""));
         if (isTimeout) {
-          lastErr = new ComposioError(`Composio request timed out after ${Math.round(timeoutMs / 1000)} seconds. Try again later.`, { status: 504 });
+          lastErr = new ComposioError(`Catalog request timed out after ${Math.round(timeoutMs / 1000)} seconds. Try again later.`, { status: 504 });
         } else {
-          lastErr = new ComposioError("Could not reach Composio. Try again shortly.", { status: 502 });
+          lastErr = new ComposioError(this.managed ? "Could not reach the app catalog. Try again shortly." : "Could not reach Composio. Try again shortly.", { status: 502 });
         }
         if (attempt < maxAttempts) {
           await sleep(this.retryBaseMs * 2 ** (attempt - 1));
@@ -738,6 +943,7 @@ export class ComposioService {
         return { body: parsed as T, headers: res.headers, status: res.status, requestId };
       }
 
+      // Never retry 402 (out of credits) or other 4xx errors except 429 rate limits.
       if ((res.status === 429 || res.status >= 500) && attempt < maxAttempts) {
         const ra = Number(res.headers.get("retry-after"));
         const delayMs =
@@ -748,7 +954,17 @@ export class ComposioService {
         continue;
       }
 
-      throw mapComposioHttpError(res.status, parsed, requestId, key);
+      const err = mapComposioHttpError(res.status, parsed, requestId, secretToRedact, this.managed);
+      if (this.managed) {
+        if (err.isCatalogUnavailable) {
+          this.unavailable = true;
+          this.unavailableReason = err.message;
+        }
+        if (err.isOutOfCredits) {
+          this.outOfCredits = true;
+        }
+      }
+      throw err;
     }
 
     throw lastErr ?? new ComposioError("Composio request failed.", { status: 502 });
@@ -758,6 +974,7 @@ export class ComposioService {
 
   maybeStartBackgroundSync(): void {
     if (!this.isConfigured()) return;
+    if (this.managed && this.unavailable) return;
     const cfg = this.getConfig();
     const count = (this.db.prepare("SELECT COUNT(*) AS n FROM catalog_apps").get() as { n: number }).n;
     const stale = !cfg.lastSyncAt || now() - cfg.lastSyncAt >= CATALOG_REFRESH_TTL_MS;
@@ -769,6 +986,15 @@ export class ComposioService {
   async syncCatalog(force = false): Promise<{ count: number }> {
     if (!this.isConfigured()) {
       throw new Error("Composio API key is not set.");
+    }
+    if (this.managed && (force || !this.metaAttempted || this.unavailable)) {
+      const ok = await this.fetchMeta();
+      if (!ok) {
+        throw new ComposioError(this.unavailableReason || "The app catalog is temporarily unavailable.", {
+          status: 503,
+          isCatalogUnavailable: true,
+        });
+      }
     }
     if (this.syncPromise) return this.syncPromise;
     const cfg = this.getConfig();
@@ -907,6 +1133,9 @@ export class ComposioService {
 
   searchCatalog(params: { q?: string; category?: string; page?: number | string; pageSize?: number | string }): {
     configured: boolean;
+    managed: boolean;
+    unavailable: boolean;
+    unavailableReason: string;
     syncing: boolean;
     apps: CatalogAppSummary[];
     page: number;
@@ -914,10 +1143,13 @@ export class ComposioService {
     categories: { id: string; label: string }[];
   } {
     const configured = this.isConfigured();
+    const managed = this.managed;
+    const unavailable = managed && this.unavailable;
+    const unavailableReason = unavailable ? this.unavailableReason : "";
     const syncing = !!this.syncPromise;
     const categories = this.topCategories(10);
-    if (!configured) {
-      return { configured: false, syncing: false, apps: [], page: 1, pageCount: 0, categories: [] };
+    if (!configured || unavailable) {
+      return { configured, managed, unavailable, unavailableReason, syncing: false, apps: [], page: 1, pageCount: 0, categories: [] };
     }
 
     const q = String(params.q ?? "").trim().slice(0, 100).toLowerCase();
@@ -1002,7 +1234,7 @@ export class ComposioService {
       };
     });
 
-    return { configured, syncing, apps, page, pageCount, categories };
+    return { configured, managed, unavailable, unavailableReason, syncing, apps, page, pageCount, categories };
   }
 
   getCachedApp(slug: string): CatalogAppRow | undefined {
@@ -1448,7 +1680,7 @@ export class ComposioService {
     connectedAccountId?: string;
     args: Record<string, unknown>;
   }): Promise<{ data: unknown; requestId: string }> {
-    this.recordCall();
+    const idempotencyKey = randomUUID();
     const payload: Record<string, unknown> = {
       user_id: opts.composioUserId,
       arguments: opts.args,
@@ -1459,6 +1691,7 @@ export class ComposioService {
       body: payload,
       timeoutMs: EXEC_TIMEOUT_MS,
       retry: true,
+      idempotencyKey,
     });
     const logId = String(body?.log_id ?? requestId ?? "");
     if (body?.successful === false || (body?.error && !body?.data)) {
@@ -1483,6 +1716,8 @@ export class ComposioService {
         },
       );
     }
+    this.recordCall();
+    if (this.managed) this.outOfCredits = false;
     return { data: body?.data ?? body, requestId: logId };
   }
 }
@@ -1504,7 +1739,7 @@ function extractAccountLabel(ca: any, fallbackAlias?: string): string {
   return "Connected account";
 }
 
-function mapComposioHttpError(status: number, parsed: any, requestId: string, apiKey: string): ComposioError {
+function mapComposioHttpError(status: number, parsed: any, requestId: string, secretToRedact: string, managed = false): ComposioError {
   const errObj = parsed?.error && typeof parsed.error === "object" ? parsed.error : parsed;
   const slug = typeof errObj?.slug === "string" ? errObj.slug : "";
   const code = errObj?.code !== undefined ? String(errObj.code) : "";
@@ -1514,15 +1749,21 @@ function mapComposioHttpError(status: number, parsed: any, requestId: string, ap
       : typeof parsed?.message === "string"
         ? parsed.message
         : `Composio returned ${status}`;
-  if (apiKey && rawMsg.includes(apiKey)) {
-    rawMsg = rawMsg.split(apiKey).join("[redacted]");
+  if (secretToRedact && rawMsg.includes(secretToRedact)) {
+    rawMsg = rawMsg.split(secretToRedact).join("[redacted]");
   }
   const reqId = String(errObj?.request_id ?? requestId ?? "");
   const combined = `${slug} ${rawMsg}`.toLowerCase();
 
+  const isOutOfCredits = status === 402 || code === "out_of_credits";
+  const isCatalogUnavailable = status === 403 && code === "catalog_unavailable";
   const isExpired =
+    !isOutOfCredits &&
+    !isCatalogUnavailable &&
     /connectedaccount.*expired|connectedaccount.*inactive|connectedaccount.*notfound|tokenexpired|invalid_grant|revoked|reconnect/i.test(combined);
   const isBadKey =
+    !isOutOfCredits &&
+    !isCatalogUnavailable &&
     (status === 401 || status === 403) &&
     !isExpired &&
     (/api.?key|unauthoriz|invalid.*auth|forbidden|credential/i.test(combined) || !slug);
@@ -1530,18 +1771,24 @@ function mapComposioHttpError(status: number, parsed: any, requestId: string, ap
   const isBadArgs = status === 400 && !isExpired && (/validation|invalid.*arg|missing.*field|required|schema/i.test(combined));
 
   let message: string;
-  if (isExpired) {
+  if (isOutOfCredits) {
+    message = cleanCopy(rawMsg).slice(0, 300) || "This workspace is out of AI credits. An owner can top up in Settings, Credits.";
+  } else if (isCatalogUnavailable) {
+    message = cleanCopy(rawMsg).slice(0, 300) || "The app catalog is not available on this workspace.";
+  } else if (isExpired) {
     message = "The connected account expired or was revoked. Ask a builder or admin to reconnect this app in Settings, Apps.";
   } else if (isBadKey) {
-    message = "Composio rejected the API key. Ask an admin to check the key in Settings, App catalog.";
+    message = managed
+      ? "The app catalog gateway rejected this workspace token. Try again shortly."
+      : "Composio rejected the API key. Ask an admin to check the key in Settings, App catalog.";
   } else if (isRateLimited) {
-    message = "Rate limited by Composio. Wait a moment and try again.";
+    message = managed ? "Rate limited by the app catalog. Wait a moment and try again." : "Rate limited by Composio. Wait a moment and try again.";
   } else if (/credentialvalidationrejected/i.test(slug)) {
     message = "The app rejected those credentials. Check the key and try again.";
   } else if (isBadArgs) {
     message = `Invalid or missing argument: ${cleanCopy(rawMsg).slice(0, 300)}`;
   } else if (status >= 500) {
-    message = "Composio is temporarily unavailable. Try again shortly.";
+    message = managed ? "The app catalog is temporarily unavailable. Try again shortly." : "Composio is temporarily unavailable. Try again shortly.";
   } else {
     message = cleanCopy(rawMsg).slice(0, 300);
   }
@@ -1555,6 +1802,8 @@ function mapComposioHttpError(status: number, parsed: any, requestId: string, ap
     isRateLimited,
     isExpiredConnection: isExpired,
     isBadArgs,
+    isOutOfCredits,
+    isCatalogUnavailable,
   });
 }
 
