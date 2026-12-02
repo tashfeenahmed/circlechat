@@ -1894,7 +1894,7 @@ export class Gateway {
     if (cached) return cached;
     const env: Record<string, string> = {};
     for (const [k, sid] of Object.entries(json<Record<string, string>>(s.env_secrets, {}))) env[k] = this.getSecret(sid);
-    const client = new Client({ name: "circlechat-gateway", version: "2.0.0" });
+    const client = new Client({ name: "circlechat-gateway", version: "2.1.0" });
     if (s.transport === "stdio") {
       const transport = new StdioClientTransport({
         command: s.command,
@@ -1972,7 +1972,7 @@ export class Gateway {
     // Because each agent runs one turn at a time, prefer the live turn's chat and requester.
     const live = this.resolveContext(info.agentId);
     const ctx: CallContext = { agent, chatId: live?.chatId ?? info.chatId, requester: live?.requester ?? info.requester };
-    const server = new Server({ name: "circlechat", version: "2.0.0" }, { capabilities: { tools: {} } });
+    const server = new Server({ name: "circlechat", version: "2.1.0" }, { capabilities: { tools: {} } });
     server.setRequestHandler(ListToolsRequestSchema, async () => ({
       tools: (await this.toolsFor(ctx)).map((t) => ({ name: t.name, description: t.description, inputSchema: t.inputSchema })),
     }));

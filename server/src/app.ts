@@ -86,6 +86,7 @@ export class App {
   jwksCache = new JwksCache();
   oauthFetch: typeof fetch;
   private orphanTimer?: NodeJS.Timeout;
+  private stopped = false;
 
   cfg: AppConfig;
 
@@ -150,14 +151,16 @@ export class App {
   }
 
   start(): void {
+    this.stopped = false;
     // leftovers from a crash go first, then queued work and the warm-up start fresh containers
     const swept = this.cfg.warmOnBoot
       ? Promise.all([this.runtime.sweepContainers().catch(() => 0), this.browser.sweepOrphans().catch(() => 0)]).then(([a, b]) => a + b)
       : Promise.resolve(0);
     void swept.then((n) => {
+      if (this.stopped) return;
       if (n) console.log(`Removed ${n} agent container${n === 1 ? "" : "s"} left from the last run.`);
       this.runtime.resume();
-      if (this.cfg.warmOnBoot) void this.runtime.warmRecent().catch(() => undefined);
+      if (this.cfg.warmOnBoot && !this.stopped) void this.runtime.warmRecent().catch(() => undefined);
     });
     this.triggers.start();
     this.push.start();
@@ -165,20 +168,27 @@ export class App {
     this.telegram.startAll();
     this.mailboxes.startAll();
     this.svc.cleanupOrphanFiles(this.cfg.dataDir);
-    this.orphanTimer = setInterval(() => this.svc.cleanupOrphanFiles(this.cfg.dataDir), 3600_000);
+    this.orphanTimer = setInterval(() => {
+      if (!this.stopped) this.svc.cleanupOrphanFiles(this.cfg.dataDir);
+    }, 3600_000);
     this.orphanTimer.unref();
   }
   async stop(): Promise<void> {
+    this.stopped = true;
     clearInterval(this.orphanTimer);
-    this.triggers.stop();
-    this.push.stop();
     for (const b of this.bridges.values()) b.stop();
-    this.telegram.stopAll();
-    this.mailboxes.stopAll();
-    await this.browser.shutdown();
+    await Promise.all([
+      this.triggers.shutdown(),
+      this.push.stop(),
+      this.telegram.stopAll(),
+      this.mailboxes.stopAll(),
+    ]);
+    await this.browser.shutdown({ permanent: true });
     await this.runtime.shutdown();
     await this.gateway.closeAll();
-    this.db.close();
+    try {
+      this.db.close();
+    } catch {}
   }
 
   // ---------------------------------------------------------------- model providers (keys live in the vault)

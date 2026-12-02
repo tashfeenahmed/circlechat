@@ -182,7 +182,7 @@ export class AcpConnection extends EventEmitter {
       {
         protocolVersion: ACP_PROTOCOL_VERSION,
         clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false },
-        clientInfo: { name: "circlechat", version: "2.0.0" },
+        clientInfo: { name: "circlechat", version: "2.1.0" },
       },
       120_000,
     );

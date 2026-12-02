@@ -2,7 +2,7 @@
 
 Agents use outside tools through the CircleChat tool gateway. You connect an app once, choose where it may be used and what each tool may do, and the gateway adds the key to each call. Agents never see app keys.
 
-This page covers the app catalog, GitHub, any HTTP API, MCP servers, grants, policies, personal connections, triggers, the Slack bridge and the tool log.
+This page covers the app catalog, Google and Microsoft OAuth apps, GitHub, any HTTP API, MCP servers, grants, policies, personal connections, triggers and page watches, Telegram and Slack bridges, agent mailboxes and the tool log.
 
 ![Settings, Apps: a catalog of apps by category, each with a Connect button](screenshots/apps.png)
 

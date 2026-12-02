@@ -11,6 +11,7 @@ import { mentions, plainExcerpt, type Services } from "./services.ts";
 export const MAX_PUSH_SUBS_PER_USER = 10;
 export const MAX_PUSH_FAILS = 10;
 export const PUSH_TIMEOUT_MS = 10_000;
+export const PUSH_SHUTDOWN_WAIT_MS = 2_000;
 
 export interface PushPayload {
   chatId: string;
@@ -31,6 +32,7 @@ export interface PushDelivery {
   keys: { p256dh: string; auth: string };
   payload: PushPayload;
   vapid: { subject: string; publicKey: string; privateKey: string };
+  signal?: AbortSignal;
 }
 
 export type PushSender = (delivery: PushDelivery) => Promise<void>;
@@ -243,6 +245,9 @@ export class PushService {
   private gateway: Gateway;
   private sockets = new Map<string, { userId: string; visible: boolean }>();
   private unsub?: () => void;
+  private stopped = false;
+  private inFlight = new Set<Promise<void>>();
+  private controllers = new Set<AbortController>();
 
   constructor(db: DB, svc: Services, gateway: Gateway) {
     this.db = db;
@@ -251,8 +256,10 @@ export class PushService {
   }
 
   start(): void {
+    this.stopped = false;
     if (this.unsub) return;
     this.unsub = this.svc.bus.onEvent((e) => {
+      if (this.stopped) return;
       if (e.type === "message") {
         const msg = e.message as any;
         const chat = this.svc.chat(e.chatId);
@@ -305,10 +312,25 @@ export class PushService {
     });
   }
 
-  stop(): void {
+  async stop(waitMs = PUSH_SHUTDOWN_WAIT_MS): Promise<void> {
+    this.stopped = true;
     this.unsub?.();
     this.unsub = undefined;
     this.sockets.clear();
+    for (const ctrl of this.controllers) ctrl.abort(new Error("push service stopped"));
+    this.controllers.clear();
+    if (this.inFlight.size === 0) return;
+    let timer: NodeJS.Timeout | undefined;
+    try {
+      const pending = Promise.allSettled([...this.inFlight]).then(() => undefined);
+      const bounded = new Promise<void>((resolve) => {
+        timer = setTimeout(resolve, waitMs);
+        timer.unref();
+      });
+      await Promise.race([pending, bounded]);
+    } finally {
+      clearTimeout(timer);
+    }
   }
 
   // ---------------------------------------------------------------- live presence
@@ -425,10 +447,11 @@ export class PushService {
 
   // ---------------------------------------------------------------- delivery
   async sendToUser(userId: string, payload: PushPayload): Promise<{ sent: number; failed: number }> {
+    if (this.stopped) return { sent: 0, failed: 0 };
     const rows = this.db
       .prepare("SELECT id, endpoint, p256dh, auth, fail_count FROM push_subscriptions WHERE user_id = ?")
       .all(userId) as { id: string; endpoint: string; p256dh: string; auth: string; fail_count: number }[];
-    if (!rows.length) return { sent: 0, failed: 0 };
+    if (!rows.length || this.stopped) return { sent: 0, failed: 0 };
 
     const vapid = this.ensureVapidKeys();
     const safePayload: PushPayload = {
@@ -440,22 +463,29 @@ export class PushService {
 
     let sent = 0;
     let failed = 0;
-    await Promise.all(
-      rows.map(async (r) => {
+    const tasks = rows.map((r) => {
+      const task = (async () => {
+        if (this.stopped) return;
+        const ctrl = new AbortController();
+        this.controllers.add(ctrl);
         let timer: NodeJS.Timeout | undefined;
-        const timeout = new Promise<never>((_, reject) => {
-          timer = setTimeout(() => reject(new Error("push timed out")), PUSH_TIMEOUT_MS);
-          timer.unref();
+        let onAbort: (() => void) | undefined;
+        const aborted = new Promise<never>((_, reject) => {
+          onAbort = () => reject(ctrl.signal.reason instanceof Error ? ctrl.signal.reason : new Error("push aborted"));
+          ctrl.signal.addEventListener("abort", onAbort, { once: true });
         });
+        timer = setTimeout(() => ctrl.abort(new Error("push timed out")), PUSH_TIMEOUT_MS);
+        timer.unref();
         try {
           const delivery: PushDelivery = {
             endpoint: r.endpoint,
             keys: { p256dh: r.p256dh, auth: r.auth },
             payload: safePayload,
             vapid,
+            signal: ctrl.signal,
           };
           const work = testPushSender
-            ? testPushSender(delivery)
+            ? Promise.resolve().then(() => testPushSender!(delivery))
             : webpush
                 .sendNotification(
                   { endpoint: r.endpoint, keys: { p256dh: r.p256dh, auth: r.auth } },
@@ -463,10 +493,14 @@ export class PushService {
                   { timeout: PUSH_TIMEOUT_MS, vapidDetails: vapid },
                 )
                 .then(() => undefined);
-          await Promise.race([work, timeout]);
+          // Prevent late rejection if abort/timeout settles the race first.
+          void work.catch(() => {});
+          await Promise.race([work, aborted]);
+          if (this.stopped) return;
           this.db.prepare("UPDATE push_subscriptions SET last_ok_at = ?, fail_count = 0 WHERE id = ?").run(now(), r.id);
           sent++;
         } catch (err) {
+          if (this.stopped) return;
           failed++;
           const status = err && typeof err === "object" && "statusCode" in err ? Number((err as any).statusCode) : 0;
           if (status === 404 || status === 410) {
@@ -481,9 +515,15 @@ export class PushService {
           }
         } finally {
           clearTimeout(timer);
+          if (onAbort) ctrl.signal.removeEventListener("abort", onAbort);
+          this.controllers.delete(ctrl);
         }
-      }),
-    );
+      })();
+      this.inFlight.add(task);
+      void task.finally(() => this.inFlight.delete(task));
+      return task;
+    });
+    await Promise.all(tasks);
     return { sent, failed };
   }
 }

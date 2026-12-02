@@ -798,6 +798,97 @@ test("A4 push notifications: routes, session-only, limits, live delivery, WS vis
   }
 });
 
+test("A4 push shutdown: closing app while slow push sends are in flight causes no late DB access or unhandled rejection", async () => {
+  const h = await startApp();
+  const unhandled: unknown[] = [];
+  const onUnhandled = (reason: unknown) => unhandled.push(reason);
+  process.on("unhandledRejection", onUnhandled);
+
+  let dbClosed = false;
+  const lateDbSqls: string[] = [];
+  const origClose = h.app.db.close.bind(h.app.db);
+  const origPrepare = h.app.db.prepare.bind(h.app.db);
+  (h.app.db as any).close = () => {
+    dbClosed = true;
+    return origClose();
+  };
+  (h.app.db as any).prepare = (sql: string) => {
+    if (dbClosed) lateDbSqls.push(sql);
+    return origPrepare(sql);
+  };
+
+  const started: { endpoint: string; signal?: AbortSignal; settle: () => void }[] = [];
+  setPushSenderForTests(
+    (d) =>
+      new Promise<void>((resolve, reject) => {
+        started.push({
+          endpoint: d.endpoint,
+          signal: d.signal,
+          settle: () => {
+            if (d.endpoint.endsWith("/slow-fail")) {
+              const err: any = new Error("Gone");
+              err.statusCode = 410;
+              reject(err);
+            } else {
+              resolve();
+            }
+          },
+        });
+      }),
+  );
+
+  let closed = false;
+  try {
+    const owner = await setupOwner(h);
+    const samUser = (await owner.post("/api/users", { email: "sam@lumen.test", name: "Sam", role: "member", password: "sam-password-123" })).json.user;
+    const sam = new Client(h.url);
+    await sam.post("/api/login", { email: "sam@lumen.test", password: "sam-password-123" });
+
+    // Subscribe two devices: one slow resolve, one slow 410 rejection.
+    for (const suffix of ["slow-ok", "slow-fail"]) {
+      const r = await sam.post("/api/push/subscribe", {
+        endpoint: `https://push.test/${suffix}`,
+        keys: { p256dh: `KeyP256dh_${suffix}_1234567890`, auth: `AuthKey_${suffix}_123` },
+      });
+      assert.equal(r.status, 200);
+    }
+
+    const grp = (await owner.post("/api/chats", { name: "Launch", users: [samUser.id] })).json.chat;
+    // Trigger fire-and-forget live push via bus event.
+    await owner.post(`/api/chats/${grp.id}/messages`, { body: "Hey @sam check this while shutting down" });
+    await waitFor(() => started.length === 2, "both slow push sends started");
+
+    // Close the app while both slow sends are still pending.
+    const t0 = Date.now();
+    await h.close();
+    closed = true;
+    const elapsed = Date.now() - t0;
+    assert.ok(elapsed < 1500, `shutdown aborted in-flight pushes promptly (${elapsed}ms)`);
+    assert.equal(dbClosed, true, "database was closed");
+    for (const s of started) {
+      assert.equal(s.signal?.aborted, true, `push signal aborted for ${s.endpoint}`);
+    }
+
+    // Now settle both underlying slow promises after the DB is already closed.
+    for (const s of started) s.settle();
+    // Also verify post-stop sendToUser and bus events do nothing and never touch the closed DB.
+    const after = await h.app.push.sendToUser(samUser.id, { chatId: grp.id, title: "Late", body: "Ignored", url: "/" });
+    assert.deepEqual(after, { sent: 0, failed: 0 });
+    h.app.bus.emitEvent({ type: "message", chatId: grp.id, message: { kind: "text", authorType: "user", authorId: "u1", body: "@sam" } });
+    await new Promise((r) => setTimeout(r, 80));
+
+    assert.deepEqual(lateDbSqls, [], "no database access after close");
+    assert.deepEqual(unhandled, [], "no unhandled promise rejections");
+  } finally {
+    process.off("unhandledRejection", onUnhandled);
+    setPushSenderForTests(null);
+    if (!closed) {
+      for (const s of started) s.settle();
+      await h.close();
+    }
+  }
+});
+
 test("A5 system mail: self-hosted allows private relays, hosted blocks private IPs and pins checked IP + TLS servername", async () => {
   const h = await startApp({ trustProxy: true });
   const captured: { msg: SentMail; target: MailTransportTarget }[] = [];

@@ -39,11 +39,11 @@ You are now the owner. The owner can do everything, including exporting and dele
 | Role | Can do |
 |---|---|
 | Owner | Everything. Export and delete the workspace. |
-| Admin | Settings, people, model keys, engines, the Slack bridge. Delete agents. Answer any approval. |
+| Admin | Settings, people, sign-in and email, model keys, engines, chat apps. Delete agents. Answer any approval. |
 | Builder | Add and change agents, import agents, connect apps for the workspace, add MCP servers and triggers. |
 | Member | Chat with people and agents, add tasks and memories, connect personal apps. |
 
-To add a person, go to **People and agents** and select **Add a person**. CircleChat shows a temporary password to send them. There is no email invite.
+To add a person, go to **People and agents** and select **Invite**. CircleChat creates a single-use 7-day invite link (and can email it directly when outgoing email is set up in **Settings, Email**). Admins can also enable Google or Microsoft sign-in in **Settings, Sign-in and app connections**.
 
 ## Add a model provider
 

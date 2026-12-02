@@ -128,6 +128,8 @@ export class BrowserManager {
   private starting = new Map<string, Promise<AgentBrowserSlot>>();
   private slotQueue: (() => void)[] = [];
   private actionTimes = new Map<string, number[]>(); // agentId -> timestamps in window
+  private stopped = false;
+  private closing = false;
 
   constructor(db: DB, svc: Services, bus: Bus, opts: BrowserManagerOptions) {
     this.db = db;
@@ -366,9 +368,11 @@ export class BrowserManager {
 
   private armIdle(slot: AgentBrowserSlot): void {
     clearTimeout(slot.idleTimer);
+    if (this.stopped || this.closing) return;
     const ms = this.opts.idleMsOverride ?? this.idleMinSetting() * 60_000;
     if (ms <= 0) return;
     slot.idleTimer = setTimeout(() => {
+      if (this.stopped || this.closing || !this.slots.has(slot.agentId)) return;
       if (slot.controlLock || slot.viewers.size > 0) {
         this.armIdle(slot);
         return;
@@ -379,6 +383,7 @@ export class BrowserManager {
   }
 
   async ensureStarted(agentId: string, chatId?: string): Promise<AgentBrowserSlot> {
+    if (this.stopped || this.closing) throw new Error("Browser manager is shutting down");
     const existing = this.slots.get(agentId);
     if (existing) {
       if (chatId) existing.status.chatId = chatId;
@@ -396,6 +401,7 @@ export class BrowserManager {
     if (!a) throw new Error("agent not found");
 
     await this.waitForSlot(agentId);
+    if (this.stopped || this.closing) throw new Error("Browser manager is shutting down");
     if (this.slots.has(agentId)) return this.slots.get(agentId)!;
 
     const { home } = agentDirs(this.opts.dataDir, a.id);
@@ -416,7 +422,15 @@ export class BrowserManager {
         egressMode: this.egressMode(),
         egressAllow: this.egressAllow(),
       });
+      if (this.stopped || this.closing) {
+        await instance.close().catch(() => {});
+        throw new Error("Browser manager is shutting down");
+      }
       const st = await instance.state().catch(() => ({ url: "about:blank", title: "", tabs: [], activeTab: 1, sandbox: instance.sandbox }));
+      if (this.stopped || this.closing) {
+        await instance.close().catch(() => {});
+        throw new Error("Browser manager is shutting down");
+      }
       const slot: AgentBrowserSlot = {
         agentId: a.id,
         handle: a.handle,
@@ -489,9 +503,29 @@ export class BrowserManager {
     return this.backend.sweepOrphans(ours);
   }
 
-  async shutdown(): Promise<void> {
-    await Promise.all([...this.slots.keys()].map((aid) => this.stop(aid)));
-    await this.backend.shutdown?.().catch(() => {});
+  async shutdown(opts?: { permanent?: boolean; waitMs?: number }): Promise<void> {
+    if (opts?.permanent) this.stopped = true;
+    this.closing = true;
+    try {
+      while (this.slotQueue.length) this.slotQueue.shift()?.();
+      if (this.starting.size > 0) {
+        let timer: NodeJS.Timeout | undefined;
+        try {
+          const pending = Promise.allSettled([...this.starting.values()]).then(() => undefined);
+          const bounded = new Promise<void>((resolve) => {
+            timer = setTimeout(resolve, opts?.waitMs ?? 2_000);
+            timer.unref();
+          });
+          await Promise.race([pending, bounded]);
+        } finally {
+          clearTimeout(timer);
+        }
+      }
+      await Promise.all([...this.slots.keys()].map((aid) => this.stop(aid)));
+      await this.backend.shutdown?.().catch(() => {});
+    } finally {
+      this.closing = false;
+    }
   }
 
   // ---------------------------------------------------------------- agent actions
@@ -963,8 +997,10 @@ export class BrowserManager {
 
   private armControlIdle(slot: AgentBrowserSlot): void {
     clearTimeout(slot.controlTimer);
+    if (this.stopped || this.closing) return;
     const ms = this.opts.controlIdleMs ?? CONTROL_IDLE_MS;
     slot.controlTimer = setTimeout(() => {
+      if (this.stopped || this.closing || !this.slots.has(slot.agentId)) return;
       this.releaseControl(slot.agentId);
     }, ms);
     slot.controlTimer.unref();
