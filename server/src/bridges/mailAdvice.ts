@@ -6,6 +6,7 @@ export type MailProviderId = "gmail" | "outlook" | "fastmail" | "icloud" | "yaho
 export const MAIL_PROVIDER_IDS: readonly MailProviderId[] = ["gmail", "outlook", "fastmail", "icloud", "yahoo", "other"];
 
 export type MailErrorCode =
+  | "oauth_reauth"
   | "app_password"
   | "imap_disabled"
   | "two_step_missing"
@@ -55,6 +56,14 @@ export function mapMailboxErrorToAdvice(
   const provider = opts.provider ?? inferMailProvider(opts.host, opts.address);
   const channel = opts.channel ?? "imap";
 
+  if (/invalid_grant|sign in with microsoft again|authorization expired or was revoked/.test(low)) {
+    return {
+      code: "oauth_reauth",
+      summary: "Needs attention: sign in again.",
+      fix: "Microsoft access expired or was revoked. Click Sign in again to reconnect this mailbox.",
+    };
+  }
+
   if (/private, loopback|private or loopback|link-local|private network mail servers are not allowed/.test(low)) {
     const hosted = /hosted/.test(low);
     return {
@@ -74,8 +83,8 @@ export function mapMailboxErrorToAdvice(
     if (provider === "outlook") {
       return {
         code: "admin_blocked",
-        summary: "Your work or school account is blocking app sign-in.",
-        fix: "Ask your Microsoft 365 admin to allow IMAP and SMTP AUTH for this mailbox, or use a personal Outlook account with an app password.",
+        summary: "Your work or school account is blocking mail access for other apps.",
+        fix: "Some companies block mail access for other apps. Ask your Microsoft 365 admin to allow IMAP and SMTP for this mailbox.",
       };
     }
     if (provider === "gmail") {
@@ -183,8 +192,8 @@ export function mapMailboxErrorToAdvice(
     if (provider === "outlook") {
       return {
         code: "app_password",
-        summary: "Microsoft did not accept that email or app password.",
-        fix: "Use an app password from Microsoft security settings rather than your normal password. Work accounts may also need an admin to allow IMAP and SMTP AUTH.",
+        summary: "Microsoft did not accept that sign-in.",
+        fix: "Microsoft no longer accepts passwords for most Outlook accounts. Sign in with Microsoft instead. Work accounts may also need a Microsoft 365 admin to allow IMAP and SMTP.",
       };
     }
     if (provider === "fastmail") {

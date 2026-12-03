@@ -4,6 +4,8 @@ All notable changes to CircleChat are listed here. The format follows [Keep a Ch
 
 ## [Unreleased]
 
+- **Outlook mailbox Sign in with Microsoft (OAuth / XOAUTH2):** connecting an Outlook.com or Microsoft 365 agent mailbox now signs in through your workspace's Microsoft OAuth app with PKCE and XOAUTH2 (no hosts or app passwords), refreshes access tokens before expiry with IMAP IDLE reconnect, pauses with a **Sign in again** prompt on `invalid_grant`, lists the two Entra mailbox permissions with copy buttons in Settings and the wizard, and offers an in-place upgrade for existing password Outlook mailboxes.
+
 ## [2.2.0] - 2026-12-03
 
 CircleChat 2.2 adds a paged catalog of about 2,000 more apps alongside the 32 built-in apps, plus a clear **Work on its own** approvals mode with editable guard rails.

@@ -14,7 +14,7 @@ export const OAUTH_STATE_TTL_MS = 10 * 60_000;
 const GUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const DOMAIN_RE = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$/;
 const TENANT_NAMED = new Set(["common", "organizations", "consumers"]);
-const MS_CONSUMERS_TID = "9188040d-6c67-4c5b-b112-36a304b66dad";
+export const MS_CONSUMERS_TID = "9188040d-6c67-4c5b-b112-36a304b66dad";
 const EMAIL_RE = /^[^@\s]+@[^@\s]+$/;
 
 export function isOAuthProvider(v: string): v is OAuthProviderId {
@@ -320,6 +320,7 @@ export interface VerifiedIdToken {
   email: string;
   emailVerified: boolean;
   name: string;
+  tenantId?: string;
 }
 
 function decodeJwtPart(seg: string): any {
@@ -431,7 +432,8 @@ export async function verifyIdToken(
   }
 
   const name = typeof payload.name === "string" ? payload.name.trim().slice(0, 60) : "";
-  return { subject, email: validEmail, emailVerified, name };
+  const tenantId = typeof payload.tid === "string" && payload.tid.trim() ? payload.tid.trim().toLowerCase() : undefined;
+  return tenantId ? { subject, email: validEmail, emailVerified, name, tenantId } : { subject, email: validEmail, emailVerified, name };
 }
 
 // ---------------------------------------------------------------- DB helpers for oauth_providers

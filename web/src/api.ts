@@ -666,6 +666,11 @@ export interface TelegramBot {
 }
 
 export type MailProviderId = "gmail" | "outlook" | "fastmail" | "icloud" | "yahoo" | "other";
+export type MailboxAuthKind = "password" | "oauth_microsoft";
+
+export interface MailboxOAuthProviders {
+  microsoft: { configured: boolean };
+}
 
 export interface MailErrorAdvice {
   code: string;
@@ -692,6 +697,11 @@ export interface Mailbox {
   smtpSecure: boolean;
   username: string;
   hasPassword: boolean;
+  authKind: MailboxAuthKind;
+  hasOAuthTokens?: boolean;
+  oauthExpiresAt?: number;
+  oauthScopes?: string[];
+  oauthReauthRequired?: boolean;
   folder: string;
   mode: "all" | "unread_only";
   allowFrom: string;

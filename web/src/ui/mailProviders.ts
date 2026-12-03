@@ -1,15 +1,19 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Email provider presets, setup guide steps and links for the agent mailbox wizard.
 // Keep wording and external URLs here so they are easy to review and update.
-import type { MailProviderId } from "../api.ts";
+import type { MailProviderId, OAuthProviderId } from "../api.ts";
+
+export const OUTLOOK_MAILBOX_PERMISSIONS = [
+  "https://outlook.office.com/IMAP.AccessAsUser.All",
+  "https://outlook.office.com/SMTP.Send",
+] as const;
 
 export type GuideSceneId =
   | "gmail-twosv"
   | "gmail-create"
   | "gmail-copy"
-  | "outlook-security"
-  | "outlook-create"
-  | "outlook-copy"
+  | "outlook-admin"
+  | "outlook-signin"
   | "fastmail-menu"
   | "fastmail-create"
   | "fastmail-copy"
@@ -30,6 +34,10 @@ export interface MailGuideStep {
   linkUrl?: string;
   pageUrl: string;
   scene: GuideSceneId;
+  /** Shown only when the workspace OAuth provider is not set up yet. */
+  onlyWhenProviderUnconfigured?: boolean;
+  /** Optional list of permissions to display with copy buttons. */
+  permissions?: readonly string[];
 }
 
 export interface MailProvider {
@@ -38,7 +46,9 @@ export interface MailProvider {
   shortName: string;
   subtitle: string;
   logo?: string;
-  /** Brand rules: Fastmail does not allow product screenshots inside third-party apps. */
+  authMode: "password" | "oauth";
+  oauthProvider?: OAuthProviderId;
+  /** Brand rules: Fastmail does not allow product screenshots inside third-party apps; Outlook uses OAuth illustrations only. */
   screenshotsAllowed: boolean;
   checked: string;
   imapHost: string;
@@ -56,7 +66,7 @@ export interface MailProvider {
   steps: MailGuideStep[];
 }
 
-export const MAIL_PROVIDERS_CHECKED = "2026-12-01";
+export const MAIL_PROVIDERS_CHECKED = "2026-12-02";
 
 export const MAIL_PROVIDERS: MailProvider[] = [
   {
@@ -65,6 +75,7 @@ export const MAIL_PROVIDERS: MailProvider[] = [
     shortName: "Gmail",
     subtitle: "Personal Gmail or Google Workspace",
     logo: "/apps/gmail.svg",
+    authMode: "password",
     screenshotsAllowed: true,
     checked: MAIL_PROVIDERS_CHECKED,
     imapHost: "imap.gmail.com",
@@ -109,7 +120,9 @@ export const MAIL_PROVIDERS: MailProvider[] = [
     shortName: "Outlook",
     subtitle: "Outlook.com, Hotmail or Microsoft 365",
     logo: "/apps/outlook_mail.svg",
-    screenshotsAllowed: true,
+    authMode: "oauth",
+    oauthProvider: "microsoft",
+    screenshotsAllowed: false,
     checked: MAIL_PROVIDERS_CHECKED,
     imapHost: "outlook.office365.com",
     imapPort: 993,
@@ -117,32 +130,26 @@ export const MAIL_PROVIDERS: MailProvider[] = [
     smtpHost: "smtp.office365.com",
     smtpPort: 587,
     smtpSecure: false,
-    stripSpaces: true,
+    stripSpaces: false,
     emailPlaceholder: "you@outlook.com",
-    passwordLabel: "App password",
-    passwordPlaceholder: "Microsoft app password",
-    guideTitle: "Get an app password from Microsoft",
-    note: "Work or school Microsoft 365 accounts may need an admin to allow IMAP and SMTP sign-in.",
+    passwordLabel: "Password",
+    passwordPlaceholder: "",
+    guideTitle: "Sign in with Microsoft",
+    note: "Some companies block mail access for other apps. If sign-in is refused, ask your Microsoft 365 admin to allow IMAP and SMTP for this mailbox.",
     steps: [
       {
         number: 1,
-        text: "Open additional security options and turn on Two-step verification.",
-        linkLabel: "Open Microsoft security",
-        linkUrl: "https://account.live.com/proofs/manage/additional",
-        pageUrl: "account.live.com/proofs/manage/additional",
-        scene: "outlook-security",
+        text: "An admin adds a Microsoft app once",
+        pageUrl: "entra.microsoft.com",
+        scene: "outlook-admin",
+        onlyWhenProviderUnconfigured: true,
+        permissions: OUTLOOK_MAILBOX_PERMISSIONS,
       },
       {
         number: 2,
-        text: "Scroll to App passwords and select Create a new app password.",
-        pageUrl: "account.live.com/proofs/manage/additional",
-        scene: "outlook-create",
-      },
-      {
-        number: 3,
-        text: "Copy the generated password before leaving the page.",
-        pageUrl: "account.live.com/proofs/manage/additional",
-        scene: "outlook-copy",
+        text: "Sign in with Microsoft and approve access to mail",
+        pageUrl: "login.microsoftonline.com",
+        scene: "outlook-signin",
       },
     ],
   },
@@ -151,6 +158,7 @@ export const MAIL_PROVIDERS: MailProvider[] = [
     name: "Fastmail",
     shortName: "Fastmail",
     subtitle: "Fastmail personal or team mail",
+    authMode: "password",
     screenshotsAllowed: false,
     checked: MAIL_PROVIDERS_CHECKED,
     imapHost: "imap.fastmail.com",
@@ -193,6 +201,7 @@ export const MAIL_PROVIDERS: MailProvider[] = [
     shortName: "iCloud",
     subtitle: "Apple iCloud email",
     logo: "/apps/icloud.svg",
+    authMode: "password",
     screenshotsAllowed: true,
     checked: MAIL_PROVIDERS_CHECKED,
     imapHost: "imap.mail.me.com",
@@ -235,6 +244,7 @@ export const MAIL_PROVIDERS: MailProvider[] = [
     shortName: "Yahoo",
     subtitle: "Yahoo Mail accounts",
     logo: "/apps/yahoo_mail.svg",
+    authMode: "password",
     screenshotsAllowed: true,
     checked: MAIL_PROVIDERS_CHECKED,
     imapHost: "imap.mail.yahoo.com",
@@ -276,6 +286,7 @@ export const MAIL_PROVIDERS: MailProvider[] = [
     name: "Other",
     shortName: "Other",
     subtitle: "Any IMAP and SMTP mail server",
+    authMode: "password",
     screenshotsAllowed: true,
     checked: MAIL_PROVIDERS_CHECKED,
     imapHost: "",
@@ -335,7 +346,7 @@ export function matchProviderByHosts(imapHost: string, smtpHost: string): MailPr
   const hit = MAIL_PROVIDERS.find((p) => p.id !== "other" && p.imapHost === ih && p.smtpHost === sh);
   if (hit) return hit.id;
   if (ih.includes("gmail") || sh.includes("gmail")) return "gmail";
-  if (ih.includes("office365") || ih.includes("outlook")) return "outlook";
+  if (ih.includes("office365") || ih.includes("outlook") || sh.includes("office365") || sh.includes("outlook")) return "outlook";
   if (ih.includes("fastmail")) return "fastmail";
   if (ih.includes("mail.me.com") || ih.includes("icloud")) return "icloud";
   if (ih.includes("yahoo")) return "yahoo";

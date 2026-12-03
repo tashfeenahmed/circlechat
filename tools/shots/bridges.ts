@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Before/after screenshots for the bridges & mailbox stream:
 //   integrations-chat-apps, telegram-link, chat-telegram,
-//   agent-mailbox-empty, agent-mailbox-providers, agent-mailbox-form, agent-mailbox-guide-yahoo, agent-mailbox-guide-icloud, agent-mailbox-test, agent-mailbox-connected, chat-email
+//   agent-mailbox-empty, agent-mailbox-providers, agent-mailbox-form, agent-mailbox-guide-yahoo, agent-mailbox-guide-icloud,
+//   agent-mailbox-outlook-setup, agent-mailbox-outlook, agent-mailbox-test, agent-mailbox-connected,
+//   agent-mailbox-outlook-connected, agent-mailbox-outlook-reauth, chat-email
 // Usage: npm run build && node tools/shots/bridges.ts <outDir>
 // Must run on both the new branch and the base commit without throwing on missing features.
 import { mkdirSync } from "node:fs";
@@ -649,6 +651,64 @@ try {
     },
   );
 
+  const openOutlookStep = async (page: Page): Promise<boolean> => {
+    try {
+      const [btn] = await page.$$("xpath/.//button[contains(., 'Connect a mailbox')]");
+      if (!btn) return false;
+      await btn.click();
+      await settle(page);
+      if (!(await page.$(".mb-wizard"))) return false;
+      const [outlookBtn] = await page.$$("xpath/.//button[contains(., 'Outlook / Microsoft 365')]");
+      if (!outlookBtn) return false;
+      await outlookBtn.click();
+      await clickWizardNext(page);
+      await page.waitForSelector(".mb-guide-svg, .mb-ms-btn, .mb-oauth-setup-box", { timeout: 3000 });
+      return true;
+    } catch {
+      return false;
+    }
+  };
+
+  // 6d. agent-mailbox-outlook-setup (Outlook wizard step when Microsoft OAuth is not configured)
+  await takePair(
+    "agent-mailbox-outlook-setup",
+    `/agents/${juno.id}`,
+    false,
+    "Outlook wizard step when Microsoft OAuth is not set up (fallback: old Outlook guide)",
+    async (page) => {
+      if (!hasMailbox) return false;
+      await openOutlookStep(page);
+      return !!(await page.$(".mb-oauth-setup-box"));
+    },
+  );
+
+  // Configure Microsoft OAuth so the Outlook wizard shows the single Sign in with Microsoft button.
+  try {
+    await maya.put("/api/oauth/providers/microsoft", {
+      clientId: "lumen-ms-demo-client-id",
+      clientSecret: "lumen-ms-demo-client-secret",
+      tenant: "common",
+      enabledLogin: false,
+    });
+  } catch {}
+
+  // 6e. agent-mailbox-outlook (Outlook wizard step with Sign in with Microsoft button)
+  await takePair(
+    "agent-mailbox-outlook",
+    `/agents/${juno.id}`,
+    false,
+    "Outlook wizard step with Sign in with Microsoft button (fallback: old Outlook guide)",
+    async (page) => {
+      if (!hasMailbox) return false;
+      await openOutlookStep(page);
+      try {
+        const chatSel = await page.$("#mb-chat");
+        if (chatSel) await page.select("#mb-chat", support.id);
+      } catch {}
+      return !!(await page.$(".mb-ms-btn"));
+    },
+  );
+
   // 7. agent-mailbox-test (wizard step 5 with Receiving and Sending ticks; fallback to old Test connection on base)
   await takePair(
     "agent-mailbox-test",
@@ -742,6 +802,98 @@ try {
         else if (el) el.scrollTop = el.scrollHeight;
       });
       return !!(await page.$(".mb-connected-card"));
+    },
+  );
+
+  // 8b & 8c. Outlook OAuth connected card and reauth state on Wren (old code falls back to the Outlook guide step).
+  let wrenOutlookMbId = "";
+  let hasOutlookOAuth = false;
+  try {
+    const mbMgr = (h.app as any).mailboxes;
+    if (mbMgr && typeof mbMgr.upsertOAuth === "function") {
+      const res = await mbMgr.upsertOAuth({
+        agentId: wren.id,
+        chatId: support.id,
+        authKind: "oauth_microsoft",
+        action: "connect",
+        address: "wren@outlook.com",
+        imapHost: "outlook.office365.com",
+        imapPort: 993,
+        imapSecure: true,
+        smtpHost: "smtp-mail.outlook.com",
+        smtpPort: 587,
+        smtpSecure: false,
+        accessToken: "demo-outlook-access-token-1234",
+        refreshToken: "demo-outlook-refresh-token-1234",
+        expiresAt: Date.now() + 3600_000,
+        scopes: ["offline_access", "https://outlook.office.com/IMAP.AccessAsUser.All", "https://outlook.office.com/SMTP.Send"],
+        createdBy: me.id,
+      });
+      wrenOutlookMbId = res?.mailbox?.id ?? "";
+      if (wrenOutlookMbId) {
+        hasOutlookOAuth = true;
+        await waitFor(async () => (await maya.get(`/api/agents/${wren.id}/mailbox`)).json.mailbox?.state === "connected", "wren outlook connected", 5000).catch(() => {});
+        h.app.db.prepare("UPDATE mailboxes SET last_email_at = ?, last_checked_at = ? WHERE id = ?").run(Date.now() - 6 * 60_000, Date.now() - 20_000, wrenOutlookMbId);
+        try {
+          const ins = h.app.db.prepare(
+            "INSERT INTO mail_messages(id, mailbox_id, direction, message_id_header, in_reply_to, references_header, thread_key, from_addr, from_name, to_addrs, subject, body_text, chat_message_id, uid, ts) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+          );
+          ins.run("em_shot_ms_1", wrenOutlookMbId, "in", "<ms1@acme.test>", "", "", "<ms1@acme.test>", "sam@acme.test", "Sam Cho", "wren@outlook.com", "Press release draft", "Looks great", "", 1, Date.now() - 25 * 60_000);
+          ins.run("em_shot_ms_2", wrenOutlookMbId, "out", "<ms2@outlook.com>", "<ms1@acme.test>", "<ms1@acme.test>", "<ms1@acme.test>", "wren@outlook.com", "Wren", "sam@acme.test", "Re: Press release draft", "Thanks!", "", 0, Date.now() - 6 * 60_000);
+        } catch {}
+      }
+    }
+  } catch {}
+
+  await takePair(
+    "agent-mailbox-outlook-connected",
+    `/agents/${wren.id}`,
+    hasOutlookOAuth,
+    hasOutlookOAuth ? "Connected Outlook OAuth mailbox card (Microsoft logo, address, Signed in with Microsoft)" : "Old code fallback: existing Outlook guide step",
+    async (page) => {
+      if (!hasOutlookOAuth) {
+        await openOutlookStep(page);
+        return false;
+      }
+      await page.evaluate(() => {
+        const el = document.querySelector(".mb-card") ?? document.querySelector(".convo.pane");
+        if (el && el.classList.contains("mb-card")) el.scrollIntoView({ block: "center", behavior: "instant" });
+        else if (el) el.scrollTop = el.scrollHeight;
+      });
+      return !!(await page.$(".mb-oauth-pill"));
+    },
+  );
+
+  let hasOutlookReauth = false;
+  try {
+    const mbMgr = (h.app as any).mailboxes;
+    if (wrenOutlookMbId && mbMgr && typeof mbMgr.markOAuthReauthRequired === "function") {
+      mbMgr.markOAuthReauthRequired(wrenOutlookMbId);
+      hasOutlookReauth = true;
+    }
+  } catch {}
+
+  await takePair(
+    "agent-mailbox-outlook-reauth",
+    `/agents/${wren.id}`,
+    hasOutlookReauth,
+    hasOutlookReauth ? "Outlook mailbox in Needs attention: sign in again state" : "Old code fallback: existing Outlook guide step",
+    async (page, isPhone) => {
+      if (!hasOutlookReauth) {
+        await openOutlookStep(page);
+        return false;
+      }
+      await page.evaluate((phone) => {
+        const card = document.querySelector(".mb-card");
+        const pane = document.querySelector(".convo.pane");
+        if (card) {
+          const target = phone && card.previousElementSibling?.classList.contains("sect") ? card.previousElementSibling : card;
+          target.scrollIntoView({ block: phone ? "start" : "center", behavior: "instant" });
+        } else if (pane) {
+          pane.scrollTop = pane.scrollHeight;
+        }
+      }, isPhone);
+      return await page.evaluate(() => (document.body.textContent ?? "").includes("Needs attention: sign in again"));
     },
   );
 

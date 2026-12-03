@@ -245,7 +245,8 @@ export async function exportWorkspace(app: App): Promise<{ stream: ReadableStrea
     if (t === "users") rows = rows.map(({ pass_hash: _p, ...r }) => r);
     if (t === "pages") rows = rows.map(({ share_token_hash: _s, ...r }) => r);
     if (t === "oauth_providers") rows = rows.map(({ client_secret_enc: _s, ...r }) => ({ ...r, has_secret: !!_s }));
-    if (t === "mailboxes") rows = rows.map(({ password_enc: _p, ...r }) => ({ ...r, has_password: !!_p }));
+    if (t === "mailboxes")
+      rows = rows.map(({ password_enc: _p, oauth_tokens_enc: _ot, ...r }) => ({ ...r, has_password: !!_p, has_oauth_tokens: !!_ot }));
     if (t === "logins") rows = rows.map(({ password_enc: _pw, totp_secret_enc: _ts, ...r }) => ({ ...r, hasTotp: !!_ts }));
     data[t] = rows;
   }

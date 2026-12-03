@@ -40,6 +40,8 @@ import { requestIsHttps, requestOrigin, exportWorkspace, eraseWorkspace, hosting
 import { describeTriggerSchedule, isValidTimeZone, nextTriggerRunAt, watchSummary } from "./triggers.ts";
 import { getMailSettings, saveMailSettings, deleteMailSettings, mailConfigured, sendMail, renderEmail } from "./mail.ts";
 import { normalizeProviderId } from "./bridges/mailAdvice.ts";
+import { MailboxAccountMismatchError, MAX_MAILBOXES_PER_WORKSPACE, isValidEmailAddress } from "./bridges/mailbox.ts";
+import { getOAuthMailboxSpecByOAuthProvider, isOAuthMailboxAuthKind, parseScopeList } from "./bridges/mailboxOAuth.ts";
 import { extractPageFileIds, type Page } from "./pages.ts";
 import {
   OAUTH_STATE_TTL_MS,
@@ -528,6 +530,9 @@ export function buildApi(app: App): Hono<Env> {
   });
 
   const oauthErrorRedirect = (c: Context, purpose: string | undefined, meta: any, code: string) => {
+    if (purpose === "connect" && meta?.kind === "mailbox" && typeof meta?.agentId === "string" && meta.agentId) {
+      return `/agents/${encodeURIComponent(meta.agentId)}?mailbox_oauth_error=${encodeURIComponent(code)}`;
+    }
     if (purpose === "connect") return `/settings/apps?oauth_error=${encodeURIComponent(code)}`;
     if (purpose === "invite" && meta?.inviteToken) return `/invite/${encodeURIComponent(String(meta.inviteToken))}?oauth_error=${encodeURIComponent(code)}`;
     if (!purpose && authUser(c)) return `/settings/apps?oauth_error=${encodeURIComponent(code)}`;
@@ -583,6 +588,86 @@ export function buildApi(app: App): Hono<Env> {
     }
 
     if (purpose === "connect") {
+      if (meta?.kind === "mailbox") {
+        const spec = getOAuthMailboxSpecByOAuthProvider(pid);
+        const agentId = typeof meta.agentId === "string" ? meta.agentId : "";
+        const chatId = typeof meta.chatId === "string" ? meta.chatId : "";
+        if (!spec || meta.authKind !== spec.authKind || !agentId || !chatId) {
+          return c.redirect(oauthErrorRedirect(c, purpose, meta, "failed"), 302);
+        }
+        const signedIn = authUser(c)?.user;
+        if (!signedIn || signedIn.id !== meta.userId || RANK[signedIn.role] < RANK.builder || !seesChat(signedIn, chatId)) {
+          return c.redirect(oauthErrorRedirect(c, purpose, meta, "unauthorized"), 302);
+        }
+        if (!tok.refreshToken) {
+          return c.redirect(oauthErrorRedirect(c, purpose, meta, "no_refresh_token"), 302);
+        }
+        if (!tok.idToken) {
+          return c.redirect(oauthErrorRedirect(c, purpose, meta, "wrong_account_type"), 302);
+        }
+        let idClaims;
+        try {
+          idClaims = await verifyIdToken(
+            {
+              idToken: tok.idToken,
+              provider: pid,
+              clientId: prov.clientId,
+              tenant: prov.tenant,
+              expectedNonce: nonce || undefined,
+              jwksCache: app.jwksCache,
+            },
+            app.oauthFetch,
+          );
+        } catch (e) {
+          const code = /issuer mismatch/i.test((e as Error).message) ? "wrong_account_type" : "failed";
+          return c.redirect(oauthErrorRedirect(c, purpose, meta, code), 302);
+        }
+        if (!idClaims.email || !isValidEmailAddress(idClaims.email)) {
+          return c.redirect(oauthErrorRedirect(c, purpose, meta, "wrong_account_type"), 302);
+        }
+        const grantedScopes = parseScopeList(tok.scope);
+        if (!spec.hasRequiredScopes(grantedScopes)) {
+          return c.redirect(oauthErrorRedirect(c, purpose, meta, "missing_permissions"), 302);
+        }
+        const ep = spec.resolveEndpoints(idClaims);
+        const ts = now();
+        const expiresAt = ts + tok.expiresIn * 1000;
+        try {
+          const res = await app.mailboxes.upsertOAuth({
+            agentId,
+            chatId,
+            authKind: spec.authKind,
+            action: meta.action === "reauth" ? "reauth" : meta.action === "convert" ? "convert" : "connect",
+            address: idClaims.email,
+            imapHost: ep.imapHost,
+            imapPort: ep.imapPort,
+            imapSecure: ep.imapSecure,
+            smtpHost: ep.smtpHost,
+            smtpPort: ep.smtpPort,
+            smtpSecure: ep.smtpSecure,
+            accessToken: tok.accessToken,
+            refreshToken: tok.refreshToken,
+            expiresAt,
+            tokenType: tok.tokenType || "Bearer",
+            scopes: grantedScopes.length ? grantedScopes : [...spec.refreshScopes],
+            folder: typeof meta.folder === "string" ? meta.folder : undefined,
+            mode: meta.mode === "unread_only" ? "unread_only" : meta.mode === "all" ? "all" : undefined,
+            allowFrom: typeof meta.allowFrom === "string" ? meta.allowFrom : undefined,
+            markRead: typeof meta.markRead === "boolean" ? meta.markRead : undefined,
+            allowNewEmail: typeof meta.allowNewEmail === "boolean" ? meta.allowNewEmail : undefined,
+            instruction: typeof meta.instruction === "string" ? meta.instruction : undefined,
+            filterFrom: typeof meta.filterFrom === "string" ? meta.filterFrom : undefined,
+            filterSubject: typeof meta.filterSubject === "string" ? meta.filterSubject : undefined,
+            createdBy: signedIn.id,
+          });
+          return c.redirect(`/agents/${encodeURIComponent(agentId)}?mailbox_oauth=${encodeURIComponent(res.action)}`, 302);
+        } catch (e) {
+          if (e instanceof MailboxAccountMismatchError) {
+            return c.redirect(oauthErrorRedirect(c, purpose, meta, "account_mismatch"), 302);
+          }
+          return c.redirect(oauthErrorRedirect(c, purpose, meta, "failed"), 302);
+        }
+      }
       const p = meta?.app ? preset(String(meta.app)) : undefined;
       if (!p || !isOAuthAppPreset(p) || p.provider !== pid) {
         return c.redirect("/settings/apps?oauth_error=failed", 302);
@@ -4015,10 +4100,17 @@ export function buildApi(app: App): Hono<Env> {
   });
 
   // ---------------------------------------------------------------- agent mailbox
+  const mailboxOAuthProviders = () => {
+    const ms = getOAuthProvider(db, "microsoft");
+    return {
+      microsoft: { configured: !!(ms?.clientId && ms?.hasSecret) },
+    };
+  };
   const mailboxOut = (agentId: string) => {
     const mailbox = app.mailboxes.getByAgent(agentId);
-    if (!mailbox) return { mailbox: null, policies: {} };
-    return { mailbox, policies: gateway.policies("mailbox", mailbox.id) };
+    const oauthProviders = mailboxOAuthProviders();
+    if (!mailbox) return { mailbox: null, policies: {}, oauthProviders };
+    return { mailbox, policies: gateway.policies("mailbox", mailbox.id), oauthProviders };
   };
   api.get("/api/agents/:id/mailbox", (c) => {
     const u = c.get("user");
@@ -4026,9 +4118,94 @@ export function buildApi(app: App): Hono<Env> {
     if (!a) throw new HttpError(404, "no such agent");
     const out = mailboxOut(a.id);
     if (out.mailbox && !seesChat(u, out.mailbox.chatId) && RANK[u.role] < RANK.builder) {
-      return c.json({ mailbox: null, policies: {} });
+      return c.json({ mailbox: null, policies: {}, oauthProviders: out.oauthProviders });
     }
     return c.json(out);
+  });
+  api.post("/api/agents/:id/mailbox/oauth/start", async (c) => {
+    const u = c.get("user");
+    requireRole(u, "builder");
+    const a = svc.agent(c.req.param("id"));
+    if (!a) throw new HttpError(404, "no such agent");
+    const b = await c.req.json().catch(() => ({}));
+    const rawProvider = typeof b.provider === "string" ? b.provider.trim().toLowerCase() : "microsoft";
+    const oauthPid = rawProvider === "outlook" ? "microsoft" : rawProvider;
+    if (!isOAuthProvider(oauthPid)) throw bad("unknown OAuth mailbox provider");
+    const spec = getOAuthMailboxSpecByOAuthProvider(oauthPid);
+    if (!spec) throw bad("OAuth mailbox sign-in is not supported for that provider");
+
+    const prov = getDecryptedOAuthProvider(db, app.vault, spec.oauthProviderId);
+    if (!prov) {
+      return c.json(
+        {
+          error: `${spec.displayName} OAuth is not set up yet. Ask an admin to add a Microsoft app in Settings.`,
+          needsSetup: true,
+          provider: spec.oauthProviderId,
+        },
+        400,
+      );
+    }
+
+    const existing = app.mailboxes.getRecordByAgent(a.id);
+    const rawAction = typeof b.action === "string" ? b.action.trim().toLowerCase() : "";
+    let action: "connect" | "convert" | "reauth" = "connect";
+    if (rawAction === "reauth") {
+      if (!existing || existing.authKind !== spec.authKind) throw bad("No matching OAuth mailbox to reconnect");
+      action = "reauth";
+    } else if (rawAction === "convert") {
+      if (!existing || existing.authKind !== "password") throw bad("No password mailbox to convert");
+      action = "convert";
+    } else if (existing) {
+      action = isOAuthMailboxAuthKind(existing.authKind) ? "reauth" : "convert";
+    } else {
+      const count = (db.prepare("SELECT COUNT(*) AS n FROM mailboxes").get() as { n: number }).n;
+      if (count >= MAX_MAILBOXES_PER_WORKSPACE) {
+        throw bad(`At most ${MAX_MAILBOXES_PER_WORKSPACE} mailboxes are allowed per workspace`);
+      }
+    }
+
+    const chatId = String(b.chatId ?? existing?.chatId ?? "").trim();
+    if (!chatId) throw bad("chatId is required");
+    if (!svc.chat(chatId)) throw bad("unknown chat");
+    if (!seesChat(u, chatId)) throw new HttpError(403, "You're not in that chat");
+    if (!svc.isMember(chatId, "agent", a.id)) throw bad("That agent is not in the chosen delivery chat");
+
+    const meta: Record<string, unknown> = {
+      kind: "mailbox",
+      authKind: spec.authKind,
+      action,
+      agentId: a.id,
+      userId: u.id,
+      chatId,
+    };
+    if (typeof b.folder === "string") meta.folder = b.folder.trim().slice(0, 120);
+    if (b.mode === "unread_only" || b.mode === "all") meta.mode = b.mode;
+    if (typeof b.allowFrom === "string") meta.allowFrom = b.allowFrom.trim().slice(0, 4000);
+    if (typeof b.markRead === "boolean") meta.markRead = b.markRead;
+    if (typeof b.allowNewEmail === "boolean") meta.allowNewEmail = b.allowNewEmail;
+    if (typeof b.instruction === "string") meta.instruction = b.instruction.trim().slice(0, 4000);
+    if (typeof b.filterFrom === "string") meta.filterFrom = b.filterFrom.trim().slice(0, 200);
+    if (typeof b.filterSubject === "string") meta.filterSubject = b.filterSubject.trim().slice(0, 200);
+
+    const { state, verifier, nonce } = createOAuthState(c, {
+      provider: spec.oauthProviderId,
+      purpose: "connect",
+      withNonce: true,
+      meta,
+    });
+    const redirectUri = `${oauthOrigin(c)}/api/oauth/${spec.oauthProviderId}/callback`;
+    const url = buildAuthorizationUrl({
+      provider: spec.oauthProviderId,
+      clientId: prov.clientId,
+      tenant: prov.tenant,
+      redirectUri,
+      scopes: [...spec.scopes],
+      state,
+      verifier,
+      nonce,
+      offline: true,
+    });
+    return c.json({ url });
   });
   api.put("/api/agents/:id/mailbox", async (c) => {
     const u = c.get("user");
@@ -4036,20 +4213,22 @@ export function buildApi(app: App): Hono<Env> {
     const a = svc.agent(c.req.param("id"));
     if (!a) throw new HttpError(404, "no such agent");
     const b = await c.req.json();
-    const chatId = String(need(b.chatId, "chatId"));
+    const existingMb = app.mailboxes.getRecordByAgent(a.id);
+    const isExistingOAuth = !!existingMb && isOAuthMailboxAuthKind(existingMb.authKind);
+    const chatId = String(need(b.chatId ?? existingMb?.chatId, "chatId"));
     if (!seesChat(u, chatId)) throw new HttpError(403, "You're not in that chat");
     try {
       await app.mailboxes.upsert({
         agentId: a.id,
         chatId,
-        address: String(need(b.address, "address")),
-        imapHost: String(need(b.imapHost, "imapHost")),
-        imapPort: Number(b.imapPort ?? 993),
-        imapSecure: b.imapSecure !== false,
-        smtpHost: String(need(b.smtpHost, "smtpHost")),
-        smtpPort: Number(b.smtpPort ?? 465),
-        smtpSecure: b.smtpSecure !== false,
-        username: String(b.username ?? b.address ?? ""),
+        address: String(need(b.address ?? (isExistingOAuth ? existingMb.address : undefined), "address")),
+        imapHost: String(need(b.imapHost ?? (isExistingOAuth ? existingMb.imapHost : undefined), "imapHost")),
+        imapPort: Number(b.imapPort ?? (isExistingOAuth ? existingMb.imapPort : 993)),
+        imapSecure: b.imapSecure !== undefined ? b.imapSecure !== false : isExistingOAuth ? existingMb.imapSecure : true,
+        smtpHost: String(need(b.smtpHost ?? (isExistingOAuth ? existingMb.smtpHost : undefined), "smtpHost")),
+        smtpPort: Number(b.smtpPort ?? (isExistingOAuth ? existingMb.smtpPort : 465)),
+        smtpSecure: b.smtpSecure !== undefined ? b.smtpSecure !== false : isExistingOAuth ? existingMb.smtpSecure : true,
+        username: String(b.username ?? b.address ?? (isExistingOAuth ? existingMb.username : "")),
         password: typeof b.password === "string" && b.password ? b.password : undefined,
         folder: typeof b.folder === "string" ? b.folder : undefined,
         mode: b.mode === "unread_only" ? "unread_only" : "all",
@@ -4114,8 +4293,12 @@ export function buildApi(app: App): Hono<Env> {
     const mb = app.mailboxes.getByAgent(a.id);
     if (!mb) throw new HttpError(404, "no mailbox connected");
     if (!seesChat(u, mb.chatId)) throw new HttpError(403, "You're not in that chat");
-    app.mailboxes.resume(a.id);
-    return c.json(mailboxOut(a.id));
+    try {
+      app.mailboxes.resume(a.id);
+      return c.json(mailboxOut(a.id));
+    } catch (e) {
+      throw bad((e as Error).message);
+    }
   });
   api.put("/api/agents/:id/mailbox/policies", async (c) => {
     const u = c.get("user");

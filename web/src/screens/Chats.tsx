@@ -1952,13 +1952,26 @@ function CentredNote({ m }: { m: Message }) {
     );
   }
   if (m.kind === "system" && m.meta.reason === "mailbox_paused" && m.meta.agentId) {
+    const needsReauth = !!m.meta.reauthRequired;
     const resume = async () => {
       setBusy(true);
       try {
+        if (needsReauth) {
+          const r = await api.post<{ url: string }>(`/api/agents/${m.meta.agentId}/mailbox/oauth/start`, {
+            provider: "microsoft",
+            action: "reauth",
+          });
+          window.location.assign(r.url);
+          return;
+        }
         await api.post(`/api/agents/${m.meta.agentId}/mailbox/resume`);
         toast("Mailbox resumed");
       } catch (e) {
-        fail(e);
+        if (needsReauth) {
+          go(`/agents/${m.meta.agentId}`);
+        } else {
+          fail(e);
+        }
       } finally {
         setBusy(false);
       }
@@ -1968,11 +1981,11 @@ function CentredNote({ m }: { m: Message }) {
         <Icon n="alert" size="sm" />
         <span className="grow">{m.body}</span>
         {m.meta.resumed ? (
-          <span className="status done">Resumed</span>
+          <span className="status done">{needsReauth ? "Reconnected" : "Resumed"}</span>
         ) : (
           isBuilder && (
             <button className="btn sm primary" disabled={busy} onClick={resume}>
-              Resume
+              {needsReauth ? "Sign in again" : "Resume"}
             </button>
           )
         )}

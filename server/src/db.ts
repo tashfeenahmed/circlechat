@@ -226,6 +226,11 @@ CREATE TABLE IF NOT EXISTS mailboxes (
   smtp_secure INTEGER NOT NULL DEFAULT 1,
   username TEXT NOT NULL,
   password_enc TEXT NOT NULL,
+  auth_kind TEXT NOT NULL DEFAULT 'password',
+  oauth_tokens_enc TEXT NOT NULL DEFAULT '',
+  oauth_expires_at INTEGER NOT NULL DEFAULT 0,
+  oauth_scopes TEXT NOT NULL DEFAULT '[]',
+  oauth_reauth_required INTEGER NOT NULL DEFAULT 0,
   folder TEXT NOT NULL DEFAULT 'INBOX',
   mode TEXT NOT NULL DEFAULT 'all' CHECK (mode IN ('all','unread_only')),
   allow_from TEXT NOT NULL DEFAULT '',
@@ -476,6 +481,11 @@ const ADDED_COLUMNS: [table: string, column: string, definition: string][] = [
   ["triggers", "watch_config", "TEXT NOT NULL DEFAULT '{}'"],
   ["triggers", "watch_state", "TEXT NOT NULL DEFAULT '{}'"],
   ["tool_calls", "request_id", "TEXT NOT NULL DEFAULT ''"],
+  ["mailboxes", "auth_kind", "TEXT NOT NULL DEFAULT 'password'"],
+  ["mailboxes", "oauth_tokens_enc", "TEXT NOT NULL DEFAULT ''"],
+  ["mailboxes", "oauth_expires_at", "INTEGER NOT NULL DEFAULT 0"],
+  ["mailboxes", "oauth_scopes", "TEXT NOT NULL DEFAULT '[]'"],
+  ["mailboxes", "oauth_reauth_required", "INTEGER NOT NULL DEFAULT 0"],
 ];
 
 function addMissingColumns(db: DB): void {

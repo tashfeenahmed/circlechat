@@ -184,56 +184,56 @@ export function GuideIllustration({ scene }: { scene: GuideSceneId }) {
         />
       );
 
-    case "outlook-security":
+    case "outlook-admin":
       return (
-        <BrowserFrame url="account.live.com/proofs/manage/additional" title="Additional security options">
+        <BrowserFrame url="entra.microsoft.com" title="Microsoft app registration">
           <text x="20" y="24" fontSize="11" fontWeight="700" fontFamily="ui-sans-serif, system-ui, sans-serif" fill="#17181F">
-            Additional security options
+            App registration
           </text>
-          <rect x="20" y="36" width="280" height="36" rx="10" fill="#E9EEFF" stroke="#2F57F5" strokeWidth="1.5" />
-          <text x="32" y="52" fontSize="9.5" fontWeight="600" fontFamily="ui-sans-serif, system-ui, sans-serif" fill="#17181F">
-            Two-step verification
+          <text x="20" y="38" fontSize="8.5" fontFamily="ui-sans-serif, system-ui, sans-serif" fill="#6E7183">
+            Delegated mail permissions
           </text>
-          <text x="32" y="64" fontSize="8" fontFamily="ui-sans-serif, system-ui, sans-serif" fill="#4A4D5C">
-            Turn on to unlock app passwords
+          <rect x="20" y="46" width="280" height="28" rx="8" fill="#E9EEFF" stroke="#2F57F5" strokeWidth="1.4" />
+          <text x="32" y="63.5" fontSize="9.5" fontWeight="600" fontFamily="ui-monospace, SFMono-Regular, Menlo, monospace" fill="#1E3FA8">
+            IMAP.AccessAsUser.All
           </text>
-          <rect x="242" y="45" width="44" height="18" rx="9" fill="#2F57F5" />
-          <text x="264" y="57" textAnchor="middle" fontSize="8.5" fontWeight="600" fontFamily="ui-sans-serif, system-ui, sans-serif" fill="#FFFFFF">
-            Turn on
+          <circle cx="284" cy="60" r="7" fill="#178A4C" />
+          <path d="M280.8 60 L283 62.2 L287.2 57.8" fill="none" stroke="#FFFFFF" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" />
+          <rect x="20" y="82" width="280" height="28" rx="8" fill="#E9EEFF" stroke="#2F57F5" strokeWidth="1.4" />
+          <text x="32" y="99.5" fontSize="9.5" fontWeight="600" fontFamily="ui-monospace, SFMono-Regular, Menlo, monospace" fill="#1E3FA8">
+            SMTP.Send
           </text>
-          <rect x="20" y="82" width="280" height="28" rx="8" fill="#F4F5F8" />
-          <text x="32" y="99" fontSize="9" fontFamily="ui-sans-serif, system-ui, sans-serif" fill="#6E7183">
-            App passwords
-          </text>
-          <Marker x={294} y={36} n={1} />
+          <circle cx="284" cy="96" r="7" fill="#178A4C" />
+          <path d="M280.8 96 L283 98.2 L287.2 93.8" fill="none" stroke="#FFFFFF" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" />
+          <Marker x={296} y={46} n={1} />
         </BrowserFrame>
       );
 
-    case "outlook-create":
+    case "outlook-signin":
       return (
-        <BrowserFrame url="account.live.com/proofs/manage/additional" title="Create a new app password">
-          <text x="20" y="24" fontSize="11" fontWeight="700" fontFamily="ui-sans-serif, system-ui, sans-serif" fill="#17181F">
-            App passwords
+        <BrowserFrame url="login.microsoftonline.com" title="Approve access to mail">
+          <rect x="0" y="0" width="320" height="127" fill="#F4F5F8" />
+          <rect x="44" y="14" width="232" height="100" rx="12" fill="#FFFFFF" />
+          <text x="60" y="34" fontSize="10.5" fontWeight="700" fontFamily="ui-sans-serif, system-ui, sans-serif" fill="#17181F">
+            Permissions requested
           </text>
-          <rect x="20" y="34" width="240" height="6" rx="3" fill="#E4E7F0" />
-          <rect x="20" y="50" width="280" height="44" rx="10" fill="#F4F5F8" />
-          <rect x="32" y="60" width="186" height="24" rx="12" fill="#E9EEFF" stroke="#2F57F5" strokeWidth="1.5" />
-          <text x="125" y="75.5" textAnchor="middle" fontSize="9.5" fontWeight="600" fontFamily="ui-sans-serif, system-ui, sans-serif" fill="#2F57F5">
-            Create a new app password
+          <circle cx="66" cy="52" r="4" fill="#2F57F5" />
+          <text x="76" y="55" fontSize="8.5" fontFamily="ui-sans-serif, system-ui, sans-serif" fill="#4A4D5C">
+            Read and sync mailbox (IMAP)
           </text>
-          <Marker x={218} y={60} n={2} />
+          <circle cx="66" cy="68" r="4" fill="#2F57F5" />
+          <text x="76" y="71" fontSize="8.5" fontFamily="ui-sans-serif, system-ui, sans-serif" fill="#4A4D5C">
+            Send mail as this account (SMTP)
+          </text>
+          <rect x="176" y="82" width="84" height="22" rx="11" fill="#2F57F5" />
+          <text x="218" y="96" textAnchor="middle" fontSize="9.5" fontWeight="600" fontFamily="ui-sans-serif, system-ui, sans-serif" fill="#FFFFFF">
+            Accept
+          </text>
+          <rect x="108" y="82" width="60" height="22" rx="11" fill="#ECEEF2" />
+          <text x="138" y="96" textAnchor="middle" fontSize="9" fontWeight="500" fontFamily="ui-sans-serif, system-ui, sans-serif" fill="#4A4D5C">
+            Cancel
+          </text>
         </BrowserFrame>
-      );
-
-    case "outlook-copy":
-      return (
-        <PasswordPopCard
-          url="account.live.com/proofs/manage/additional"
-          pageTitle="Your app password"
-          boxTitle="Use this app password"
-          code="efgh ijkl mnop qrst"
-          marker={3}
-        />
       );
 
     case "fastmail-menu":

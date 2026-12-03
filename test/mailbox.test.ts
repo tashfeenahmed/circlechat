@@ -897,16 +897,21 @@ test("mailbox guide screenshots: built-in Gmail/Yahoo/iCloud manifest, lookup, v
   const icloud = getMailProvider("icloud");
   const outlook = getMailProvider("outlook");
   const fastmail = getMailProvider("fastmail");
+  const other = getMailProvider("other");
   assert.equal(gmail.screenshotsAllowed, true);
+  assert.equal(outlook.screenshotsAllowed, false);
   assert.equal(fastmail.screenshotsAllowed, false);
+  assert.equal(other.screenshotsAllowed, true);
 
-  // Built-in manifest covers all 3 steps for Gmail, Yahoo and iCloud; Outlook and Fastmail keep illustrations.
+  // Built-in manifest covers all 3 steps for Gmail, Yahoo and iCloud; Outlook, Fastmail and Other keep illustrations.
   assert.equal(hasIllustrationStep(gmail), false);
   assert.equal(hasIllustrationStep(yahoo), false);
   assert.equal(hasIllustrationStep(icloud), false);
   assert.equal(hasIllustrationStep(outlook), true);
   assert.equal(hasIllustrationStep(fastmail), true);
+  assert.equal(hasIllustrationStep(other), true);
   assert.equal(getMailGuideShot(outlook, 1), null);
+  assert.equal(getMailGuideShot(other, 1), null);
 
   // Empty or partial manifest falls back to illustrations for missing steps.
   const emptyManifest: Record<string, MailGuideShot> = {};
@@ -914,26 +919,33 @@ test("mailbox guide screenshots: built-in Gmail/Yahoo/iCloud manifest, lookup, v
   assert.equal(hasIllustrationStep(gmail, emptyManifest), true);
 
   const sampleShot: MailGuideShot = {
-    src: "/mail-guides/outlook-1.png",
+    src: "/mail-guides/other-1.png",
     width: 1600,
     height: 1000,
-    alt: "Microsoft security page",
+    alt: "Mail provider IMAP settings",
     marker: { x: 64, y: 48 },
     capturedOn: "2026-11",
   };
-  const partial: Record<string, MailGuideShot> = { "outlook-1": sampleShot };
-  assert.deepEqual(getMailGuideShot(outlook, 1, partial), sampleShot);
-  assert.equal(getMailGuideShot(outlook, 2, partial), null);
-  assert.equal(hasIllustrationStep(outlook, partial), true, "illustration notice stays on when some steps have no screenshot");
+  const partial: Record<string, MailGuideShot> = { "other-1": sampleShot };
+  assert.deepEqual(getMailGuideShot(other, 1, partial), sampleShot);
+  assert.equal(getMailGuideShot(other, 2, partial), null);
+  assert.equal(hasIllustrationStep(other, partial), true, "illustration notice stays on when some steps have no screenshot");
 
-  const fullOutlook: Record<string, MailGuideShot> = {
-    "outlook-1": sampleShot,
-    "outlook-2": { ...sampleShot, src: "/mail-guides/outlook-2.png" },
-    "outlook-3": { ...sampleShot, src: "/mail-guides/outlook-3.png", marker: undefined },
+  const fullOther: Record<string, MailGuideShot> = {
+    "other-1": sampleShot,
+    "other-2": { ...sampleShot, src: "/mail-guides/other-2.png" },
+    "other-3": { ...sampleShot, src: "/mail-guides/other-3.png", marker: undefined },
   };
-  assert.equal(hasIllustrationStep(outlook, fullOutlook), false, "illustration notice hides when every step has a screenshot");
+  assert.equal(hasIllustrationStep(other, fullOther), false, "illustration notice hides when every step has a screenshot");
 
-  // Fastmail ALWAYS ignores manifest entries and always uses illustrations.
+  // Outlook and Fastmail ALWAYS ignore manifest entries and always use illustrations.
+  const outlookManifest: Record<string, MailGuideShot> = {
+    "outlook-1": { ...sampleShot, src: "/mail-guides/outlook-1.png" },
+    "outlook-2": { ...sampleShot, src: "/mail-guides/outlook-2.png" },
+  };
+  assert.equal(getMailGuideShot(outlook, 1, outlookManifest), null);
+  assert.equal(hasIllustrationStep(outlook, outlookManifest), true);
+
   const fastmailManifest: Record<string, MailGuideShot> = {
     "fastmail-1": { ...sampleShot, src: "/mail-guides/fastmail-1.png" },
     "fastmail-2": { ...sampleShot, src: "/mail-guides/fastmail-2.png" },
