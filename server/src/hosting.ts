@@ -198,6 +198,7 @@ const EXPORT_TABLES = [
   "chats",
   "chat_members",
   "chat_pins",
+  "chat_starters_hidden",
   "messages",
   "reactions",
   "files",

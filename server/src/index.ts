@@ -16,7 +16,7 @@
 import { existsSync, readFileSync, writeFileSync, mkdirSync, chmodSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { App, newMasterKey } from "./app.ts";
-import { createHttpServer, createAgentServer } from "./server.ts";
+import { createHttpServer, createAgentServer, listenAgentServer } from "./server.ts";
 import { applySeedFile, resolveListenAddress } from "./hosting.ts";
 import { REPO_ROOT } from "./agents/engines.ts";
 import { getSetting } from "./db.ts";
@@ -82,25 +82,14 @@ const server = createHttpServer(app);
 const agentListen = process.env.CIRCLECHAT_AGENT_LISTEN ?? "";
 const agentPort = Number(process.env.CIRCLECHAT_AGENT_PORT ?? port);
 const agentServer = agentListen ? createAgentServer(app) : null;
-if (agentServer) {
-  const tryListen = () => {
-    const addr = resolveListenAddress(agentListen);
-    if (!addr) {
-      // docker0 appears when docker starts; keep trying rather than failing the whole server
-      console.log(`Waiting for ${agentListen} to have an address for the agent gateway...`);
-      return void setTimeout(tryListen, 5000).unref();
-    }
-    agentServer.once("error", (e) => {
-      console.error(`Agent gateway listener on ${addr}:${agentPort} failed: ${e.message}. Retrying.`);
-      setTimeout(tryListen, 5000).unref();
-    });
-    agentServer.listen(agentPort, addr, () => console.log(`Agent gateway (tools only) on http://${addr}:${agentPort}/mcp/`));
-  };
-  tryListen();
-}
+const agentListener = agentServer ? listenAgentServer(agentServer, { spec: agentListen, port: agentPort, resolveAddress: resolveListenAddress }) : null;
 server.listen(port, host, async () => {
   app.gateway.publicUrl = `http://127.0.0.1:${port}`;
   app.gateway.agentReachableUrl = process.env.CIRCLECHAT_AGENT_URL ?? `http://host.docker.internal:${agentPort}`;
+  if (agentListener && !agentServer?.listening) {
+    console.log(`Waiting for agent gateway on ${agentListen}:${agentPort} before starting agents...`);
+  }
+  if (agentListener) await agentListener.ready;
   // network limits for agent containers: set up before any agent starts, and fail closed
   try {
     const eg = egressConfigFromEnv();
@@ -122,6 +111,7 @@ server.listen(port, host, async () => {
 
 const shutdown = async () => {
   server.close();
+  agentListener?.stop();
   agentServer?.close();
   await app.stop();
   process.exit(0);

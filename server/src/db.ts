@@ -46,6 +46,12 @@ CREATE TABLE IF NOT EXISTS chat_pins (
   PRIMARY KEY (chat_id, user_id)
 );
 CREATE INDEX IF NOT EXISTS chat_pins_user ON chat_pins(user_id);
+CREATE TABLE IF NOT EXISTS chat_starters_hidden (
+  chat_id TEXT NOT NULL REFERENCES chats(id) ON DELETE CASCADE,
+  user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  ts INTEGER NOT NULL,
+  PRIMARY KEY (chat_id, user_id)
+);
 CREATE TABLE IF NOT EXISTS messages (
   id TEXT PRIMARY KEY, chat_id TEXT NOT NULL REFERENCES chats(id) ON DELETE CASCADE,
   author_type TEXT NOT NULL CHECK (author_type IN ('user','agent','system')), author_id TEXT NOT NULL DEFAULT '',

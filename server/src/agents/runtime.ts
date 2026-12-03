@@ -8,8 +8,8 @@ import { join } from "node:path";
 import { promisify } from "node:util";
 import type { DB } from "../db.ts";
 import { now, getSetting, json } from "../db.ts";
-import { AcpConnection, type PermissionRequest, type PermissionOutcome } from "./acp.ts";
-import { engineById, agentDirs, copyFileInHome, sandboxMemory, type ModelProvider } from "./engines.ts";
+import { AcpConnection, DEFAULT_SESSION_OPEN_TIMEOUT_MS, type PermissionRequest, type PermissionOutcome } from "./acp.ts";
+import { engineById, agentDirs, copyFileInHome, sandboxMemory, type EngineContext, type LaunchSpec, type ModelProvider } from "./engines.ts";
 import type { Services, Agent, Delivery } from "../services.ts";
 import { MENTION_ALL, mentions } from "../services.ts";
 import { cleanFileName, fileDiskPath, formatBytes, MAX_DELIVERY_COPY_BYTES } from "../files.ts";
@@ -24,10 +24,15 @@ import { looksLikeTextToolCall, TOOL_CALL_REMINDER } from "./textcall.ts";
 
 const execFileP = promisify(execFile);
 
+export { DEFAULT_SESSION_OPEN_TIMEOUT_MS };
+
 export interface RuntimeOptions {
   dataDir: string;
   idleSleepMs: number; // stop the process after this long with nothing to do (0 = never)
   turnTimeoutMs: number; // hard cap on one turn
+  sessionOpenTimeoutMs?: number; // cap on initialize / session open (default 45s)
+  /** Test seam only: override engine launch command to simulate wedged/failing engines. */
+  engineLaunchOverride?: (engineId: string, ctx: EngineContext) => LaunchSpec | undefined;
   providers(): ModelProvider[];
   workspaceName(): string;
 }
@@ -206,7 +211,8 @@ export class AgentWorker {
       engineProvider = w.provider;
       this.modelToken = w.token;
     }
-    const spec = engine.launch({ agentId: a.id, handle: a.handle, home, work, model: modelName, provider: engineProvider, sandbox: a.sandbox, agentMcpUrl });
+    const launchCtx: EngineContext = { agentId: a.id, handle: a.handle, home, work, model: modelName, provider: engineProvider, sandbox: a.sandbox, agentMcpUrl };
+    const spec = this.rt.opts.engineLaunchOverride?.(a.engine, launchCtx) ?? engine.launch(launchCtx);
     let proc: ChildProcessWithoutNullStreams;
     if (a.sandbox === "docker" && engine.image) {
       if (this.rt.egressError) throw new Error(`agent network limits aren't working: ${this.rt.egressError}`);
@@ -269,21 +275,22 @@ export class AgentWorker {
     });
     this.conn = conn;
     conn.on("close", (err: Error) => this.onClosed(conn, err));
+    const openTimeoutMs = this.sessionOpenTimeoutMs();
     try {
-      await conn.initialize();
+      await conn.initialize(openTimeoutMs);
     } catch (e) {
       if (!this.stopping && !this.rt.isShuttingDown) {
         this.log({ kind: "error", text: `could not start: ${(e as Error).message}` });
-        this.kill();
+        this.dropConnection(conn, proc, (e as Error).message);
         this.setState("crashed", (e as Error).message);
       } else {
-        this.kill(proc);
+        this.terminateProcess(proc);
       }
       throw e;
     }
     if (this.stopping || this.rt.isShuttingDown) {
       conn.abort("agent stopped");
-      this.kill(proc);
+      this.terminateProcess(proc);
       throw new Error("agent stopped");
     }
     this.restarts = 0;
@@ -292,6 +299,17 @@ export class AgentWorker {
       text: `${engine.name} ready (${conn.agentInfo?.name ?? "agent"} ${conn.agentInfo?.version ?? ""}) in ${a.sandbox === "docker" ? "container " + this.containerName : "local folder"}`,
     });
     this.setState("idle");
+    if (!this.running && !this.stopping && !this.rt.isShuttingDown && this.svc.queued(this.agentId).length) {
+      queueMicrotask(() => {
+        if (!this.running && !this.stopping && !this.rt.isShuttingDown && this.svc.queued(this.agentId).length) {
+          void this.pump().catch(() => {});
+        }
+      });
+    }
+  }
+
+  private sessionOpenTimeoutMs(): number {
+    return this.rt.opts.sessionOpenTimeoutMs ?? DEFAULT_SESSION_OPEN_TIMEOUT_MS;
   }
 
   private onClosed(conn: AcpConnection, err: Error): void {
@@ -302,6 +320,10 @@ export class AgentWorker {
     this.sessions.clear(); // engine session ids are kept in the db and re-loaded on restart
     this.rt.modelProxy.revoke(this.modelToken);
     this.modelToken = "";
+    if (this.agentToken) {
+      this.rt.gateway.revoke(this.agentToken);
+      this.agentToken = "";
+    }
     if (this.stopping || this.rt.isShuttingDown) {
       if (!this.rt.isShuttingDown) this.setState(this.status.state === "sleeping" ? "sleeping" : "stopped");
       return;
@@ -319,8 +341,7 @@ export class AgentWorker {
     this.restartTimer.unref();
   }
 
-  private kill(proc = this.proc): void {
-    this.stopping = true;
+  private terminateProcess(proc = this.proc): void {
     try {
       proc?.stdin.end();
       proc?.kill("SIGTERM");
@@ -329,6 +350,38 @@ export class AgentWorker {
       const name = this.containerName;
       this.containerName = "";
       execFileP("docker", ["rm", "-f", name]).catch(() => {});
+    }
+  }
+
+  /**
+   * Kill and clear a failed or wedged connection and its container without setting
+   * `stopping = true`, so the next attempt or delivery starts cleanly on a fresh process.
+   */
+  private dropConnection(conn: AcpConnection | undefined, proc: ChildProcessWithoutNullStreams | undefined, reason: string): void {
+    clearTimeout(this.restartTimer);
+    this.restartTimer = undefined;
+    const isCurrent = !conn || conn === this.conn;
+    if (isCurrent) {
+      this.conn = undefined;
+      this.proc = undefined;
+      this.sessions.forEach((s) => this.rt.gateway.revoke(s.token));
+      this.sessions.clear();
+      this.rt.modelProxy.revoke(this.modelToken);
+      this.modelToken = "";
+      if (this.agentToken) {
+        this.rt.gateway.revoke(this.agentToken);
+        this.agentToken = "";
+      }
+    }
+    conn?.abort(reason);
+    this.terminateProcess(proc);
+    if (proc && proc.exitCode === null && proc.signalCode === null) {
+      const killTimer = setTimeout(() => {
+        try {
+          if (proc.exitCode === null && proc.signalCode === null) proc.kill("SIGKILL");
+        } catch {}
+      }, 500);
+      killTimer.unref();
     }
   }
 
@@ -369,7 +422,7 @@ export class AgentWorker {
           sigkillTimer.unref();
         });
       }
-      this.kill(proc);
+      this.terminateProcess(proc);
     }
     const pending = [this.pumpPromise, this.warmPromise, this.starting, procExit].filter(Boolean) as Promise<unknown>[];
     if (pending.length > 0) {
@@ -435,49 +488,138 @@ export class AgentWorker {
   private async sessionFor(chatId: string, d: Delivery): Promise<SessionInfo> {
     const requester = { type: d.fromType, id: d.fromId };
     const pending = this.opening.get(chatId);
-    if (pending) await pending.catch(() => undefined);
+    if (pending) {
+      // Wait for an in-flight warm-up, bounded by the session open timeout, and propagate failure so callers retry cleanly.
+      const timeoutMs = this.sessionOpenTimeoutMs();
+      let timer: NodeJS.Timeout | undefined;
+      try {
+        await Promise.race([
+          pending,
+          new Promise<never>((_, rej) => {
+            timer = setTimeout(() => rej(new Error(`session open timed out after ${timeoutMs} ms`)), timeoutMs);
+            timer.unref?.();
+          }),
+        ]);
+      } finally {
+        clearTimeout(timer);
+      }
+    }
     const existing = this.sessions.get(chatId);
-    if (existing) {
+    if (existing && this.conn && !this.conn.isClosed) {
       this.rt.gateway.updateRequester(existing.token, requester);
       return existing;
     }
+    if (!this.conn || this.conn.isClosed) throw new Error("agent connection closed");
     const p = this.openSession(chatId, requester);
     this.opening.set(chatId, p);
     try {
       return await p;
     } finally {
-      this.opening.delete(chatId);
+      if (this.opening.get(chatId) === p) this.opening.delete(chatId);
     }
   }
 
   private async openSession(chatId: string, requester: { type: string; id: string }): Promise<SessionInfo> {
     const a = this.agent();
-    const conn = this.conn!;
+    const conn = this.conn;
+    const proc = this.proc;
+    if (!conn || conn.isClosed) throw new Error("agent connection closed");
     const tok = this.rt.gateway.issueToken(a.id, chatId, requester);
-    const engineDef = engineById(a.engine);
-    const mcp = engineDef?.sessionMcp === false ? [] : [this.rt.gateway.mcpServerEntry(tok, a.sandbox === "docker")];
-    const cwd = a.sandbox === "docker" ? "/home/agent/work" : agentDirs(this.rt.opts.dataDir, a.id).work;
-    const stored = this.svc.db.prepare("SELECT engine_session_id FROM agent_sessions WHERE agent_id = ? AND scope = ?").get(a.id, chatId) as any;
-    let sessionId = "";
-    let primed = false;
-    if (stored && (await conn.loadSession(stored.engine_session_id, cwd, mcp))) {
-      if (this.stopping || this.rt.isShuttingDown) throw new Error("agent stopped");
-      sessionId = stored.engine_session_id;
-      primed = true;
-      this.log({ kind: "lifecycle", text: "resumed earlier session" }, chatId);
-    } else {
-      sessionId = await conn.newSession(cwd, mcp);
-      if (this.stopping || this.rt.isShuttingDown) throw new Error("agent stopped");
-      this.svc.db
-        .prepare(
-          "INSERT INTO agent_sessions(agent_id, scope, engine_session_id, updated_at) VALUES(?,?,?,?) ON CONFLICT DO UPDATE SET engine_session_id = excluded.engine_session_id, updated_at = excluded.updated_at",
-        )
-        .run(a.id, chatId, sessionId, now());
-      if (stored) this.log({ kind: "lifecycle", text: "could not resume, started a fresh session with a summary" }, chatId);
+    const timeoutMs = this.sessionOpenTimeoutMs();
+    try {
+      const engineDef = engineById(a.engine);
+      const mcp = engineDef?.sessionMcp === false ? [] : [this.rt.gateway.mcpServerEntry(tok, a.sandbox === "docker")];
+      const cwd = a.sandbox === "docker" ? "/home/agent/work" : agentDirs(this.rt.opts.dataDir, a.id).work;
+      const stored = this.svc.db.prepare("SELECT engine_session_id FROM agent_sessions WHERE agent_id = ? AND scope = ?").get(a.id, chatId) as any;
+      let sessionId = "";
+      let primed = false;
+      if (stored && (await conn.loadSession(stored.engine_session_id, cwd, mcp, timeoutMs))) {
+        if (this.stopping || this.rt.isShuttingDown) throw new Error("agent stopped");
+        sessionId = stored.engine_session_id;
+        primed = true;
+        this.log({ kind: "lifecycle", text: "resumed earlier session" }, chatId);
+      } else {
+        sessionId = await conn.newSession(cwd, mcp, timeoutMs);
+        if (this.stopping || this.rt.isShuttingDown) throw new Error("agent stopped");
+        this.svc.db
+          .prepare(
+            "INSERT INTO agent_sessions(agent_id, scope, engine_session_id, updated_at) VALUES(?,?,?,?) ON CONFLICT DO UPDATE SET engine_session_id = excluded.engine_session_id, updated_at = excluded.updated_at",
+          )
+          .run(a.id, chatId, sessionId, now());
+        if (stored) this.log({ kind: "lifecycle", text: "could not resume, started a fresh session with a summary" }, chatId);
+      }
+      if (conn !== this.conn || conn.isClosed) throw new Error("agent connection closed");
+      const info: SessionInfo = { sessionId, token: tok, primed, lastSeenTs: primed ? 0 : now() };
+      this.sessions.set(chatId, info);
+      return info;
+    } catch (e) {
+      this.rt.gateway.revoke(tok);
+      if (!this.stopping && !this.rt.isShuttingDown) {
+        const msg = (e as Error).message;
+        this.log({ kind: "error", text: `could not open session: ${msg}` }, chatId);
+        // Kill and clear the wedged process/container so the retry or next delivery starts fresh.
+        this.dropConnection(conn, proc, msg);
+        this.setState("crashed", msg);
+      }
+      throw e;
     }
-    const info: SessionInfo = { sessionId, token: tok, primed, lastSeenTs: primed ? 0 : now() };
-    this.sessions.set(chatId, info);
-    return info;
+  }
+
+  /**
+   * Ensure the engine is running and a session is open for this delivery, with one
+   * automatic retry on a fresh process when starting or opening the session fails.
+   */
+  private async prepareSession(d: Delivery, a: Agent): Promise<{ conn: AcpConnection; session: SessionInfo } | null> {
+    const attempt = async (): Promise<{ conn: AcpConnection; session: SessionInfo }> => {
+      if (this.stopping || this.rt.isShuttingDown) throw new Error("agent stopped");
+      if (this.opening.has(d.chatId)) {
+        const session = await this.sessionFor(d.chatId, d);
+        if (!this.conn || this.conn.isClosed) throw new Error("agent connection closed");
+        return { conn: this.conn, session };
+      }
+      await this.ensureStarted();
+      if (this.stopping || this.rt.isShuttingDown || !this.conn || this.conn.isClosed) throw new Error("agent stopped");
+      const session = await this.sessionFor(d.chatId, d);
+      if (!this.conn || this.conn.isClosed) throw new Error("agent connection closed");
+      return { conn: this.conn, session };
+    };
+
+    try {
+      return await attempt();
+    } catch (firstErr) {
+      if (this.stopping || this.rt.isShuttingDown) return null;
+      const firstMsg = (firstErr as Error).message;
+      if (this.conn) this.dropConnection(this.conn, this.proc, firstMsg);
+      this.svc.insertMessage({
+        chatId: d.chatId,
+        authorType: "system",
+        authorId: "",
+        kind: "system",
+        body: `${a.name} could not start. Trying again.`,
+        meta: { agentId: a.id, reason: "start_retry" },
+      });
+      try {
+        return await attempt();
+      } catch (secondErr) {
+        if (this.stopping || this.rt.isShuttingDown) return null;
+        const secondMsg = (secondErr as Error).message;
+        if (this.conn) this.dropConnection(this.conn, this.proc, secondMsg);
+        clearTimeout(this.restartTimer);
+        this.restartTimer = undefined;
+        this.setState("crashed", secondMsg);
+        // Leave the delivery queued (the turn never ran) so it retries once the engine is healthy again.
+        this.svc.setDeliveryState(d.id, "queued", secondMsg);
+        this.svc.insertMessage({
+          chatId: d.chatId,
+          authorType: "system",
+          authorId: "",
+          kind: "error",
+          body: `${a.name} is not answering. An admin can restart it in Agents.`,
+          meta: { agentId: a.id, reason: "start_failed" },
+        });
+        return null;
+      }
+    }
   }
 
   // ---------------------------------------------------------------- the work loop
@@ -491,7 +633,8 @@ export class AgentWorker {
           if (this.stopping || this.rt.isShuttingDown) break;
           const next = this.svc.queued(this.agentId)[0];
           if (!next) break;
-          await this.runDelivery(next);
+          const outcome = await this.runDelivery(next);
+          if (outcome === "unhealthy") break;
         }
       } finally {
         this.running = false;
@@ -511,14 +654,14 @@ export class AgentWorker {
     this.idleTimer?.unref?.();
   }
 
-  private async runDelivery(d: Delivery): Promise<void> {
-    if (this.stopping || this.rt.isShuttingDown) return;
+  private async runDelivery(d: Delivery): Promise<"done" | "unhealthy"> {
+    if (this.stopping || this.rt.isShuttingDown) return "done";
     let a: Agent;
     try {
       a = this.agent();
     } catch {
       if (!this.stopping && !this.rt.isShuttingDown) this.svc.setDeliveryState(d.id, "failed", "agent missing or archived");
-      return;
+      return "done";
     }
     if (this.svc.overBudget(a.id)) {
       this.svc.setDeliveryState(d.id, "failed", "budget reached");
@@ -531,42 +674,12 @@ export class AgentWorker {
         meta: { reason: "budget", agentId: a.id },
       });
       this.setState("budget", "spending limit reached");
-      return;
+      return "done";
     }
-    try {
-      await this.ensureStarted();
-    } catch (e) {
-      if (this.stopping || this.rt.isShuttingDown) return;
-      this.svc.setDeliveryState(d.id, "failed", (e as Error).message);
-      this.svc.insertMessage({
-        chatId: d.chatId,
-        authorType: "system",
-        authorId: "",
-        kind: "error",
-        body: `${a.name} could not start: ${(e as Error).message}`,
-        meta: { agentId: a.id },
-      });
-      return;
-    }
-    if (this.stopping || this.rt.isShuttingDown || !this.conn) return;
-    const conn = this.conn;
-    let session: SessionInfo;
-    try {
-      session = await this.sessionFor(d.chatId, d);
-    } catch (e) {
-      if (this.stopping || this.rt.isShuttingDown) return;
-      this.svc.setDeliveryState(d.id, "failed", (e as Error).message);
-      this.svc.insertMessage({
-        chatId: d.chatId,
-        authorType: "system",
-        authorId: "",
-        kind: "error",
-        body: `${a.name} could not open a session: ${(e as Error).message}`,
-        meta: { agentId: a.id },
-      });
-      return;
-    }
-    if (this.stopping || this.rt.isShuttingDown) return;
+    const prepared = await this.prepareSession(d, a);
+    if (!prepared) return "unhealthy";
+    const { conn, session } = prepared;
+    if (this.stopping || this.rt.isShuttingDown) return "done";
     this.svc.setDeliveryState(d.id, "injected");
     this.currentRequester = { type: d.fromType, id: d.fromId };
     this.activeSession = session.sessionId;
@@ -589,7 +702,7 @@ export class AgentWorker {
         }, this.rt.opts.turnTimeoutMs);
       });
       let r = await Promise.race([turn, timeout]);
-      if (this.stopping || this.rt.isShuttingDown) return;
+      if (this.stopping || this.rt.isShuttingDown) return "done";
       let reply = (this.replyBuf.get(session.sessionId) ?? "").trim();
       let textCall = false;
       // A tool call written out as text: nothing ran. Ask once more in the same session.
@@ -597,7 +710,7 @@ export class AgentWorker {
         this.log({ kind: "lifecycle", text: "the reply was a tool call written as text; asked again" }, d.chatId);
         this.replyBuf.set(session.sessionId, "");
         r = await Promise.race([conn.prompt(session.sessionId, TOOL_CALL_REMINDER), timeout]);
-        if (this.stopping || this.rt.isShuttingDown) return;
+        if (this.stopping || this.rt.isShuttingDown) return "done";
         reply = (this.replyBuf.get(session.sessionId) ?? "").trim();
         textCall = looksLikeTextToolCall(reply);
       }
@@ -628,7 +741,7 @@ export class AgentWorker {
       }
       this.svc.db.prepare("UPDATE agent_sessions SET updated_at = ? WHERE agent_id = ? AND scope = ?").run(now(), a.id, d.chatId);
     } catch (e) {
-      if (this.stopping || this.rt.isShuttingDown) return;
+      if (this.stopping || this.rt.isShuttingDown) return "done";
       const msg = (e as Error).message;
       this.svc.setDeliveryState(d.id, "failed", msg);
       // Never retry a whole turn automatically: it may have had side effects.
@@ -651,6 +764,7 @@ export class AgentWorker {
       }
       this.activeChat = undefined;
     }
+    return "done";
   }
 
   /** Copy files attached to the delivered message into the agent's home/inbox, capped per delivery. */

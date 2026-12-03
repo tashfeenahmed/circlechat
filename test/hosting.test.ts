@@ -232,6 +232,7 @@ test("cli: backup, export and set-password-hash work on a live data folder", asy
 
 import { setHosting, signSsoToken } from "../server/src/hosting.ts";
 import { fakeServer } from "./helpers.ts";
+import { EMPTY_HOSTING_NOTICES, formatHostingDate, parseHostingNotices, paymentFailedText } from "../web/src/hostingNotices.ts";
 
 const SECRET = "instance-secret-0123456789abcdef";
 const sso = (h: any, p: Record<string, unknown>, secret = SECRET) => fetch(`${h.url}/sso?token=${encodeURIComponent(signSsoToken(secret, { i: "inst_1", e: "tash@lumen.test", x: Date.now() + 60_000, ...p } as any))}`, { redirect: "manual" });
@@ -344,6 +345,92 @@ test("hosted credits: CircleChat models is built in (can't be edited or removed)
     await m.post("/api/login", { email: "w@lumen.test", password: "member password" });
     assert.equal((await m.get("/api/hosting/credits")).status, 403, "members can't see or buy credits");
     assert.equal((await m.post("/api/hosting/credits/topup", { pack: 10 })).status, 403);
+  } finally {
+    await h.close();
+    await cp.close();
+  }
+});
+
+test("hosting notices: parser handles old control planes and new payment/resize fields", () => {
+  assert.deepEqual(parseHostingNotices({ workspace: "Lumen", plan: "hosted", status: "active" }), EMPTY_HOSTING_NOTICES);
+  assert.deepEqual(parseHostingNotices(null), EMPTY_HOSTING_NOTICES);
+
+  const pf = parseHostingNotices({ payment_failed_until: "2026-12-10T23:59:59Z" });
+  assert.equal(pf.paymentFailedDate, "10 Dec 2026");
+  assert.equal(paymentFailedText(pf.paymentFailedDate!), "Payment failed. Update your card by 10 Dec 2026.");
+  assert.equal(pf.resizeRunning, false);
+
+  assert.equal(formatHostingDate(""), null);
+  assert.equal(formatHostingDate("not-a-date"), null);
+  assert.equal(parseHostingNotices({ payment_failed_until: "bad" }).paymentFailedDate, null);
+
+  assert.equal(parseHostingNotices({ resize_running: true }).resizeRunning, true);
+  assert.equal(parseHostingNotices({ resize_running: false }).resizeRunning, false);
+  assert.equal(parseHostingNotices({ resize_running: "true" }).resizeRunning, false);
+
+  const both = parseHostingNotices({ payment_failed_until: "2026-12-14", resize_running: true });
+  assert.equal(both.paymentFailedDate, "14 Dec 2026");
+  assert.equal(both.resizeRunning, true);
+});
+
+test("hosted proxy: passes through payment_failed_until, resize_running, and 409 from plan route (admin only)", async () => {
+  let state: Record<string, unknown> = {
+    workspace: "Lumen",
+    url: "https://lumen.circlechat.co",
+    status: "active",
+    plan: "hosted",
+    planLabel: "Hosted",
+    monthly: 29,
+    plans: [
+      { id: "hosted", label: "Hosted", monthly: 29, maxAgents: 4, vcpu: 2, memoryGb: 4 },
+      { id: "plus", label: "Hosted Plus", monthly: 79, maxAgents: 10, vcpu: 4, memoryGb: 8 },
+    ],
+    trialEndsAt: null,
+    region: "Frankfurt",
+    customDomain: null,
+    lastBackupAt: null,
+    backups: [],
+    gateway: false,
+    local: false,
+    busy: null,
+  };
+  let planStatus = 200;
+  const cp = await fakeServer((req) => {
+    if (req.headers.authorization !== `Bearer ${SECRET}`) return { status: 401, body: { error: "unauthorized" } };
+    if (req.url === "/api/hosted/inst_1/" && req.method === "GET") return { body: state };
+    if (req.url === "/api/hosted/inst_1/plan" && req.method === "POST") {
+      return planStatus === 409 ? { status: 409, body: { error: "resize already running" } } : { body: { ok: true } };
+    }
+    return { status: 404, body: { error: "not found" } };
+  });
+  const h = await startApp();
+  try {
+    const owner = await setupOwner(h);
+    setHosting(h.app, { consoleUrl: cp.url, instanceId: "inst_1", secret: SECRET });
+    await owner.post("/api/users", { email: "m@lumen.test", name: "Mo", role: "member", password: "member password" });
+    const member = new Client(h.url);
+    await member.post("/api/login", { email: "m@lumen.test", password: "member password" });
+
+    const oldRes = await owner.get("/api/hosting/");
+    assert.equal(oldRes.status, 200);
+    assert.equal(oldRes.json.payment_failed_until, undefined);
+    assert.equal(oldRes.json.resize_running, undefined);
+
+    state = { ...state, payment_failed_until: "2026-12-10T23:59:59Z", resize_running: true };
+    const newRes = await owner.get("/api/hosting/");
+    assert.equal(newRes.status, 200);
+    assert.equal(newRes.json.payment_failed_until, "2026-12-10T23:59:59Z");
+    assert.equal(newRes.json.resize_running, true);
+
+    planStatus = 409;
+    const conflict = await owner.post("/api/hosting/plan", { plan: "plus" });
+    assert.equal(conflict.status, 409);
+    assert.equal((await owner.get("/api/me")).status, 200);
+
+    const callsBefore = cp.calls.length;
+    assert.equal((await member.get("/api/hosting/")).status, 403);
+    assert.equal((await member.post("/api/hosting/plan", { plan: "plus" })).status, 403);
+    assert.equal(cp.calls.length, callsBefore);
   } finally {
     await h.close();
     await cp.close();

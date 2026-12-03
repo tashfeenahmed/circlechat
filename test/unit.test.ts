@@ -449,15 +449,21 @@ test("a tool call written as text is spotted; example code for a person is not",
   assert.ok(!t(""));
 });
 
-test("head script: off by default, injected only when the operator sets one", async () => {
+test("head script: off by default, injected first in head without defer or async when set", async () => {
   const { loadHeadScript, withHeadScript } = await import("../server/src/server.ts");
   assert.equal(loadHeadScript(undefined), null);
   assert.equal(loadHeadScript(join(tmpdir(), "no-such-head-script.js")), null);
   const dir = mkdtempSync(join(tmpdir(), "cc-head-"));
   writeFileSync(join(dir, "head.js"), "window.x = 1;");
   assert.equal(String(loadHeadScript(join(dir, "head.js"))), "window.x = 1;");
-  const html = String(withHeadScript(Buffer.from("<html><head><title>t</title></head><body></body></html>")));
-  assert.match(html, /<script defer src="\/head\.js"><\/script>\n<\/head>/);
+  const html = String(
+    withHeadScript(
+      Buffer.from('<html><head><meta charset="utf-8"><script type="module" src="/assets/app.js"></script></head><body></body></html>'),
+    ),
+  );
+  assert.match(html, /<head>\n<script src="\/head\.js"><\/script><meta charset="utf-8">/);
+  assert.doesNotMatch(html, /<script[^>]*\/head\.js[^>]*\b(defer|async)\b/i);
+  assert.ok(html.indexOf('<script src="/head.js"></script>') < html.indexOf('<script type="module"'));
 });
 
 test("the open-source app ships no telemetry", async () => {

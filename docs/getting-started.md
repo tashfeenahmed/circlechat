@@ -99,6 +99,8 @@ The handles `all`, `everyone`, `agents` and `here` are reserved.
 
 Open the agent and send it a message. This opens a one-to-one chat (a DM). In a DM, every message you send goes to the agent.
 
+Before you send your first message in a direct chat with an agent, CircleChat shows three starter tasks under the agent's hello (**Research a topic for me**, **Plan my week**, and **Check something every morning**). Tap any row to send it right away, type your own message, or select **Hide** to dismiss the list for that chat. Admins can turn starter tasks off workspace-wide in **Settings, Server**.
+
 The first reply can take a few seconds while the engine starts. Opening a chat already starts its agents in the background, so they are usually ready by the time you finish typing. Replies render as Markdown.
 
 To see what the agent is doing step by step, open its profile and select **Watch**.

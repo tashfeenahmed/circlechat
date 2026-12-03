@@ -2,7 +2,8 @@
 // Settings: server (and, for the owner, data export and delete), engines, models and keys (with spend), Chat apps (Telegram and Slack),
 // and the integrations: apps, MCP servers, triggers and the tool log.
 import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from "react";
-import { api, type AlwaysAskRule, type ApiKey, type BrowserImageStatus, type CatalogStatus, type MailSettings, type OAuthProviderConfig, type OAuthProviderId, type PushDevice } from "../api.ts";
+import { ApiError, api, type AlwaysAskRule, type ApiKey, type BrowserImageStatus, type CatalogStatus, type MailSettings, type OAuthProviderConfig, type OAuthProviderId, type PushDevice } from "../api.ts";
+import { RESIZE_CONFLICT_TEXT, RESIZE_RUNNING_TEXT, parseHostingNotices, paymentFailedText } from "../hostingNotices.ts";
 import { useBus, useStore } from "../store.tsx";
 import { triggerInstall, usePwaInstall } from "../pwa.ts";
 import { AgentAv, COLOURS, EngIcon, Empty, GoogleMark, Icon, MicrosoftMark, Modal, Seg, Toggle, UserAv, ago, dollars, formatCallPrice, formatEur } from "../ui/ui.tsx";
@@ -91,7 +92,7 @@ export function SettingsScreen({ section, id }: { section: string; id?: string }
 
 // ---------------------------------------------------------------- server
 function Server() {
-  const { workspace, setWorkspace, version, me, isAdmin, fail, toast, hosted, clearAllDrafts, browserPrefs, updateBrowserPrefs } = useStore();
+  const { workspace, setWorkspace, version, me, isAdmin, fail, toast, hosted, clearAllDrafts, browserPrefs, updateBrowserPrefs, startersEnabled, setStartersEnabled } = useStore();
   const [name, setName] = useState(workspace);
   const [publicPages, setPublicPages] = useState(true);
   const [perm, setPerm] = useState(typeof Notification === "undefined" ? "unsupported" : Notification.permission);
@@ -121,6 +122,7 @@ function Server() {
       .get("/api/settings")
       .then((s) => {
         if (typeof s.publicPagesEnabled === "boolean") setPublicPages(s.publicPagesEnabled);
+        if (typeof s.startersEnabled === "boolean") setStartersEnabled(s.startersEnabled);
         const idle = String(s.browserIdleMin ?? 10);
         const max = String(s.browserMax ?? 2);
         setBr({
@@ -145,6 +147,16 @@ function Server() {
       toast(next ? "Public share links allowed" : "Public share links turned off");
     } catch (e) {
       setPublicPages(!next);
+      fail(e);
+    }
+  };
+  const toggleStarters = async (next: boolean) => {
+    setStartersEnabled(next);
+    try {
+      await api.put("/api/settings", { startersEnabled: next });
+      toast(next ? "Starter tasks turned on" : "Starter tasks turned off");
+    } catch (e) {
+      setStartersEnabled(!next);
       fail(e);
     }
   };
@@ -248,6 +260,13 @@ function Server() {
             <div className="small muted">Let people share read-only page links outside this workspace. Turning this off disables existing links.</div>
           </div>
           <Toggle on={publicPages} disabled={!isAdmin} label="Allow public share links" onChange={togglePublicPages} />
+        </div>
+        <div className="it">
+          <div className="grow">
+            Show starter tasks in new chats
+            <div className="small muted">Offer quick tasks under an agent's first message before someone writes.</div>
+          </div>
+          <Toggle on={startersEnabled} disabled={!isAdmin} label="Show starter tasks in new chats" onChange={toggleStarters} />
         </div>
       </div>
       {br.loaded && (
@@ -1903,22 +1922,37 @@ interface HostingInfo {
   gateway: boolean;
   local: boolean;
   busy: string | null;
+  payment_failed_until?: string | null;
+  resize_running?: boolean;
 }
 
 function Hosting() {
-  const { fail, toast, workspace, go } = useStore();
+  const { fail, toast, workspace, go, syncHostingState } = useStore();
   const [h, setH] = useState<HostingInfo | null>(null);
   const [busy, setBusy] = useState("");
+  const busyRef = useRef(false);
+  const [planConflict, setPlanConflict] = useState("");
   const [domain, setDomain] = useState("");
-  const [gw, setGw] = useState<{ email: string; password: string } | null>(null);
   const [del, setDel] = useState(false);
   const [confirm, setConfirm] = useState("");
   const [gone, setGone] = useState(false);
-  const load = useCallback(() => api.get<HostingInfo>("/api/hosting/").then(setH).catch(fail), [fail]);
+  const load = useCallback(
+    () =>
+      api
+        .get<HostingInfo>("/api/hosting/")
+        .then((info) => {
+          setH(info);
+          syncHostingState(info);
+        })
+        .catch(fail),
+    [fail, syncHostingState],
+  );
   useEffect(() => {
     load();
   }, [load]);
   const act = async (path: string, ok: string, body: unknown = {}) => {
+    if (busyRef.current) return undefined;
+    busyRef.current = true;
     setBusy(path);
     try {
       const r = await api.post<any>(`/api/hosting/${path}`, body);
@@ -1928,6 +1962,33 @@ function Hosting() {
     } catch (e) {
       fail(e);
     } finally {
+      busyRef.current = false;
+      setBusy("");
+    }
+  };
+  const openBilling = async () => {
+    const r = await act("portal", "Opening billing");
+    if (r?.url) window.open(r.url, "_blank", "noopener");
+  };
+  const upgradePlan = async (p: HostingInfo["plans"][number]) => {
+    if (busyRef.current) return;
+    busyRef.current = true;
+    setBusy("plan");
+    setPlanConflict("");
+    try {
+      await api.post<any>("/api/hosting/plan", { plan: p.id });
+      toast(`Moving to ${p.label}`);
+      await load();
+    } catch (e) {
+      if (e instanceof ApiError && e.status === 409) {
+        setPlanConflict(RESIZE_CONFLICT_TEXT);
+        toast(RESIZE_CONFLICT_TEXT, true);
+        void load();
+      } else {
+        fail(e);
+      }
+    } finally {
+      busyRef.current = false;
       setBusy("");
     }
   };
@@ -1945,13 +2006,46 @@ function Hosting() {
   const day = (s: string | null) => (s ? toDate(s).toLocaleDateString("en-GB", { day: "numeric", month: "short", year: "numeric" }) : "never");
   const when = (s: string | null) =>
     s ? toDate(s).toLocaleString("en-GB", { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" }) : "never";
-  const bigger = h.plans.filter((p) => p.monthly > h.monthly);
+  const bigger = (h.plans ?? []).filter((p) => p.monthly > h.monthly);
+  const notices = parseHostingNotices(h);
   return (
     <div className="page">
       <h2 className="h2">Hosting</h2>
       <p className="muted" style={{ marginTop: 4 }}>
         {h.workspace} runs on its own server {h.local ? "on this computer (local mode)" : `in ${h.region}`}. Run by CircleChat Cloud.
       </p>
+
+      {(notices.paymentFailedDate || notices.resizeRunning || planConflict) && (
+        <div className="hosting-notices">
+          {notices.paymentFailedDate && (
+            <div className="hosting-notice warn" role="alert">
+              <span className="hosting-notice-ic" aria-hidden="true">
+                <Icon n="alert" size="sm" />
+              </span>
+              <span className="grow">{paymentFailedText(notices.paymentFailedDate)}</span>
+              <button type="button" className="btn sm" disabled={!!busy} onClick={openBilling}>
+                Payment and invoices
+              </button>
+            </div>
+          )}
+          {notices.resizeRunning && (
+            <div className="hosting-notice info" role="status">
+              <span className="hosting-notice-ic" aria-hidden="true">
+                <Icon n="refresh" size="sm" />
+              </span>
+              <span className="grow">{RESIZE_RUNNING_TEXT}</span>
+            </div>
+          )}
+          {planConflict && (
+            <div className="hosting-notice info" role="alert">
+              <span className="hosting-notice-ic" aria-hidden="true">
+                <Icon n="alert" size="sm" />
+              </span>
+              <span className="grow">{planConflict}</span>
+            </div>
+          )}
+        </div>
+      )}
 
       <div className="sect">Plan and billing</div>
       <div className="group">
@@ -1961,7 +2055,7 @@ function Hosting() {
             {h.planLabel}, €{h.monthly} a month
             <div className="small muted">{h.trialEndsAt ? `Free trial until ${day(h.trialEndsAt)}` : "Billed monthly"}</div>
           </div>
-          <button className="btn sm" disabled={!!busy} onClick={async () => { const r = await act("portal", "Opening billing"); if (r?.url) window.open(r.url, "_blank", "noopener"); }}>
+          <button type="button" className="btn sm" disabled={!!busy} onClick={openBilling}>
             Payment and invoices
           </button>
         </div>
@@ -1972,7 +2066,9 @@ function Hosting() {
               Move to {p.label}, €{p.monthly} a month
               <div className="small muted">Up to {p.maxAgents} agents, {p.vcpu} vCPU, {p.memoryGb} GB. The server restarts once.</div>
             </div>
-            <button className="btn sm" disabled={!!busy || h.status !== "active"} onClick={() => act("plan", `Moving to ${p.label}`, { plan: p.id })}>Upgrade</button>
+            <button type="button" className="btn sm" disabled={!!busy || h.status !== "active" || notices.resizeRunning} onClick={() => upgradePlan(p)}>
+              Upgrade
+            </button>
           </div>
         ))}
         {!bigger.length && <div className="it"><span className="grow small muted">You're on the biggest plan. To move to a smaller one, write to support@circlechat.co.</span></div>}

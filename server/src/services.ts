@@ -392,6 +392,21 @@ export class Services {
   unpinChat(cid: string, uid: string): void {
     this.db.prepare("DELETE FROM chat_pins WHERE chat_id = ? AND user_id = ?").run(cid, uid);
   }
+  startersEnabled(): boolean {
+    return getSetting(this.db, "starters_enabled") !== "0";
+  }
+  startersHidden(cid: string, uid: string): boolean {
+    return !!this.db.prepare("SELECT 1 FROM chat_starters_hidden WHERE chat_id = ? AND user_id = ?").get(cid, uid);
+  }
+  hideStarters(cid: string, uid: string): void {
+    this.db.prepare("INSERT OR IGNORE INTO chat_starters_hidden(chat_id, user_id, ts) VALUES(?,?,?)").run(cid, uid, now());
+  }
+  userHasSentInChat(cid: string, uid: string): boolean {
+    return !!this.db.prepare("SELECT 1 FROM messages WHERE chat_id = ? AND author_type = 'user' AND author_id = ? LIMIT 1").get(cid, uid);
+  }
+  userHasSentAnywhere(uid: string): boolean {
+    return !!this.db.prepare("SELECT 1 FROM messages WHERE author_type = 'user' AND author_id = ? LIMIT 1").get(uid);
+  }
 
   // ---------------------------------------------------------------- messages
   messages(cid: string, before?: number, limit = 100): Message[] {

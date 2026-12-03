@@ -5,6 +5,7 @@ import type { ChildProcessWithoutNullStreams } from "node:child_process";
 import { EventEmitter } from "node:events";
 
 export const ACP_PROTOCOL_VERSION = 1;
+export const DEFAULT_SESSION_OPEN_TIMEOUT_MS = 45_000;
 
 export interface PermissionOption {
   optionId: string;
@@ -167,11 +168,13 @@ export class AcpConnection extends EventEmitter {
     const id = this.nextId++;
     return new Promise<T>((resolve, reject) => {
       const p: Pending = { resolve, reject, method };
-      if (timeoutMs > 0)
+      if (timeoutMs > 0) {
         p.timer = setTimeout(() => {
           this.pending.delete(id);
           reject(new AcpError(`${method} timed out after ${timeoutMs} ms`));
         }, timeoutMs);
+        p.timer.unref?.();
+      }
       this.pending.set(id, p);
       this.write({ jsonrpc: "2.0", id, method, params });
     });
@@ -181,7 +184,7 @@ export class AcpConnection extends EventEmitter {
     this.write({ jsonrpc: "2.0", method, params });
   }
 
-  async initialize(): Promise<void> {
+  async initialize(timeoutMs = DEFAULT_SESSION_OPEN_TIMEOUT_MS): Promise<void> {
     const r = await this.request(
       "initialize",
       {
@@ -189,23 +192,26 @@ export class AcpConnection extends EventEmitter {
         clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false },
         clientInfo: { name: "circlechat", version: "2.2.0" },
       },
-      120_000,
+      timeoutMs,
     );
     this.agentCapabilities = r?.agentCapabilities ?? {};
     this.agentInfo = r?.agentInfo ?? {};
   }
 
-  async newSession(cwd: string, mcpServers: unknown[]): Promise<string> {
-    const r = await this.request("session/new", { cwd, mcpServers }, 120_000);
+  async newSession(cwd: string, mcpServers: unknown[], timeoutMs = DEFAULT_SESSION_OPEN_TIMEOUT_MS): Promise<string> {
+    const r = await this.request("session/new", { cwd, mcpServers }, timeoutMs);
+    if (!r || typeof r.sessionId !== "string" || !r.sessionId) throw new AcpError("session/new returned no sessionId");
     return r.sessionId;
   }
 
-  async loadSession(sessionId: string, cwd: string, mcpServers: unknown[]): Promise<boolean> {
+  async loadSession(sessionId: string, cwd: string, mcpServers: unknown[], timeoutMs = DEFAULT_SESSION_OPEN_TIMEOUT_MS): Promise<boolean> {
     if (!this.agentCapabilities?.loadSession) return false;
     try {
-      await this.request("session/load", { sessionId, cwd, mcpServers }, 120_000);
+      await this.request("session/load", { sessionId, cwd, mcpServers }, timeoutMs);
       return true;
-    } catch {
+    } catch (e) {
+      // Transport/process failure or timeout means the connection itself is wedged or dead: propagate so it is reset.
+      if (this.closed || (e instanceof AcpError && /timed out|connection closed|exited|process error/i.test(e.message))) throw e;
       return false;
     }
   }

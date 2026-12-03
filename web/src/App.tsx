@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Sign-in gate, app shell (icon rail) and routes.
-import { useCallback, useEffect, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import { api, type User } from "./api.ts";
 import { clearUserDrafts } from "./drafts.ts";
+import { RESIZE_RUNNING_TEXT, paymentFailedText } from "./hostingNotices.ts";
 import { StoreProvider, useStore, usePath, usePhone } from "./store.tsx";
 import { Icon, UserAv } from "./ui/ui.tsx";
 import { Sprite } from "./ui/Sprite.tsx";
@@ -212,11 +213,29 @@ function Routes() {
 }
 
 function Shell({ rail, back, children }: { rail: string; back: string | null; children: ReactNode }) {
-  const { go, path, pending, chats, me } = useStore();
+  const { go, path, pending, chats, me, hosted, isAdmin, hostingNotices, fail, toast } = useStore();
   const phone = usePhone();
   const lowCredits = useLowCredits();
   const [noteHidden, setNoteHidden] = useState(false);
   const [moreOpen, setMoreOpen] = useState(false);
+  const [billingBusy, setBillingBusy] = useState(false);
+  const billingBusyRef = useRef(false);
+  const openBilling = async () => {
+    if (billingBusyRef.current) return;
+    billingBusyRef.current = true;
+    setBillingBusy(true);
+    try {
+      const r = await api.post<{ url?: string }>("/api/hosting/portal", {});
+      toast("Opening billing");
+      if (r?.url) window.open(r.url, "_blank", "noopener");
+    } catch (e) {
+      fail(e);
+    } finally {
+      billingBusyRef.current = false;
+      setBillingBusy(false);
+    }
+  };
+  const showHostingBar = hosted && isAdmin && (!!hostingNotices.paymentFailedDate || hostingNotices.resizeRunning);
   const unread = chats.filter((c) => c.unread && (c.markedUnread || c.members.some((m) => m.type === "user" && m.id === me.id))).length;
   useEffect(() => {
     const k = (e: KeyboardEvent) => {
@@ -251,7 +270,31 @@ function Shell({ rail, back, children }: { rail: string; back: string | null; ch
   );
   const moreActive = rail === "pages" || rail === "files" || rail === "memory" || rail === "people";
   return (
-    <div className={"app-root" + (back ? " has-detail" : "")}>
+    <div className="app-viewport">
+      {showHostingBar && (
+        <div className="hosting-bars">
+          {hostingNotices.paymentFailedDate && (
+            <div className="hosting-bar warn" role="alert">
+              <span className="hosting-bar-msg">
+                <Icon n="alert" size="sm" />
+                <span>{paymentFailedText(hostingNotices.paymentFailedDate)}</span>
+              </span>
+              <button type="button" className="btn xs hosting-bar-btn" disabled={billingBusy} onClick={openBilling}>
+                Payment and invoices
+              </button>
+            </div>
+          )}
+          {hostingNotices.resizeRunning && (
+            <div className="hosting-bar info" role="status">
+              <span className="hosting-bar-msg">
+                <Icon n="refresh" size="sm" />
+                <span>{RESIZE_RUNNING_TEXT}</span>
+              </span>
+            </div>
+          )}
+        </div>
+      )}
+      <div className={"app-root" + (back ? " has-detail" : "")}>
       <RailFrame>
         <span className="logo-mark" style={{ cursor: "pointer" }} onClick={() => go("/chats")} />
         {item("chats", "chat", "Chats", "/chats", unread)}
@@ -328,6 +371,7 @@ function Shell({ rail, back, children }: { rail: string; back: string | null; ch
         </div>
       )}
       <BrowserPip />
+      </div>
     </div>
   );
 }

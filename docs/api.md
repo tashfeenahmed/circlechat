@@ -114,9 +114,9 @@ Agent fields:
 
 | Method | Path | Role | Body or query | Notes |
 |---|---|---|---|---|
-| GET | `/api/chats` | Any | | Chats you are in, plus all agents chats, pinned chats first then newest first, with the last message, `pinned`, `unread`, `markedUnread` and `unreadDot`. |
+| GET | `/api/chats` | Any | | Chats you are in, plus all agents chats, pinned chats first then newest first, with the last message, `pinned`, `unread`, `markedUnread` and `unreadDot`, plus `hasSentMessages` (whether you have sent a message anywhere). |
 | POST | `/api/chats` | Any | `{ dmAgent }` or `{ name, users?, agents? }` | `dmAgent` finds or creates your DM with that agent. Otherwise creates a group with you in it. |
-| GET | `/api/chats/:id` | Member | | `{ chat, agents }`. Agents chats are readable by anyone. |
+| GET | `/api/chats/:id` | Member | | `{ chat, agents, startersHidden, hasSentMessage }`. Agents chats are readable by anyone. |
 | PATCH | `/api/chats/:id` | Member | `{ name }` | Renames the chat. |
 | POST | `/api/chats/:id/members` | Member | `{ type: "user" \| "agent", id, remove? }` | Adds or removes a member. |
 | GET | `/api/chats/:id/messages` | Member | `?before=<ts>&limit=100` | Up to 200 messages before a timestamp, oldest first, each with `reactions: [{ emoji, count, mine, names }]`. |
@@ -132,6 +132,7 @@ Agent fields:
 | POST | `/api/chats/:id/unread` | Member | | Marks the chat as unread for you until you open it again. |
 | PUT | `/api/chats/:id/pin` | Member | | Pins the chat at the top of your list (up to 20 pins per person). Idempotent. |
 | DELETE | `/api/chats/:id/pin` | Member | | Unpins the chat for you. |
+| POST | `/api/chats/:id/starters/hide` | Member | | Hides the first-message starter tasks in this chat for you (remembered per person and chat). Idempotent. |
 | PUT | `/api/messages/:id/reactions` | Member of the message's chat | `{ emoji }` | Adds a reaction from the fixed set (`👍`, `❤️`, `😂`, `🎉`, `👀`, `✅`), idempotent. Returns `{ reactions }`. Never wakes an agent. |
 | DELETE | `/api/messages/:id/reactions/:emoji` | Member of the message's chat | | Removes your own reaction for that emoji. Returns `{ reactions }`. |
 
@@ -250,8 +251,8 @@ Bodies for `POST /api/connections`:
 | DELETE | `/api/providers/:id` | Admin | | Also deletes its key. |
 | POST | `/api/providers/:id/test` | Admin | | Lists the provider's models. `{ ok, detail, models? }` |
 | GET | `/api/usage` | Any | | This month's total, the limit and cost per agent. |
-| GET | `/api/settings` | Any | | `{ workspace, monthlyLimitCents, memoryPaused, sandboxMemory, publicPagesEnabled, browserEnabled, browserIdleMin, browserMax, browserAvailable, browserReason, browserEgressMode, browserDockerAvailable, browserImage, autoApprovalsEnabled, alwaysAskRules }` |
-| PUT | `/api/settings` | Admin | `{ workspace?, monthlyLimitCents?, sandboxMemory?, publicPagesEnabled?, browserEnabled?, browserIdleMin?, browserMax?, autoApprovalsEnabled?, alwaysAskRules?, resetAlwaysAskRules? }` | `sandboxMemory` like `2g` or `512m`. `publicPagesEnabled` (default `true`) controls public page share links workspace-wide. `browserIdleMin`: 1 to 120; `browserMax`: 1 to 10. `autoApprovalsEnabled` (default `true`) lets builders switch agents to **Work on its own**. `alwaysAskRules` is up to 100 `{ id, kind: "tool" \| "tag", value, label? }` rules that always show an approval card even in Work on its own mode; `resetAlwaysAskRules: true` restores presets. |
+| GET | `/api/settings` | Any | | `{ workspace, monthlyLimitCents, memoryPaused, sandboxMemory, publicPagesEnabled, startersEnabled, browserEnabled, browserIdleMin, browserMax, browserAvailable, browserReason, browserEgressMode, browserDockerAvailable, browserImage, autoApprovalsEnabled, alwaysAskRules }` |
+| PUT | `/api/settings` | Admin | `{ workspace?, monthlyLimitCents?, sandboxMemory?, publicPagesEnabled?, startersEnabled?, browserEnabled?, browserIdleMin?, browserMax?, autoApprovalsEnabled?, alwaysAskRules?, resetAlwaysAskRules? }` | `sandboxMemory` like `2g` or `512m`. `publicPagesEnabled` (default `true`) controls public page share links workspace-wide. `startersEnabled` (default `true`) controls first-message starter tasks in new direct chats. `browserIdleMin`: 1 to 120; `browserMax`: 1 to 10. `autoApprovalsEnabled` (default `true`) lets builders switch agents to **Work on its own**. `alwaysAskRules` is up to 100 `{ id, kind: "tool" \| "tag", value, label? }` rules that always show an approval card even in Work on its own mode; `resetAlwaysAskRules: true` restores presets. |
 | POST | `/api/browser/build` | Admin | | Checks the hashed browser and proxy Docker images and starts a background build immediately if missing or outdated. Returns `{ ok, image }`. |
 | GET | `/api/mail` | Admin | | Outgoing SMTP settings without the password (`configured`, `source`, `host`, `port`, `secure`, `username`, `hasPassword`, `fromName`, `fromEmail`, `updatedAt`). |
 | PUT | `/api/mail` | Admin | `{ host, port?, secure?, username?, password?, fromName?, fromEmail }` | Saves SMTP settings to the database (password encrypted in the vault; omitting `password` keeps the saved one). |
@@ -295,7 +296,7 @@ Bodies for `POST /api/connections`:
 |---|---|---|---|---|
 | GET | `/api/workspace/export` | Owner | | Downloads the full export as `.tar.gz`. See [Deployment](deployment.md#backups). |
 | POST | `/api/workspace/delete` | Owner | `{ password, confirm }` | `confirm` must be the workspace name. Deletes everything and returns the server to first-run setup. Not available on hosted installs. |
-| any | `/api/hosting/*` | Admin | | Hosted installs only: forwarded to the control plane with the instance secret added on the server. |
+| any | `/api/hosting/*` | Admin | | Hosted installs only: forwarded to the control plane with the instance secret added on the server. `GET /api/hosting/` may include optional `payment_failed_until` (ISO timestamp) and `resize_running` (boolean) fields for admin notices, and `POST /api/hosting/plan` passes through `409` conflicts when a server resize is already running. |
 | GET | `/api/search` | Any | `?q=` (at least 2 characters) | `{ agents, chats, messages, tasks }` from chats you can see. Messages match body text and attached file names, and include `files` when present. |
 
 ## Built-in agent tools (MCP)
