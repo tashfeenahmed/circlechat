@@ -9,7 +9,7 @@ import { Bus } from "./bus.ts";
 import { Services } from "./services.ts";
 import { Gateway } from "./gateway.ts";
 import { AgentRuntime } from "./agents/runtime.ts";
-import { ENGINES, dockerfileFor, REPO_ROOT, type ModelProvider } from "./agents/engines.ts";
+import { ENGINES, dockerfileFor, REPO_ROOT, type EngineContext, type LaunchSpec, type ModelProvider } from "./agents/engines.ts";
 import { Triggers } from "./triggers.ts";
 import { PushService } from "./push.ts";
 import { SlackBridge } from "./bridges/slack.ts";
@@ -30,6 +30,9 @@ export interface AppConfig {
   masterKey: string; // base64url, 32 bytes
   idleSleepMs?: number;
   turnTimeoutMs?: number;
+  sessionOpenTimeoutMs?: number;
+  /** Test seam only: override engine launch command to simulate failing or wedged engines. */
+  engineLaunchOverride?: (engineId: string, ctx: EngineContext) => LaunchSpec | undefined;
   approvalTtlMs?: number;
   /** honour X-Forwarded-Proto/Host from a TLS reverse proxy (CIRCLECHAT_TRUST_PROXY=1) */
   trustProxy?: boolean;
@@ -128,6 +131,8 @@ export class App {
       dataDir: cfg.dataDir,
       idleSleepMs: cfg.idleSleepMs ?? 15 * 60_000,
       turnTimeoutMs: cfg.turnTimeoutMs ?? 20 * 60_000,
+      sessionOpenTimeoutMs: cfg.sessionOpenTimeoutMs,
+      engineLaunchOverride: cfg.engineLaunchOverride,
       providers: () => this.providers(true) as ModelProvider[],
       workspaceName: () => getSetting(this.db, "workspace_name") ?? "CircleChat",
     });

@@ -4,6 +4,7 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { api, type Agent, type Approval, type BusEvent, type Chat, type User } from "./api.ts";
 import { DraftWriter, clampDraft, loadUserDrafts } from "./drafts.ts";
+import { EMPTY_HOSTING_NOTICES, parseHostingNotices, type HostingNoticeState } from "./hostingNotices.ts";
 import { loadBrowserPrefs, saveBrowserPrefs, type BrowserPrefs } from "./ui/browserPrefs.ts";
 import { loadVoiceSettings, saveVoiceSettings, type VoiceSettings } from "./ui/voice.ts";
 
@@ -149,6 +150,11 @@ interface Store {
   setPipBrowser: (v: { agentId: string; chatId?: string } | null) => void;
   autoApprovalsEnabled: boolean;
   setAutoApprovalsEnabled: (v: boolean) => void;
+  startersEnabled: boolean;
+  setStartersEnabled: (v: boolean) => void;
+  hasSentMessages: boolean;
+  hostingNotices: HostingNoticeState;
+  syncHostingState: (raw: unknown) => void;
 }
 const Ctx = createContext<Store | null>(null);
 export const useStore = (): Store => {
@@ -189,11 +195,39 @@ export function StoreProvider(props: { me: User; workspace: string; version: str
   const [browserPrefs, setBrowserPrefs] = useState<BrowserPrefs>(() => loadBrowserPrefs(me.id, isPhone()));
   const [pipBrowser, setPipBrowser] = useState<{ agentId: string; chatId?: string } | null>(null);
   const [autoApprovalsEnabled, setAutoApprovalsEnabled] = useState(true);
+  const [startersEnabled, setStartersEnabled] = useState(true);
+  const [hasSentMessages, setHasSentMessages] = useState(true);
+  const [hostingNotices, setHostingNotices] = useState<HostingNoticeState>(EMPTY_HOSTING_NOTICES);
+  const syncHostingState = useCallback((raw: unknown) => {
+    setHostingNotices(parseHostingNotices(raw));
+  }, []);
+  const isAdmin = me.role === "owner" || me.role === "admin";
+  useEffect(() => {
+    if (!props.hosted || !isAdmin) {
+      setHostingNotices(EMPTY_HOSTING_NOTICES);
+      return;
+    }
+    let alive = true;
+    const poll = () =>
+      api
+        .get("/api/hosting/")
+        .then((r) => {
+          if (alive) setHostingNotices(parseHostingNotices(r));
+        })
+        .catch(() => {});
+    poll();
+    const t = window.setInterval(poll, hostingNotices.resizeRunning ? 20_000 : 5 * 60_000);
+    return () => {
+      alive = false;
+      clearInterval(t);
+    };
+  }, [props.hosted, isAdmin, hostingNotices.resizeRunning]);
   useEffect(() => {
     api
-      .get<{ autoApprovalsEnabled?: boolean }>("/api/settings")
+      .get<{ autoApprovalsEnabled?: boolean; startersEnabled?: boolean }>("/api/settings")
       .then((s) => {
         if (typeof s.autoApprovalsEnabled === "boolean") setAutoApprovalsEnabled(s.autoApprovalsEnabled);
+        if (typeof s.startersEnabled === "boolean") setStartersEnabled(s.startersEnabled);
       })
       .catch(() => {});
   }, []);
@@ -277,7 +311,11 @@ export function StoreProvider(props: { me: User; workspace: string; version: str
 
   const reloadAgents = useCallback(async () => setAgents((await api.get("/api/agents")).agents), []);
   const reloadUsers = useCallback(async () => setUsers((await api.get("/api/users")).users), []);
-  const reloadChats = useCallback(async () => setChats((await api.get("/api/chats")).chats), []);
+  const reloadChats = useCallback(async () => {
+    const r = await api.get<{ chats: Chat[]; hasSentMessages?: boolean }>("/api/chats");
+    setChats(r.chats);
+    if (typeof r.hasSentMessages === "boolean") setHasSentMessages(r.hasSentMessages);
+  }, []);
   const reloadPending = useCallback(async () => setPending((await api.get("/api/approvals?state=pending")).approvals), []);
   const reloadAll = useCallback(() => {
     Promise.all([reloadAgents(), reloadUsers(), reloadChats(), reloadPending()]).catch(fail);
@@ -328,6 +366,9 @@ export function StoreProvider(props: { me: User; workspace: string; version: str
       }
     }
     if (e.type === "message" || e.type === "chat") {
+      if (e.type === "message" && e.message.authorType === "user" && e.message.authorId === me.id) {
+        setHasSentMessages(true);
+      }
       clearTimeout(chatReload.current);
       chatReload.current = window.setTimeout(() => reloadChats().catch(() => {}), 250);
     }
@@ -372,7 +413,7 @@ export function StoreProvider(props: { me: User; workspace: string; version: str
       reloadPending,
       setWorkspace,
       upsertAgent: (a) => setAgents((list) => (list.some((x) => x.id === a.id) ? list.map((x) => (x.id === a.id ? a : x)) : [...list, a])),
-      isAdmin: me.role === "owner" || me.role === "admin",
+      isAdmin,
       hosted: !!props.hosted,
       isBuilder: me.role !== "member",
       openChatId,
@@ -390,8 +431,13 @@ export function StoreProvider(props: { me: User; workspace: string; version: str
       setPipBrowser,
       autoApprovalsEnabled,
       setAutoApprovalsEnabled,
+      startersEnabled,
+      setStartersEnabled,
+      hasSentMessages,
+      hostingNotices,
+      syncHostingState,
     }),
-    [me, workspace, props.version, props.hosted, agents, users, chats, pending, online, path, go, toast, fail, reloadAgents, reloadUsers, reloadChats, reloadPending, openChatId, drafts, typingDraftChatId, setDraft, clearDraft, clearAllDrafts, voiceSettings, updateVoiceSettings, browserPrefs, updateBrowserPrefs, pipBrowser, autoApprovalsEnabled],
+    [me, isAdmin, workspace, props.version, props.hosted, agents, users, chats, pending, online, path, go, toast, fail, reloadAgents, reloadUsers, reloadChats, reloadPending, openChatId, drafts, typingDraftChatId, setDraft, clearDraft, clearAllDrafts, voiceSettings, updateVoiceSettings, browserPrefs, updateBrowserPrefs, pipBrowser, autoApprovalsEnabled, startersEnabled, hasSentMessages, hostingNotices, syncHostingState],
   );
   return (
     <Ctx.Provider value={value}>

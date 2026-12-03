@@ -3851,3 +3851,266 @@ test("Agent browser image UI: Not built, Build now, Building progress on Browser
     await bh.close();
   }
 });
+
+test("first-message starter tasks: shown under hello, Hide persists, tap sends, Settings toggle, 360px phone layout and empty-state routing", async () => {
+  const { applySeed } = await import("../server/src/hosting.ts");
+  const { hashPassword } = await import("../server/src/crypto.ts");
+  const sh = await startApp();
+  const ctx = await browser.createBrowserContext();
+  try {
+    // Seed a brand-new workspace with one mock agent and a DM containing only the agent's hello
+    const seeded = applySeed(sh.app, {
+      workspace: "Lumen",
+      owner: { email: "maya@lumen.test", name: "Maya", passwordHash: hashPassword("correct horse battery") },
+      agents: [{ name: "Pip", handle: "pip", engine: "mock", sandbox: "local", roleTitle: "Research" }],
+      chat: "dm",
+    });
+    const mc = new Client(sh.url);
+    assert.equal((await mc.post("/api/login", { email: "maya@lumen.test", password: "correct horse battery" })).status, 200);
+    // Also create a newer people-only group chat so empty-state desktop routing must still lead to the agent DM
+    const peopleGroup = (await mc.post("/api/chats", { name: "Notes", agents: [] })).json.chat;
+    const wren = await mockAgent(mc, "wren");
+    const wrenDm = (await mc.post("/api/chats", { dmAgent: wren.id })).json.chat;
+
+    const p = await ctx.newPage();
+    await p.setViewport({ width: 1280, height: 860 });
+    await p.setCookie({ name: "cc_session", value: mc.cookie.split("=")[1], url: sh.url });
+
+    // 1. Opening / on desktop with no sent messages lands on the newest agent DM (not the people-only group)
+    await p.goto(`${sh.url}/`, { waitUntil: "networkidle0" });
+    await waitFor(() => p.url().includes(`/chats/${seeded.chatId}`) || p.url().includes(`/chats/${wrenDm.id}`), "auto-opened agent DM");
+    // Open Pip's DM (which has the agent hello)
+    await p.goto(`${sh.url}/chats/${seeded.chatId}`, { waitUntil: "networkidle0" });
+    await waitText(p, /I'm Pip, your first agent[\s\S]*Try one of these[\s\S]*Research a topic for me[\s\S]*Plan my week[\s\S]*Check something every morning/, "hello + 3 starters");
+    const rowCount = await p.$$eval(".starter-row", (els) => els.length);
+    assert.equal(rowCount, 3, "three starter rows");
+
+    // 2. Phone layout at 360px wide: stacked rows, >= 44px touch targets, zero horizontal overflow
+    await p.setViewport({ width: 360, height: 800, isMobile: true, hasTouch: true });
+    await new Promise((r) => setTimeout(r, 150));
+    const phoneMetrics = await p.evaluate(() => {
+      const rows = [...document.querySelectorAll<HTMLElement>(".starter-row")];
+      const hide = document.querySelector<HTMLElement>(".starters-hide");
+      const rects = rows.map((r) => r.getBoundingClientRect());
+      const stacked = rects.length === 3 && rects[1].top >= rects[0].bottom - 1 && rects[2].top >= rects[1].bottom - 1;
+      const minRowH = Math.min(...rects.map((r) => r.height));
+      const hideH = hide ? hide.getBoundingClientRect().height : 0;
+      const overflow = document.documentElement.scrollWidth > window.innerWidth + 1;
+      return { stacked, minRowH, hideH, overflow };
+    });
+    assert.equal(phoneMetrics.stacked, true, "starter rows stack on phone");
+    assert.ok(phoneMetrics.minRowH >= 44, `starter row touch target >= 44px (got ${phoneMetrics.minRowH})`);
+    assert.ok(phoneMetrics.hideH >= 44, `Hide touch target >= 44px (got ${phoneMetrics.hideH})`);
+    assert.equal(phoneMetrics.overflow, false, "no horizontal overflow at 360px");
+
+    // 3. Hide persists per chat on the server across reloads, leaving other DMs untouched
+    await p.setViewport({ width: 1280, height: 860 });
+    const hideBtn = await p.$(".starters-hide");
+    assert.ok(hideBtn, "Hide button present");
+    await hideBtn.click();
+    await waitFor(async () => !(await p.$(".starters")), "starters disappear on Hide");
+    await p.reload({ waitUntil: "networkidle0" });
+    await waitText(p, /I'm Pip, your first agent/, "hello still present after reload");
+    assert.equal(await p.$(".starters"), null, "starters stay hidden after reload");
+
+    // 4. Settings, Server admin toggle turns starters off and back on
+    await p.goto(`${sh.url}/chats/${wrenDm.id}`, { waitUntil: "networkidle0" });
+    await p.waitForSelector(".starters", { timeout: 5000 });
+    await p.goto(`${sh.url}/settings/server`, { waitUntil: "networkidle0" });
+    const toggleSel = 'button[aria-label="Show starter tasks in new chats"]';
+    await p.waitForSelector(toggleSel, { timeout: 5000 });
+    await p.click(toggleSel);
+    await waitText(p, /Starter tasks turned off/, "toast confirms off");
+    await p.goto(`${sh.url}/chats/${wrenDm.id}`, { waitUntil: "networkidle0" });
+    await new Promise((r) => setTimeout(r, 300));
+    assert.equal(await p.$(".starters"), null, "starters hidden when workspace toggle is off");
+    await p.goto(`${sh.url}/settings/server`, { waitUntil: "networkidle0" });
+    await p.waitForSelector(toggleSel, { timeout: 5000 });
+    await p.click(toggleSel);
+    await waitText(p, /Starter tasks turned on/, "toast confirms on");
+
+    // 5. Keyboard Enter on a starter row sends the task, hides starters for good, and gets an agent reply
+    await p.goto(`${sh.url}/chats/${wrenDm.id}`, { waitUntil: "networkidle0" });
+    await p.waitForSelector(".starter-row", { timeout: 5000 });
+    await p.focus(".starter-row");
+    await p.keyboard.press("Enter");
+    await waitFor(async () => !(await p.$(".starters")), "starters disappear immediately after sending");
+    await waitText(p, /Help me research a topic[\s\S]*wren got:/, "sent starter message and agent replied");
+    await p.reload({ waitUntil: "networkidle0" });
+    await waitText(p, /wren got:/, "reply persists after reload");
+    assert.equal(await p.$(".starters"), null, "starters never come back after sending");
+
+    // 6. After sending a message in a chat, /chats uses normal newest-chat order
+    await mc.post(`/api/chats/${peopleGroup.id}/messages`, { body: "quick personal note" });
+    await p.goto(`${sh.url}/chats`, { waitUntil: "networkidle0" });
+    await waitFor(() => p.url().includes(`/chats/${peopleGroup.id}`), "active user opens newest chat");
+
+    const html = await p.content();
+    assert.ok(!html.includes("—") && !html.includes("–"), "no em or en dashes in starter UI");
+  } finally {
+    await ctx.close();
+    await sh.close();
+  }
+});
+
+test("hosted notices: slim admin top bar, Hosting settings notices, resize disable, 409 conflict and first-click disable", async () => {
+  const { createServer } = await import("node:http");
+  const { setHosting } = await import("../server/src/hosting.ts");
+  const SECRET = "e2e-hosting-notice-secret-012345";
+  let hostedState: Record<string, unknown> = {
+    workspace: "Lumen",
+    url: "https://lumen.circlechat.co",
+    status: "active",
+    plan: "hosted",
+    planLabel: "Hosted",
+    monthly: 29,
+    plans: [
+      { id: "hosted", label: "Hosted", monthly: 29, maxAgents: 4, vcpu: 2, memoryGb: 4 },
+      { id: "plus", label: "Hosted Plus", monthly: 79, maxAgents: 10, vcpu: 4, memoryGb: 8 },
+    ],
+    trialEndsAt: null,
+    region: "Frankfurt",
+    customDomain: null,
+    lastBackupAt: "2026-12-03T03:00:00Z",
+    backups: [],
+    gateway: false,
+    local: false,
+    busy: null,
+  };
+  let planCalls = 0;
+  let releasePlan: (() => void) | null = null;
+  let planStatus = 409;
+  const cp = createServer((req, res) => {
+    if (req.headers.authorization !== `Bearer ${SECRET}`) {
+      res.writeHead(401, { "content-type": "application/json" }).end(JSON.stringify({ error: "unauthorized" }));
+      return;
+    }
+    if (req.url === "/api/hosted/inst_notice/" && req.method === "GET") {
+      res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify(hostedState));
+      return;
+    }
+    if (req.url === "/api/hosted/inst_notice/credits" && req.method === "GET") {
+      res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ balanceEur: 10, low: false, empty: false, packs: [10] }));
+      return;
+    }
+    if (req.url === "/api/hosted/inst_notice/portal" && req.method === "POST") {
+      res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ url: "https://billing.circlechat.test/portal" }));
+      return;
+    }
+    if (req.url === "/api/hosted/inst_notice/plan" && req.method === "POST") {
+      planCalls++;
+      new Promise<void>((resolve) => {
+        releasePlan = resolve;
+      }).then(() => {
+        res
+          .writeHead(planStatus, { "content-type": "application/json" })
+          .end(JSON.stringify(planStatus === 409 ? { error: "already resizing" } : { ok: true }));
+      });
+      return;
+    }
+    res.writeHead(404, { "content-type": "application/json" }).end(JSON.stringify({ error: "not found" }));
+  });
+  await new Promise<void>((r) => cp.listen(0, "127.0.0.1", r));
+  const cpUrl = `http://127.0.0.1:${(cp.address() as any).port}`;
+
+  const hh = await startApp();
+  const ctx = await browser.createBrowserContext();
+  try {
+    const owner = await setupOwner(hh);
+    setHosting(hh.app, { consoleUrl: cpUrl, instanceId: "inst_notice", secret: SECRET });
+    await owner.post("/api/users", { email: "mem@lumen.test", name: "Mo", role: "member", password: "member password" });
+    const member = new Client(hh.url);
+    await member.post("/api/login", { email: "mem@lumen.test", password: "member password" });
+
+    const p = await ctx.newPage();
+    await p.setViewport({ width: 1280, height: 860 });
+    await p.setCookie({ name: "cc_session", value: owner.cookie.split("=")[1], url: hh.url });
+
+    // 1. Old control plane without new fields: no top bar, no notice card, Upgrade enabled
+    await p.goto(`${hh.url}/settings/hosting`, { waitUntil: "networkidle0" });
+    await waitText(p, /Hosted, €29 a month[\s\S]*Move to Hosted Plus/, "Hosting settings loaded");
+    assert.equal(await p.$(".hosting-bar"), null, "no top notice bar when fields absent");
+    assert.equal(await p.$(".hosting-notice"), null, "no Hosting notice when fields absent");
+    const upDisabledInitial = await p.$eval("button", () => {
+      const b = [...document.querySelectorAll("button")].find((x) => x.textContent?.trim() === "Upgrade") as HTMLButtonElement | undefined;
+      return b?.disabled ?? true;
+    });
+    assert.equal(upDisabledInitial, false, "Upgrade button enabled initially");
+
+    // 2. payment_failed_until: top notice bar + Hosting settings show message and billing button
+    hostedState = { ...hostedState, payment_failed_until: "2026-12-10T23:59:59Z" };
+    await p.goto(`${hh.url}/settings/hosting`, { waitUntil: "networkidle0" });
+    await waitText(p, /Payment failed\. Update your card by 10 Dec 2026\./, "payment failed notice visible");
+    const barText = await p.$eval(".hosting-bar.warn", (el) => el.textContent ?? "");
+    assert.match(barText, /Payment failed\. Update your card by 10 Dec 2026\./);
+    assert.match(barText, /Payment and invoices/);
+    const cardText = await p.$eval(".hosting-notice.warn", (el) => el.textContent ?? "");
+    assert.match(cardText, /Payment failed\. Update your card by 10 Dec 2026\./);
+    assert.match(cardText, /Payment and invoices/);
+
+    // 3. Non-admin member never sees the slim top notice bar
+    const memCtx = await browser.createBrowserContext();
+    try {
+      const mp = await memCtx.newPage();
+      await mp.setViewport({ width: 1280, height: 860 });
+      await mp.setCookie({ name: "cc_session", value: member.cookie.split("=")[1], url: hh.url });
+      await mp.goto(`${hh.url}/chats`, { waitUntil: "networkidle0" });
+      await new Promise((r) => setTimeout(r, 300));
+      assert.equal(await mp.$(".hosting-bar"), null, "member never sees hosting notice bar");
+    } finally {
+      await memCtx.close();
+    }
+
+    // 4. resize_running: true shows notice in top bar + Hosting settings and disables Upgrade
+    hostedState = { ...hostedState, payment_failed_until: null, resize_running: true };
+    await p.goto(`${hh.url}/settings/hosting`, { waitUntil: "networkidle0" });
+    await waitText(p, /Moving to a bigger server\. About 2 minutes\./, "resize notice visible");
+    const resizeBar = await p.$eval(".hosting-bar.info", (el) => el.textContent ?? "");
+    assert.match(resizeBar, /Moving to a bigger server\. About 2 minutes\./);
+    const upDisabledResize = await p.evaluate(() => {
+      const b = [...document.querySelectorAll("button")].find((x) => x.textContent?.trim() === "Upgrade") as HTMLButtonElement | undefined;
+      return b?.disabled ?? false;
+    });
+    assert.equal(upDisabledResize, true, "Upgrade disabled while resize_running is true");
+
+    // 5. Clicking Upgrade disables button immediately until answer, ignores double click, and shows 409 message
+    hostedState = { ...hostedState, resize_running: false };
+    planCalls = 0;
+    planStatus = 409;
+    await p.goto(`${hh.url}/settings/hosting`, { waitUntil: "networkidle0" });
+    await waitText(p, /Move to Hosted Plus/, "ready to upgrade");
+    await p.evaluate(() => {
+      const b = [...document.querySelectorAll("button")].find((x) => x.textContent?.trim() === "Upgrade") as HTMLButtonElement;
+      b.click();
+      b.click();
+    });
+    await waitFor(() => !!releasePlan, "plan request in flight");
+    const disabledWhileInFlight = await p.evaluate(() => {
+      const b = [...document.querySelectorAll("button")].find((x) => x.textContent?.trim() === "Upgrade") as HTMLButtonElement;
+      return b.disabled;
+    });
+    assert.equal(disabledWhileInFlight, true, "Upgrade button disabled from first click until answer");
+    assert.equal(planCalls, 1, "second click ignored while in flight");
+    releasePlan!();
+    await waitText(p, /A move to a bigger server is already running\./, "409 message shown");
+
+    // Check phone layout has no horizontal overflow
+    hostedState = { ...hostedState, payment_failed_until: "2026-12-10T23:59:59Z" };
+    await p.setViewport({ width: 390, height: 844, isMobile: true, hasTouch: true });
+    await p.goto(`${hh.url}/settings/hosting`, { waitUntil: "networkidle0" });
+    await waitText(p, /Payment failed\. Update your card by 10 Dec 2026\./, "payment failed notice on phone");
+    const phoneOverflow = await p.evaluate(() => document.documentElement.scrollWidth > window.innerWidth + 1);
+    assert.equal(phoneOverflow, false, "Hosting notice fits at 390px");
+
+    const html = await p.content();
+    assert.ok(!html.includes("—") && !html.includes("–"), "no em or en dashes in Hosting notices");
+  } finally {
+    releasePlan?.();
+    await ctx.close();
+    await hh.close();
+    await new Promise<void>((r) => {
+      cp.closeAllConnections?.();
+      cp.close(() => r());
+    });
+  }
+});

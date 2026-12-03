@@ -10,6 +10,7 @@ import { App, newMasterKey } from "../server/src/app.ts";
 import type { MailClientFactory } from "../server/src/bridges/mailbox.ts";
 import { createHttpServer } from "../server/src/server.ts";
 import type { BrowserBackend } from "../server/src/browser/types.ts";
+import type { EngineContext, LaunchSpec } from "../server/src/agents/engines.ts";
 
 export interface Harness {
   app: App;
@@ -23,6 +24,8 @@ export async function startApp(
     idleSleepMs?: number;
     approvalTtlMs?: number;
     turnTimeoutMs?: number;
+    sessionOpenTimeoutMs?: number;
+    engineLaunchOverride?: (engineId: string, ctx: EngineContext) => LaunchSpec | undefined;
     baseDir?: string;
     trustProxy?: boolean;
     maxUploadMb?: number;
@@ -49,6 +52,7 @@ export async function startApp(
     composioFetch?: typeof fetch;
     composioRetryBaseMs?: number;
     composioEnvKey?: () => string;
+    webDistDir?: string;
   } = {},
 ): Promise<Harness> {
   if (opts.baseDir) mkdirSync(opts.baseDir, { recursive: true });
@@ -59,6 +63,8 @@ export async function startApp(
     idleSleepMs: opts.idleSleepMs ?? 0,
     approvalTtlMs: opts.approvalTtlMs ?? 60_000,
     turnTimeoutMs: opts.turnTimeoutMs ?? 30_000,
+    sessionOpenTimeoutMs: opts.sessionOpenTimeoutMs,
+    engineLaunchOverride: opts.engineLaunchOverride,
     trustProxy: opts.trustProxy,
     maxUploadMb: opts.maxUploadMb,
     telegramPollTimeoutSec: opts.telegramPollTimeoutSec ?? 1,
@@ -85,7 +91,7 @@ export async function startApp(
     composioRetryBaseMs: opts.composioRetryBaseMs ?? 20,
     composioEnvKey: opts.composioEnvKey ?? (() => ""),
   });
-  const server = createHttpServer(app);
+  const server = createHttpServer(app, { webDistDir: opts.webDistDir });
   await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
   const port = (server.address() as AddressInfo).port;
   app.gateway.publicUrl = `http://127.0.0.1:${port}`;

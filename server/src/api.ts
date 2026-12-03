@@ -1834,10 +1834,14 @@ export function buildApi(app: App): Hono<Env> {
     if (!inThatChat) requireRole(u, "builder");
     if (action === "pause") await w.stop();
     if (action === "cancel") w.cancelTurn();
-    if (action === "wake") await w.ensureStarted();
+    if (action === "wake") {
+      await w.ensureStarted();
+      if (svc.queued(a.id).length) void w.pump().catch(() => {});
+    }
     if (action === "restart") {
       await w.stop();
       await w.ensureStarted();
+      if (svc.queued(a.id).length) void w.pump().catch(() => {});
     }
     return c.json({ status: app.runtime.statusOf(a.id) });
   });
@@ -2171,7 +2175,10 @@ export function buildApi(app: App): Hono<Env> {
     if (chat.kind === "agents" || svc.isMember(cid, "user", u.id)) return chat;
     throw new HttpError(403, "You're not in that chat");
   };
-  api.get("/api/chats", (c) => c.json({ chats: svc.chatsForUser(c.get("user").id) }));
+  api.get("/api/chats", (c) => {
+    const uid = c.get("user").id;
+    return c.json({ chats: svc.chatsForUser(uid), hasSentMessages: svc.userHasSentAnywhere(uid) });
+  });
   api.post("/api/chats", async (c) => {
     const u = c.get("user");
     const b = await c.req.json();
@@ -2183,8 +2190,14 @@ export function buildApi(app: App): Hono<Env> {
     return c.json({ chat: svc.chat(cid) });
   });
   api.get("/api/chats/:id", (c) => {
-    const chat = canSee(c.get("user"), c.req.param("id"));
-    return c.json({ chat, agents: svc.chatAgents(chat.id).map((a) => agentOut(a, c.get("user"))) });
+    const u = c.get("user");
+    const chat = canSee(u, c.req.param("id"));
+    return c.json({
+      chat,
+      agents: svc.chatAgents(chat.id).map((a) => agentOut(a, u)),
+      startersHidden: svc.startersHidden(chat.id, u.id),
+      hasSentMessage: svc.userHasSentInChat(chat.id, u.id),
+    });
   });
   api.patch("/api/chats/:id", async (c) => {
     const chat = canSee(c.get("user"), c.req.param("id"));
@@ -2488,6 +2501,12 @@ export function buildApi(app: App): Hono<Env> {
     const chat = canSee(u, c.req.param("id"));
     svc.unpinChat(chat.id, u.id);
     return c.json({ pinned: false });
+  });
+  api.post("/api/chats/:id/starters/hide", (c) => {
+    const u = c.get("user");
+    const chat = canSee(u, c.req.param("id"));
+    svc.hideStarters(chat.id, u.id);
+    return c.json({ ok: true, startersHidden: true });
   });
   api.put("/api/messages/:id/reactions", async (c) => {
     const u = c.get("user");
@@ -3857,6 +3876,7 @@ export function buildApi(app: App): Hono<Env> {
       browserImage: br.image,
       autoApprovalsEnabled: getAutoApprovalsEnabled(db),
       alwaysAskRules: getAlwaysAskRules(db),
+      startersEnabled: svc.startersEnabled(),
     });
   });
   api.post("/api/browser/build", async (c) => {
@@ -3875,6 +3895,7 @@ export function buildApi(app: App): Hono<Env> {
     if (b.monthlyLimitCents !== undefined) setSetting(db, "monthly_limit_cents", String(Math.max(0, Math.round(Number(b.monthlyLimitCents) || 0))));
     if (b.sandboxMemory && /^\d+[mg]$/.test(b.sandboxMemory)) setSetting(db, "sandbox_memory", b.sandboxMemory);
     if (b.publicPagesEnabled !== undefined) setSetting(db, "public_pages_enabled", b.publicPagesEnabled ? "1" : "0");
+    if (b.startersEnabled !== undefined) setSetting(db, "starters_enabled", b.startersEnabled ? "1" : "0");
     if (b.autoApprovalsEnabled !== undefined) setAutoApprovalsEnabled(db, !!b.autoApprovalsEnabled);
     if (b.resetAlwaysAskRules === true) {
       resetAlwaysAskRules(db);
@@ -3896,6 +3917,7 @@ export function buildApi(app: App): Hono<Env> {
       ok: true,
       autoApprovalsEnabled: getAutoApprovalsEnabled(db),
       alwaysAskRules: getAlwaysAskRules(db),
+      startersEnabled: svc.startersEnabled(),
     });
   });
 

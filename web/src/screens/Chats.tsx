@@ -3,6 +3,7 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ClipboardEvent as RCE, type CSSProperties, type DragEvent as RDE, type KeyboardEvent as RKE, type MutableRefObject, type ReactNode, type TouchEvent as RTE } from "react";
 import { api, loadTemplates, uploadChatFile, type Agent, type AgentTemplate, type Approval, type Chat, type Member, type Message, type MessageFile, type ReactionSummary, type Schedule, type Task } from "../api.ts";
 import { clampDraft, MAX_DRAFT_LEN } from "../drafts.ts";
+import { STARTER_TASKS, pickInitialChat, type StarterTask } from "../starters.ts";
 import { useBus, useStore, isPhone, usePhone } from "../store.tsx";
 import { Lightbox, type LightboxImage } from "../ui/Lightbox.tsx";
 import { Markdown, extractLocalMdImages } from "../ui/Markdown.tsx";
@@ -378,10 +379,13 @@ export function ChatList({ active }: { active?: string }) {
 
 // ================================================================ screen
 export function ChatsScreen({ chatId, info, msgId, browserAgentId }: { chatId?: string; info?: boolean; msgId?: string; browserAgentId?: string }) {
-  const { chats, go } = useStore();
+  const { chats, hasSentMessages, go } = useStore();
   useEffect(() => {
-    if (!chatId && chats.length && !isPhone()) go(`/chats/${chats[0].id}`, true);
-  }, [chatId, chats, go]);
+    if (!chatId && chats.length && !isPhone()) {
+      const target = pickInitialChat(chats, hasSentMessages);
+      if (target) go(`/chats/${target.id}`, true);
+    }
+  }, [chatId, chats, hasSentMessages, go]);
   const hasBrowser = !!browserAgentId && !!chatId && !info;
   return (
     <div className={"main" + (info && chatId ? " drawer" : "") + (hasBrowser ? " has-browser" : "")}>
@@ -463,6 +467,52 @@ function StartHere({ chatId, agents }: { chatId: string; agents: Agent[] }) {
   );
 }
 
+/** Compact starter tasks shown directly under the agent's hello in a new 1:1 chat. */
+function StarterTasks({
+  hasMessages,
+  busy,
+  onPick,
+  onHide,
+}: {
+  hasMessages: boolean;
+  busy: boolean;
+  onPick: (task: StarterTask) => void;
+  onHide: () => void;
+}) {
+  return (
+    <section className={"starters" + (hasMessages ? " under-msg" : "")} aria-label="Try one of these">
+      <div className="starters-head">
+        <span className="starters-label">Try one of these</span>
+        <button type="button" className="starters-hide" disabled={busy} onClick={onHide}>
+          Hide
+        </button>
+      </div>
+      <div className="starters-list">
+        {STARTER_TASKS.map((task) => (
+          <button
+            key={task.id}
+            type="button"
+            className="starter-row"
+            disabled={busy}
+            onClick={() => onPick(task)}
+          >
+            <span className="starter-ic" aria-hidden="true">
+              <Icon n={task.icon} />
+            </span>
+            <span className="starter-copy">
+              <span className="starter-title">{task.title}</span>
+              <span className="starter-desc">{task.description}</span>
+            </span>
+            <span className="starter-go" aria-hidden="true">
+              <Icon n="arrow" size="sm" />
+            </span>
+          </button>
+        ))}
+      </div>
+    </section>
+  );
+}
+
 // ================================================================ conversation
 interface ReplyTarget {
   id: string;
@@ -471,11 +521,14 @@ interface ReplyTarget {
 }
 
 function Conversation({ chatId, info, msgId, browserAgentId }: { chatId: string; info: boolean; msgId?: string; browserAgentId?: string }) {
-  const { agent, user, me, go, fail, toast, reloadChats, voiceSettings, browserPrefs, updateBrowserPrefs, pipBrowser, setPipBrowser, autoApprovalsEnabled } = useStore();
+  const { agent, user, me, go, fail, toast, reloadChats, voiceSettings, browserPrefs, updateBrowserPrefs, pipBrowser, setPipBrowser, autoApprovalsEnabled, startersEnabled } = useStore();
   const phone = usePhone();
   const [chat, setChat] = useState<Chat | null>(null);
   const [msgs, setMsgs] = useState<Message[]>([]);
   const [loaded, setLoaded] = useState(false);
+  const [startersHidden, setStartersHidden] = useState(false);
+  const [hasSent, setHasSent] = useState(false);
+  const [starterBusy, setStarterBusy] = useState(false);
   const [more, setMore] = useState(false);
   const [approvals, setApprovals] = useState<Record<string, Approval>>({});
   const [typing, setTyping] = useState<Set<string>>(new Set());
@@ -750,6 +803,8 @@ function Conversation({ chatId, info, msgId, browserAgentId }: { chatId: string;
     try {
       const [c, m, ap] = await Promise.all([api.get(`/api/chats/${chatId}`), api.get(`/api/chats/${chatId}/messages?limit=100`), api.get("/api/approvals")]);
       setChat(c.chat);
+      setStartersHidden(!!c.startersHidden);
+      setHasSent(!!c.hasSentMessage);
       setMsgs(m.messages);
       setMore(m.messages.length >= 100);
       setApprovals(Object.fromEntries((ap.approvals as Approval[]).map((a) => [a.id, a])));
@@ -773,6 +828,7 @@ function Conversation({ chatId, info, msgId, browserAgentId }: { chatId: string;
     if (e.type === "hello") load();
     if (e.type === "message" && e.chatId === chatId) {
       const isNew = !msgsRef.current.some((x) => x.id === e.message.id);
+      if (e.message.authorType === "user" && e.message.authorId === me.id) setHasSent(true);
       setMsgs((l) => (l.some((x) => x.id === e.message.id) ? l : [...l, e.message]));
       if (e.message.authorType === "agent") {
         setTyping((t) => {
@@ -869,7 +925,37 @@ function Conversation({ chatId, info, msgId, browserAgentId }: { chatId: string;
   useLayoutEffect(() => {
     const el = threadRef.current;
     if (el && stick.current) el.scrollTop = el.scrollHeight;
-  }, [msgs, typing, replyTo]);
+  }, [msgs, typing, replyTo, loaded, startersHidden, hasSent]);
+  const pickStarter = useCallback(
+    async (task: StarterTask) => {
+      if (starterBusy) return;
+      setStarterBusy(true);
+      setHasSent(true);
+      try {
+        const r = await api.post<{ message?: Message }>(`/api/chats/${chatId}/messages`, { body: task.message });
+        if (r?.message) {
+          const sent = r.message;
+          setMsgs((l) => (l.some((x) => x.id === sent.id) ? l : [...l, sent]));
+        }
+      } catch (e) {
+        setHasSent(false);
+        fail(e);
+      } finally {
+        setStarterBusy(false);
+      }
+    },
+    [chatId, fail, starterBusy],
+  );
+  const hideStarters = useCallback(async () => {
+    if (starterBusy) return;
+    setStartersHidden(true);
+    try {
+      await api.post(`/api/chats/${chatId}/starters/hide`);
+    } catch (e) {
+      setStartersHidden(false);
+      fail(e);
+    }
+  }, [chatId, fail, starterBusy]);
   const onScroll = () => {
     const el = threadRef.current;
     if (el) stick.current = el.scrollHeight - el.scrollTop - el.clientHeight < 80;
@@ -1126,9 +1212,21 @@ function Conversation({ chatId, info, msgId, browserAgentId }: { chatId: string;
               onOpenLightbox={openLightbox}
               onOpenBrowser={openBrowser}
             />
-            {chat.kind !== "agents" && agentsHere.length > 0 && typing.size === 0 && !msgs.some((m) => m.authorType === "user") && (
-              <StartHere chatId={chat.id} agents={agentsHere} />
-            )}
+            {(() => {
+              const isDirectAgentChat = chat.kind === "dm" && !!dmAgent && people.length === 1 && agentsHere.length === 1;
+              const userHasSent = hasSent || msgs.some((m) => m.authorType === "user" && m.authorId === me.id);
+              const showTemplateStartHere = isDirectAgentChat && !!dmAgent?.templateId && msgs.length === 0;
+              if (showTemplateStartHere && typing.size === 0) {
+                return <StartHere chatId={chat.id} agents={agentsHere} />;
+              }
+              if (loaded && isDirectAgentChat && startersEnabled && !startersHidden && !userHasSent && typing.size === 0) {
+                return <StarterTasks hasMessages={msgs.length > 0} busy={starterBusy} onPick={pickStarter} onHide={hideStarters} />;
+              }
+              if (!isDirectAgentChat && chat.kind !== "agents" && agentsHere.length > 0 && typing.size === 0 && !msgs.some((m) => m.authorType === "user")) {
+                return <StartHere chatId={chat.id} agents={agentsHere} />;
+              }
+              return null;
+            })()}
             {[...typing].map((id) => {
               const a = agent(id);
               return (

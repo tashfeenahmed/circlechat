@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // HTTP server: JSON API, the agents' MCP endpoint, webhooks, websocket events, the web app.
 import { createServer, type IncomingMessage, type ServerResponse, type Server as HttpServer } from "node:http";
+import type { AddressInfo } from "node:net";
 import { getRequestListener } from "@hono/node-server";
 import { WebSocketServer, WebSocket } from "ws";
 import { join } from "node:path";
@@ -8,6 +9,7 @@ import { existsSync, readFileSync } from "node:fs";
 import type { App } from "./app.ts";
 import { buildApi, staticHandler, authenticateApiKey, canViewAgentBrowser, type Role } from "./api.ts";
 import { REPO_ROOT } from "./agents/engines.ts";
+import { resolveListenAddress } from "./hosting.ts";
 import type { BrowserInputEvent, BrowserScreencastMode } from "./browser/types.ts";
 
 function readBody(req: IncomingMessage, limit = 2_000_000): Promise<string> {
@@ -62,6 +64,117 @@ export function createAgentServer(app: App): HttpServer {
   });
 }
 
+export const DEFAULT_AGENT_LISTEN_RETRY_MS = 5_000;
+export const DEFAULT_AGENT_LISTEN_MAX_WAIT_MS = 60_000;
+
+export interface AgentListenOptions {
+  spec: string;
+  port: number;
+  resolveAddress?: (spec: string) => string | null;
+  retryMs?: number;
+  maxWaitMs?: number;
+  log?: (msg: string) => void;
+  warn?: (msg: string) => void;
+}
+
+export interface AgentListenHandle {
+  ready: Promise<{ listening: boolean; address?: string; port?: number }>;
+  stop(): void;
+}
+
+/**
+ * Bind the narrow agent-facing server with retries (e.g. while docker0 comes up or a
+ * port finishes releasing on restart) and return a bounded `ready` promise so start-up
+ * can wait for the listener before warming or resuming agents.
+ */
+export function listenAgentServer(agentServer: HttpServer, opts: AgentListenOptions): AgentListenHandle {
+  const resolveAddr = opts.resolveAddress ?? resolveListenAddress;
+  const retryMs = opts.retryMs ?? DEFAULT_AGENT_LISTEN_RETRY_MS;
+  const maxWaitMs = opts.maxWaitMs ?? DEFAULT_AGENT_LISTEN_MAX_WAIT_MS;
+  const log = opts.log ?? ((m: string) => console.log(m));
+  const warn = opts.warn ?? ((m: string) => console.error(m));
+
+  let stopped = false;
+  let settled = false;
+  let retryTimer: NodeJS.Timeout | undefined;
+  let waitTimer: NodeJS.Timeout | undefined;
+  let resolveReady!: (r: { listening: boolean; address?: string; port?: number }) => void;
+
+  const ready = new Promise<{ listening: boolean; address?: string; port?: number }>((resolve) => {
+    resolveReady = resolve;
+  });
+
+  const finish = (r: { listening: boolean; address?: string; port?: number }) => {
+    if (settled) return;
+    settled = true;
+    clearTimeout(waitTimer);
+    waitTimer = undefined;
+    resolveReady(r);
+  };
+
+  if (maxWaitMs > 0) {
+    waitTimer = setTimeout(() => {
+      waitTimer = undefined;
+      if (stopped || settled) return;
+      warn(`Agent gateway on ${opts.spec}:${opts.port} is not listening after ${Math.round(maxWaitMs / 1000)}s; continuing start-up while retrying in background.`);
+      finish({ listening: false });
+    }, maxWaitMs);
+    waitTimer.unref?.();
+  }
+
+  const scheduleRetry = () => {
+    if (stopped) return;
+    clearTimeout(retryTimer);
+    retryTimer = setTimeout(tryListen, retryMs);
+    retryTimer.unref?.();
+  };
+
+  const tryListen = () => {
+    if (stopped || agentServer.listening) return;
+    const addr = resolveAddr(opts.spec);
+    if (!addr) {
+      // docker0 appears when docker starts; keep trying rather than failing the whole server
+      log(`Waiting for ${opts.spec} to have an address for the agent gateway...`);
+      scheduleRetry();
+      return;
+    }
+    const onError = (e: Error) => {
+      agentServer.off("listening", onListening);
+      if (stopped) return;
+      warn(`Agent gateway listener on ${addr}:${opts.port} failed: ${e.message}. Retrying.`);
+      scheduleRetry();
+    };
+    const onListening = () => {
+      agentServer.off("error", onError);
+      if (stopped) {
+        agentServer.close();
+        return;
+      }
+      const info = agentServer.address() as AddressInfo | null;
+      const boundPort = info?.port ?? opts.port;
+      log(`Agent gateway (tools only) on http://${addr}:${boundPort}/mcp/`);
+      finish({ listening: true, address: addr, port: boundPort });
+    };
+    agentServer.once("error", onError);
+    agentServer.once("listening", onListening);
+    agentServer.listen(opts.port, addr);
+  };
+
+  tryListen();
+
+  return {
+    ready,
+    stop() {
+      stopped = true;
+      clearTimeout(retryTimer);
+      retryTimer = undefined;
+      clearTimeout(waitTimer);
+      waitTimer = undefined;
+      finish({ listening: agentServer.listening });
+    },
+  };
+}
+
 /**
  * CIRCLECHAT_HEAD_SCRIPT: an operator's own script file (for example their
  * analytics), served at /head.js and loaded by every page. Unset by default:
@@ -77,17 +190,17 @@ export function loadHeadScript(path: string | undefined): Buffer | null {
 }
 
 export function withHeadScript(html: Buffer): Buffer {
-  return Buffer.from(html.toString("utf8").replace("</head>", '<script defer src="/head.js"></script>\n</head>'));
+  return Buffer.from(html.toString("utf8").replace(/<head\b[^>]*>/i, '$&\n<script src="/head.js"></script>'));
 }
 
 export function withNoIndex(html: Buffer): Buffer {
   return Buffer.from(html.toString("utf8").replace("</head>", '<meta name="robots" content="noindex">\n</head>'));
 }
 
-export function createHttpServer(app: App): HttpServer {
+export function createHttpServer(app: App, opts?: { webDistDir?: string }): HttpServer {
   const api = buildApi(app);
   const apiListener = getRequestListener(api.fetch);
-  const serveStatic = staticHandler(join(REPO_ROOT, "web", "dist"));
+  const serveStatic = staticHandler(opts?.webDistDir ?? join(REPO_ROOT, "web", "dist"));
   const headScript = loadHeadScript(process.env.CIRCLECHAT_HEAD_SCRIPT);
 
   const server = createServer(async (req, res) => {

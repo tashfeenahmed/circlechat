@@ -139,6 +139,7 @@ The runtime keeps **one long-lived engine process per agent** and **one ACP sess
 Lifecycle rules:
 
 - **Start** on the first delivery, on warm-up, or on Wake.
+- **Session open**: `initialize`, `session/load` and `session/new` have a 45-second timeout. On failure or timeout, the process and container are killed and cleared, the chat is told, and CircleChat retries once on a fresh process. If the retry also fails, the chat shows an error and the unstarted delivery stays `queued` until the engine is healthy again.
 - **Sleep** after 15 minutes idle. The process stops; sessions are loaded again on the next message.
 - **Timeout** after 20 minutes in one turn: the turn is cancelled.
 - **Crash**: the delivery fails with a message in the chat. The worker restarts only when more work is queued, with backoff from 1 second doubling to 60 seconds.
