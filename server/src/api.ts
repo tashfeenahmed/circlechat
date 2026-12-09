@@ -43,6 +43,7 @@ import { normalizeProviderId } from "./bridges/mailAdvice.ts";
 import { MailboxAccountMismatchError, MAX_MAILBOXES_PER_WORKSPACE, isValidEmailAddress } from "./bridges/mailbox.ts";
 import { getOAuthMailboxSpecByOAuthProvider, isOAuthMailboxAuthKind, parseScopeList } from "./bridges/mailboxOAuth.ts";
 import { extractPageFileIds, type Page } from "./pages.ts";
+import { startFirstTask } from "./firstTask.ts";
 import {
   OAUTH_STATE_TTL_MS,
   buildAuthorizationUrl,
@@ -2175,8 +2176,16 @@ export function buildApi(app: App): Hono<Env> {
     if (chat.kind === "agents" || svc.isMember(cid, "user", u.id)) return chat;
     throw new HttpError(403, "You're not in that chat");
   };
+  const kickFirstTask = (uid: string) => {
+    try {
+      startFirstTask(db, svc, uid);
+    } catch (e) {
+      console.error(`first task failed: ${(e as Error).message}`);
+    }
+  };
   api.get("/api/chats", (c) => {
     const uid = c.get("user").id;
+    kickFirstTask(uid); // a new hosted workspace: the first agent starts its first task on first open
     return c.json({ chats: svc.chatsForUser(uid), hasSentMessages: svc.userHasSentAnywhere(uid) });
   });
   api.post("/api/chats", async (c) => {
@@ -2192,6 +2201,7 @@ export function buildApi(app: App): Hono<Env> {
   api.get("/api/chats/:id", (c) => {
     const u = c.get("user");
     const chat = canSee(u, c.req.param("id"));
+    kickFirstTask(u.id);
     return c.json({
       chat,
       agents: svc.chatAgents(chat.id).map((a) => agentOut(a, u)),

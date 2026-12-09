@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Starter tasks shown under an agent's first message in a new direct chat.
-// Every task uses built-in CircleChat tools (pages, plans/tasks, schedules) so it works
-// on every engine with no connected app and no uploaded file.
+// Every task works on every engine with no connected app and no uploaded file.
+// A new hosted workspace also starts "plan-week" for its owner on first open (server/src/firstTask.ts).
 
 export interface StarterTask {
   id: string;
@@ -13,30 +13,41 @@ export interface StarterTask {
 
 export const STARTER_TASKS: StarterTask[] = [
   {
-    id: "research-brief",
-    icon: "doc",
-    title: "Research a topic for me",
-    description: "Pick a topic, compare the options and save a short brief as a page.",
-    message:
-      "Help me research a topic and turn it into a short brief I can share as a page. First, ask me what topic I want to look into and who the brief is for. Once I reply, pull together the key points, compare the main options and save the brief as a page here.",
-  },
-  {
     id: "plan-week",
     icon: "board",
     title: "Plan my week",
-    description: "Answer three quick questions and turn them into a task list.",
+    description: "Answer three quick questions and get a plan with tasks.",
     message:
       "Help me plan my week. Ask me three short questions first: my top goal for the week, any fixed deadlines, and what I want to finish first. Once I answer, turn it into a clear plan with tasks I can track here.",
   },
   {
-    id: "morning-check",
-    icon: "clock",
-    title: "Check something every morning",
-    description: "Set up a weekday morning summary, reminder or page check here.",
+    id: "summarise-link",
+    icon: "link",
+    title: "Summarise a link",
+    description: "Paste a web page and get the main points in a few lines.",
     message:
-      "Set up a weekday morning check-in for me in this chat. First, ask me what time I want it and what you should cover, such as open tasks, a reminder or a web page to watch. Once I reply, create the schedule for me.",
+      "Summarise a web page for me. First, ask me for the link. Once I paste it, read the page and give me the main points in five short bullets, then one line on what I should do next.",
+  },
+  {
+    id: "draft-reply",
+    icon: "reply",
+    title: "Draft a reply",
+    description: "Paste a message or email and get a short, clear reply.",
+    message:
+      "Help me draft a reply. First, ask me to paste the message or email and to tell you what I want to say. Then write a short, clear reply I can copy and send.",
   },
 ];
+
+/** Starter tasks to offer in a chat, without the ones the workspace already started there. */
+export function startersToShow(started: string[]): StarterTask[] {
+  const done = new Set(started);
+  return STARTER_TASKS.filter((t) => !done.has(t.id));
+}
+
+/** A message the person wrote themselves (a first task started for them does not count). */
+export function isOwnWords(m: { authorType: string; authorId: string; meta?: Record<string, any> | null }, uid: string): boolean {
+  return m.authorType === "user" && m.authorId === uid && !m.meta?.firstTask;
+}
 
 /** Pick which chat to open on desktop when landing on /chats with no chat selected. */
 export function pickInitialChat<T extends { id: string; kind: string; members: { type: string; id: string }[] }>(

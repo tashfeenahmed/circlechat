@@ -14,6 +14,7 @@ import type { App } from "./app.ts";
 import { now, setSetting, getSetting, json } from "./db.ts";
 import { id, hashPassword, hmac, safeEqual, token as randomToken } from "./crypto.ts";
 import { ENGINES, agentDirs } from "./agents/engines.ts";
+import { firstTaskBody, queueFirstTask } from "./firstTask.ts";
 
 const execFileP = promisify(execFile);
 
@@ -62,6 +63,8 @@ export interface SeedFile {
   /** name of a group chat with the owner and every seeded agent; "" = none */
   chat?: string;
   welcome?: string;
+  /** hosted installs: a starter task (see firstTask.ts) the first agent runs when the owner first opens the workspace */
+  firstTask?: string;
 }
 
 const PASS_HASH = /^scrypt\$[A-Za-z0-9_-]{16,}\$[A-Za-z0-9_-]{32,}$/;
@@ -148,10 +151,11 @@ export function applySeed(app: App, seed: SeedFile): { ownerId: string; agentIds
     agentDirs(app.cfg.dataDir, aid);
     agentIds.push(aid);
   }
+  const workspace = String(seed.workspace || "My team").slice(0, 60);
+  const who = String(seed.owner.name || "").trim().split(/\s+/)[0];
   const hello = (cid: string, aid: string, others: string) => {
     // the first agent says hello itself, in plain words, so a new owner knows what to do next
     const first = svc.agent(aid)!;
-    const who = String(seed.owner.name || "").trim().split(/\s+/)[0];
     db.prepare("INSERT INTO messages(id, chat_id, author_type, author_id, kind, body, meta, ts) VALUES(?,?, 'agent', ?, 'text', ?, ?, ?)").run(
       id("m_"),
       cid,
@@ -162,11 +166,27 @@ export function applySeed(app: App, seed: SeedFile): { ownerId: string; agentIds
       now(),
     );
   };
+  const firstBody = seed.firstTask ? firstTaskBody(seed.firstTask, workspace) : null;
   if (seed.chat === "dm" && agentIds.length) {
     // one to one chats: the owner starts talking to the first agent straight away
     for (const aid of agentIds.slice(1).reverse()) svc.dmWith(ownerId, aid);
     chatId = svc.dmWith(ownerId, agentIds[0]);
-    hello(chatId, agentIds[0], "");
+    if (firstBody) {
+      // hosted: the agent starts one task on first open, so there is real output to read
+      const first = svc.agent(agentIds[0])!;
+      db.prepare("INSERT INTO messages(id, chat_id, author_type, author_id, kind, body, meta, ts) VALUES(?,?, 'agent', ?, 'text', ?, ?, ?)").run(
+        id("m_"),
+        chatId,
+        first.id,
+        `Hi${who ? " " + who : ""}! I'm ${first.name}, your first agent in ${workspace}. I can look things up, write and plan. ` +
+          `I started a plan for your week below. After that, pick another idea or just type.`,
+        JSON.stringify({ onboarding: true }),
+        now(),
+      );
+      queueFirstTask(db, { chatId, ownerId, taskId: seed.firstTask!, body: firstBody });
+    } else {
+      hello(chatId, agentIds[0], "");
+    }
   } else if (seed.chat !== "") {
     chatId = svc.createChat("group", String(seed.chat || "General").slice(0, 60), ownerId, [
       { type: "user", id: ownerId },

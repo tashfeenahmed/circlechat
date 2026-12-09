@@ -3881,7 +3881,7 @@ test("first-message starter tasks: shown under hello, Hide persists, tap sends, 
     await waitFor(() => p.url().includes(`/chats/${seeded.chatId}`) || p.url().includes(`/chats/${wrenDm.id}`), "auto-opened agent DM");
     // Open Pip's DM (which has the agent hello)
     await p.goto(`${sh.url}/chats/${seeded.chatId}`, { waitUntil: "networkidle0" });
-    await waitText(p, /I'm Pip, your first agent[\s\S]*Try one of these[\s\S]*Research a topic for me[\s\S]*Plan my week[\s\S]*Check something every morning/, "hello + 3 starters");
+    await waitText(p, /I'm Pip, your first agent[\s\S]*Try one of these[\s\S]*Plan my week[\s\S]*Summarise a link[\s\S]*Draft a reply/, "hello + 3 starters");
     const rowCount = await p.$$eval(".starter-row", (els) => els.length);
     assert.equal(rowCount, 3, "three starter rows");
 
@@ -3935,7 +3935,7 @@ test("first-message starter tasks: shown under hello, Hide persists, tap sends, 
     await p.focus(".starter-row");
     await p.keyboard.press("Enter");
     await waitFor(async () => !(await p.$(".starters")), "starters disappear immediately after sending");
-    await waitText(p, /Help me research a topic[\s\S]*wren got:/, "sent starter message and agent replied");
+    await waitText(p, /Help me plan my week[\s\S]*wren got:/, "sent starter message and agent replied");
     await p.reload({ waitUntil: "networkidle0" });
     await waitText(p, /wren got:/, "reply persists after reload");
     assert.equal(await p.$(".starters"), null, "starters never come back after sending");

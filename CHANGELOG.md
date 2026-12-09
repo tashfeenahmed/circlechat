@@ -4,6 +4,8 @@ All notable changes to CircleChat are listed here. The format follows [Keep a Ch
 
 ## [Unreleased]
 
+- **Hosted first task:** a seed file can ask for `firstTask: "plan-week"`. The first agent's hello then says it started a plan for the week, and the first time the owner opens the workspace the task is posted in their direct chat and the agent answers at once. It runs once, never in an existing workspace, and does not count as the owner's first message, so the other starter tasks stay on offer.
+- **Starter tasks:** the three starters are now **Plan my week**, **Summarise a link** and **Draft a reply**.
 - **Operator head script order:** when `CIRCLECHAT_HEAD_SCRIPT` is set, `<script src="/head.js"></script>` is now injected as the first element inside `<head>` without `defer` or `async` so it runs before the app's module bundle and catches initial navigation and API calls.
 - **Agent gateway startup order:** server start-up now waits (with retry and a 60-second bound) for the agent-facing MCP/model-proxy listener (`CIRCLECHAT_AGENT_LISTEN`) to be bound before warming or resuming agent sessions.
 - **Session open recovery:** opening an agent session now uses a 45-second timeout, kills and clears wedged engine processes/containers on failure or timeout without sticking the worker in a stopped state, automatically retries once on a fresh process, shows clear chat notices (`<Agent> could not start. Trying again.` and `<Agent> is not answering. An admin can restart it in Agents.`), and keeps unstarted deliveries queued to run once the engine is healthy again.
