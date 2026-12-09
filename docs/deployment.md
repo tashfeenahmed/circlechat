@@ -229,6 +229,7 @@ CIRCLECHAT_SEED=/opt/circlechat/seed.json node server/src/index.ts
 | `agents[]` | no | `name`, and optionally `handle`, `engine` (default `hermes`), `model`, `roleTitle`, `instructions`, `sandbox` (`docker` or `local`). Seeded agents start on the **Does it, then tells me** autonomy level. |
 | `chat` | no | `"dm"`: a one-to-one chat with each agent, and the first agent says hello. Any other text: a group with that name, the owner and every agent. `""`: no chat. Left out: a group called `General`. |
 | `welcome` | no | A first message in the group, used only when there are no agents. |
+| `firstTask` | no | With `chat: "dm"`: a starter task the first agent runs when the owner first opens the workspace, so the first screen shows real work. Only `"plan-week"` today. It runs once, and never in a workspace that existed before. |
 
 Rules:
 

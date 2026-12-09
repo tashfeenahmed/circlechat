@@ -3,7 +3,7 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ClipboardEvent as RCE, type CSSProperties, type DragEvent as RDE, type KeyboardEvent as RKE, type MutableRefObject, type ReactNode, type TouchEvent as RTE } from "react";
 import { api, loadTemplates, uploadChatFile, type Agent, type AgentTemplate, type Approval, type Chat, type Member, type Message, type MessageFile, type ReactionSummary, type Schedule, type Task } from "../api.ts";
 import { clampDraft, MAX_DRAFT_LEN } from "../drafts.ts";
-import { STARTER_TASKS, pickInitialChat, type StarterTask } from "../starters.ts";
+import { isOwnWords, pickInitialChat, startersToShow, type StarterTask } from "../starters.ts";
 import { useBus, useStore, isPhone, usePhone } from "../store.tsx";
 import { Lightbox, type LightboxImage } from "../ui/Lightbox.tsx";
 import { Markdown, extractLocalMdImages } from "../ui/Markdown.tsx";
@@ -469,11 +469,13 @@ function StartHere({ chatId, agents }: { chatId: string; agents: Agent[] }) {
 
 /** Compact starter tasks shown directly under the agent's hello in a new 1:1 chat. */
 function StarterTasks({
+  tasks,
   hasMessages,
   busy,
   onPick,
   onHide,
 }: {
+  tasks: StarterTask[];
   hasMessages: boolean;
   busy: boolean;
   onPick: (task: StarterTask) => void;
@@ -488,7 +490,7 @@ function StarterTasks({
         </button>
       </div>
       <div className="starters-list">
-        {STARTER_TASKS.map((task) => (
+        {tasks.map((task) => (
           <button
             key={task.id}
             type="button"
@@ -828,7 +830,7 @@ function Conversation({ chatId, info, msgId, browserAgentId }: { chatId: string;
     if (e.type === "hello") load();
     if (e.type === "message" && e.chatId === chatId) {
       const isNew = !msgsRef.current.some((x) => x.id === e.message.id);
-      if (e.message.authorType === "user" && e.message.authorId === me.id) setHasSent(true);
+      if (isOwnWords(e.message, me.id)) setHasSent(true);
       setMsgs((l) => (l.some((x) => x.id === e.message.id) ? l : [...l, e.message]));
       if (e.message.authorType === "agent") {
         setTyping((t) => {
@@ -1214,13 +1216,14 @@ function Conversation({ chatId, info, msgId, browserAgentId }: { chatId: string;
             />
             {(() => {
               const isDirectAgentChat = chat.kind === "dm" && !!dmAgent && people.length === 1 && agentsHere.length === 1;
-              const userHasSent = hasSent || msgs.some((m) => m.authorType === "user" && m.authorId === me.id);
+              const userHasSent = hasSent || msgs.some((m) => isOwnWords(m, me.id));
+              const starterTasks = startersToShow(msgs.filter((m) => m.meta?.firstTask).map((m) => String(m.meta!.firstTask)));
               const showTemplateStartHere = isDirectAgentChat && !!dmAgent?.templateId && msgs.length === 0;
               if (showTemplateStartHere && typing.size === 0) {
                 return <StartHere chatId={chat.id} agents={agentsHere} />;
               }
-              if (loaded && isDirectAgentChat && startersEnabled && !startersHidden && !userHasSent && typing.size === 0) {
-                return <StarterTasks hasMessages={msgs.length > 0} busy={starterBusy} onPick={pickStarter} onHide={hideStarters} />;
+              if (loaded && isDirectAgentChat && startersEnabled && !startersHidden && !userHasSent && typing.size === 0 && starterTasks.length > 0) {
+                return <StarterTasks tasks={starterTasks} hasMessages={msgs.length > 0} busy={starterBusy} onPick={pickStarter} onHide={hideStarters} />;
               }
               if (!isDirectAgentChat && chat.kind !== "agents" && agentsHere.length > 0 && typing.size === 0 && !msgs.some((m) => m.authorType === "user")) {
                 return <StartHere chatId={chat.id} agents={agentsHere} />;
@@ -1955,6 +1958,7 @@ function Bubble({
           <span className="meta">
             {last && <time>{hhmm(m.ts)}</time>}
             {last && m.meta?.handoff && " · handed over"}
+            {last && m.meta?.firstTask && " · started for you"}
             {speaking && (
               <span className="speaking-mark" role="status" aria-live="polite">
                 <i aria-hidden="true" />

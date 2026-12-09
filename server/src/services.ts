@@ -402,10 +402,15 @@ export class Services {
     this.db.prepare("INSERT OR IGNORE INTO chat_starters_hidden(chat_id, user_id, ts) VALUES(?,?,?)").run(cid, uid, now());
   }
   userHasSentInChat(cid: string, uid: string): boolean {
-    return !!this.db.prepare("SELECT 1 FROM messages WHERE chat_id = ? AND author_type = 'user' AND author_id = ? LIMIT 1").get(cid, uid);
+    // a first task the workspace started for its owner does not count as the person writing
+    return !!this.db
+      .prepare("SELECT 1 FROM messages WHERE chat_id = ? AND author_type = 'user' AND author_id = ? AND json_extract(meta, '$.firstTask') IS NULL LIMIT 1")
+      .get(cid, uid);
   }
   userHasSentAnywhere(uid: string): boolean {
-    return !!this.db.prepare("SELECT 1 FROM messages WHERE author_type = 'user' AND author_id = ? LIMIT 1").get(uid);
+    return !!this.db
+      .prepare("SELECT 1 FROM messages WHERE author_type = 'user' AND author_id = ? AND json_extract(meta, '$.firstTask') IS NULL LIMIT 1")
+      .get(uid);
   }
 
   // ---------------------------------------------------------------- messages
