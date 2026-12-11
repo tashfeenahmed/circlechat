@@ -51,7 +51,7 @@ export function validateManagedCatalogUrl(raw: string): string {
 }
 
 /**
- * Explicit map from each built-in app id (all 32: GitHub + 31 APP_CATALOG presets)
+ * Explicit map from each built-in app id (all 33: GitHub + 32 APP_CATALOG presets)
  * to the Composio catalog slugs it supersedes. Verified against the live Composio v3.1 catalog.
  * Superseded entries stay hidden from browse/category views and partial search, and appear only on
  * an exact search for their name or slug with a hint pointing to the built-in app.
@@ -74,6 +74,7 @@ export const BUILTIN_CATALOG_SLUGS: Readonly<Record<string, readonly string[]>> 
   vercel: ["vercel", "vercel_mcp"],
   sentry: ["sentry", "sentry_mcp"],
   cloudflare: ["cloudflare", "cloudflare_api_key", "cloudflare_mcp"],
+  floo: ["floo"],
   // Chat
   slack: ["slack", "slackbot"],
   discord: ["discord", "discordbot"],
