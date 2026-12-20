@@ -169,6 +169,16 @@ export class Triggers {
     });
   }
 
+  private emitTrigger(t: Trigger | undefined): void {
+    if (!t) return;
+    const { secret, watchUrl: _wu, watchConfig: _wc, watchState: _ws, ...safe } = t;
+    this.svc.bus.emitEvent({
+      type: "trigger",
+      chatId: t.chatId,
+      trigger: { ...safe, hasSecret: !!secret, watch: watchSummary(t) },
+    });
+  }
+
   private checkWatchQuota(excludeId = ""): void {
     const active = (
       this.db
@@ -271,7 +281,7 @@ export class Triggers {
         now(),
       );
     const created = this.get(tid)!;
-    this.svc.bus.emitEvent({ type: "trigger", chatId: created.chatId, trigger: created });
+    this.emitTrigger(created);
     return created;
   }
   update(tid: string, patch: Partial<Trigger> & { watch?: WatchPatch | null }): Trigger {
@@ -398,7 +408,7 @@ export class Triggers {
     const updated = this.get(tid)!;
     if (!t.enabled && updated.enabled) this.markPauseNoticesResumed(updated.id, updated.chatId);
     this.refreshScheduleCards(updated.id);
-    this.svc.bus.emitEvent({ type: "trigger", chatId: updated.chatId, trigger: updated });
+    this.emitTrigger(updated);
     return updated;
   }
   remove(tid: string): void {
@@ -780,7 +790,7 @@ export class Triggers {
           this.db.prepare("UPDATE triggers SET watch_state = ?, fail_streak = 0 WHERE id = ?").run(JSON.stringify(nextState), tid);
           this.record(tid, "baseline", `Baseline saved (${host})`, { url: latest.watchUrl, host, checkedAt });
           this.refreshScheduleCards(tid);
-          this.svc.bus.emitEvent({ type: "trigger", chatId: latest.chatId, trigger: this.get(tid) });
+          this.emitTrigger(this.get(tid));
           return { status: "baseline", checkedAt };
         }
 
@@ -793,7 +803,7 @@ export class Triggers {
           this.db.prepare("UPDATE triggers SET watch_state = ?, fail_streak = 0 WHERE id = ?").run(JSON.stringify(nextState), tid);
           this.record(tid, "unchanged", `No change (${host})`, { url: latest.watchUrl, host, checkedAt });
           this.refreshScheduleCards(tid);
-          this.svc.bus.emitEvent({ type: "trigger", chatId: latest.chatId, trigger: this.get(tid) });
+          this.emitTrigger(this.get(tid));
           return { status: "unchanged", checkedAt };
         }
 
@@ -817,7 +827,7 @@ export class Triggers {
           summary,
         );
         this.refreshScheduleCards(tid);
-        this.svc.bus.emitEvent({ type: "trigger", chatId: latest.chatId, trigger: this.get(tid) });
+        this.emitTrigger(this.get(tid));
         return { status: "changed", checkedAt, changedAt: checkedAt };
       } catch (e) {
         if (this.stopped) return { status: "unchanged", checkedAt };
@@ -858,7 +868,7 @@ export class Triggers {
       this.db.prepare("UPDATE trigger_runs SET status = 'delivered', error = '' WHERE id = ?").run(runId);
       if (t.failStreak !== 0) this.db.prepare("UPDATE triggers SET fail_streak = 0 WHERE id = ?").run(tid);
       this.refreshScheduleCards(tid);
-      this.svc.bus.emitEvent({ type: "trigger", chatId: t.chatId, trigger: this.get(tid) });
+      this.emitTrigger(this.get(tid));
       return;
     }
     const reason = (error || "delivery failed").trim().slice(0, 200);
@@ -879,7 +889,7 @@ export class Triggers {
       }
     }
     this.refreshScheduleCards(tid);
-    this.svc.bus.emitEvent({ type: "trigger", chatId: t.chatId, trigger: this.get(tid) });
+    this.emitTrigger(this.get(tid));
   }
 
   private markPauseNoticesResumed(tid: string, chatId: string): void {
@@ -899,7 +909,7 @@ export class Triggers {
         if (at.getTime() < t.runAt) continue;
         this.db.prepare("UPDATE triggers SET enabled = 0, paused_reason = 'ended' WHERE id = ?").run(t.id);
         this.refreshScheduleCards(t.id);
-        this.svc.bus.emitEvent({ type: "trigger", chatId: t.chatId, trigger: this.get(t.id) });
+        this.emitTrigger(this.get(t.id));
         this.fire(t, { at: at.toISOString() }, false, false);
         fired++;
         continue;
@@ -907,7 +917,7 @@ export class Triggers {
       if (t.untilTs > 0 && at.getTime() > t.untilTs) {
         this.db.prepare("UPDATE triggers SET enabled = 0, paused_reason = 'ended' WHERE id = ?").run(t.id);
         this.refreshScheduleCards(t.id);
-        this.svc.bus.emitEvent({ type: "trigger", chatId: t.chatId, trigger: this.get(t.id) });
+        this.emitTrigger(this.get(t.id));
         continue;
       }
       const minute = wallMinuteKey(at, t.tz);
