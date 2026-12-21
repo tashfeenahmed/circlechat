@@ -134,6 +134,8 @@ export class BrowserManager {
   private backend: BrowserBackend;
   private slots = new Map<string, AgentBrowserSlot>();
   private starting = new Map<string, Promise<AgentBrowserSlot>>();
+  private pendingStarts = new Map<string, Promise<AgentBrowserSlot>>();
+  private reservedSlots = new Set<string>();
   private slotQueue: (() => void)[] = [];
   private actionTimes = new Map<string, number[]>(); // agentId -> timestamps in window
   private image: BrowserImageStatus = { state: "not_built", updatedAt: 0 };
@@ -641,18 +643,26 @@ export class BrowserManager {
 
   // ---------------------------------------------------------------- lifecycle & concurrency slots
   private activeSlotCount(): number {
-    return this.slots.size + this.starting.size;
+    let count = this.slots.size;
+    for (const aid of this.reservedSlots) {
+      if (!this.slots.has(aid)) count++;
+    }
+    return count;
   }
 
-  private async waitForSlot(agentId: string): Promise<void> {
-    const max = this.maxBrowsersSetting();
-    if (this.activeSlotCount() < max) return;
+  private async acquireSlot(agentId: string): Promise<void> {
+    if (this.slots.has(agentId) || this.reservedSlots.has(agentId)) return;
+    if (this.activeSlotCount() < this.maxBrowsersSetting()) {
+      this.reservedSlots.add(agentId);
+      return;
+    }
     const timeoutMs = this.opts.slotWaitMs ?? SLOT_WAIT_MS;
     const deadline = Date.now() + timeoutMs;
-    while (this.activeSlotCount() >= max) {
+    while (this.activeSlotCount() >= this.maxBrowsersSetting()) {
+      if (this.stopped || this.closing) throw new Error("Browser manager is shutting down");
       const rem = deadline - Date.now();
       if (rem <= 0) {
-        throw new Error(`All browser slots are busy (limit: ${max} at once). Try again once another agent finishes browsing.`);
+        throw new Error(`All browser slots are busy (limit: ${this.maxBrowsersSetting()} at once). Try again once another agent finishes browsing.`);
       }
       await new Promise<void>((resolve) => {
         let done = false;
@@ -670,8 +680,10 @@ export class BrowserManager {
         timer.unref();
         this.slotQueue.push(wake);
       });
-      if (this.slots.has(agentId)) return;
+      if (this.stopped || this.closing) throw new Error("Browser manager is shutting down");
+      if (this.slots.has(agentId) || this.reservedSlots.has(agentId)) return;
     }
+    this.reservedSlots.add(agentId);
   }
 
   private wakeSlotWaiter(): void {
@@ -704,83 +716,108 @@ export class BrowserManager {
       this.armIdle(existing);
       return existing;
     }
-    const inflight = this.starting.get(agentId);
+    const inflight = this.pendingStarts.get(agentId) ?? this.starting.get(agentId);
     if (inflight) return inflight;
 
-    const avail = await this.availability();
-    if (!avail.available) throw new Error(avail.reason);
+    const pending = (async (): Promise<AgentBrowserSlot> => {
+      const avail = await this.availability();
+      if (!avail.available) throw new Error(avail.reason);
 
-    const a = this.svc.agent(agentId);
-    if (!a) throw new Error("agent not found");
+      const a = this.svc.agent(agentId);
+      if (!a) throw new Error("agent not found");
 
-    // Wait for any in-flight (or needed) browser image build before acquiring a slot.
-    await this.waitForImagesBeforeStart();
-    if (this.stopped || this.closing) throw new Error("Browser manager is shutting down");
-    if (this.slots.has(agentId)) return this.slots.get(agentId)!;
+      // Wait for any in-flight (or needed) browser image build before acquiring a slot.
+      await this.waitForImagesBeforeStart();
+      if (this.stopped || this.closing) throw new Error("Browser manager is shutting down");
+      if (this.slots.has(agentId)) return this.slots.get(agentId)!;
 
-    await this.waitForSlot(agentId);
-    if (this.stopped || this.closing) throw new Error("Browser manager is shutting down");
-    if (this.slots.has(agentId)) return this.slots.get(agentId)!;
-
-    const { home } = agentDirs(this.opts.dataDir, a.id);
-    const downloadsDir = join(home, "downloads");
-    mkdirSync(downloadsDir, { recursive: true, mode: 0o700 });
-
-    const startPromise = (async () => {
-      this.bus.emitEvent({
-        type: "browser_status",
-        agentId: a.id,
-        chatId,
-        status: { state: "starting", url: "", title: "", chatId, controlBy: null, viewers: 0, lastActiveAt: now() },
-      });
-      const instance = await this.backend.start({
-        agentId: a.id,
-        handle: a.handle,
-        downloadsDir,
-        egressMode: this.egressMode(),
-        egressAllow: this.egressAllow(),
-      });
-      if (this.stopped || this.closing) {
-        await instance.close().catch(() => {});
-        throw new Error("Browser manager is shutting down");
-      }
-      const st = await instance.state().catch(() => ({ url: "about:blank", title: "", tabs: [], activeTab: 1, sandbox: instance.sandbox }));
-      if (this.stopped || this.closing) {
-        await instance.close().catch(() => {});
-        throw new Error("Browser manager is shutting down");
-      }
-      const slot: AgentBrowserSlot = {
-        agentId: a.id,
-        handle: a.handle,
-        instance,
-        status: {
-          state: "idle",
-          url: st.url,
-          title: st.title,
-          chatId,
-          controlBy: null,
-          needsPerson: null,
-          currentAction: null,
-          viewers: 0,
-          lastActiveAt: now(),
-          sandbox: st.sandbox ?? instance.sandbox,
-        },
-        viewers: new Set(),
-        screencastMode: "panel",
-        recentActions: [],
-        askWaiters: [],
+      await this.acquireSlot(agentId);
+      let released = false;
+      const releaseSlot = () => {
+        if (released) return;
+        released = true;
+        this.reservedSlots.delete(a.id);
+        this.wakeSlotWaiter();
       };
-      this.slots.set(a.id, slot);
-      this.armIdle(slot);
-      this.emitStatus(slot);
-      return slot;
+
+      try {
+        if (this.stopped || this.closing) throw new Error("Browser manager is shutting down");
+        if (this.slots.has(agentId)) {
+          releaseSlot();
+          return this.slots.get(agentId)!;
+        }
+
+        const { home } = agentDirs(this.opts.dataDir, a.id);
+        const downloadsDir = join(home, "downloads");
+        mkdirSync(downloadsDir, { recursive: true, mode: 0o700 });
+
+        const startPromise = (async () => {
+          this.bus.emitEvent({
+            type: "browser_status",
+            agentId: a.id,
+            chatId,
+            status: { state: "starting", url: "", title: "", chatId, controlBy: null, viewers: 0, lastActiveAt: now() },
+          });
+          const instance = await this.backend.start({
+            agentId: a.id,
+            handle: a.handle,
+            downloadsDir,
+            egressMode: this.egressMode(),
+            egressAllow: this.egressAllow(),
+          });
+          if (this.stopped || this.closing) {
+            await instance.close().catch(() => {});
+            throw new Error("Browser manager is shutting down");
+          }
+          const st = await instance.state().catch(() => ({ url: "about:blank", title: "", tabs: [], activeTab: 1, sandbox: instance.sandbox }));
+          if (this.stopped || this.closing) {
+            await instance.close().catch(() => {});
+            throw new Error("Browser manager is shutting down");
+          }
+          const slot: AgentBrowserSlot = {
+            agentId: a.id,
+            handle: a.handle,
+            instance,
+            status: {
+              state: "idle",
+              url: st.url,
+              title: st.title,
+              chatId,
+              controlBy: null,
+              needsPerson: null,
+              currentAction: null,
+              viewers: 0,
+              lastActiveAt: now(),
+              sandbox: st.sandbox ?? instance.sandbox,
+            },
+            viewers: new Set(),
+            screencastMode: "panel",
+            recentActions: [],
+            askWaiters: [],
+          };
+          this.slots.set(a.id, slot);
+          this.armIdle(slot);
+          this.emitStatus(slot);
+          return slot;
+        })().finally(() => {
+          this.starting.delete(a.id);
+          releaseSlot();
+        });
+
+        this.starting.set(a.id, startPromise);
+        return await startPromise;
+      } catch (e) {
+        releaseSlot();
+        throw e;
+      }
     })().finally(() => {
-      this.starting.delete(a.id);
-      this.wakeSlotWaiter();
+      if (this.pendingStarts.get(agentId) === pending) {
+        this.pendingStarts.delete(agentId);
+      }
     });
 
-    this.starting.set(a.id, startPromise);
-    return startPromise;
+    this.pendingStarts.set(agentId, pending);
+    return pending;
   }
 
   async startForPerson(agentId: string): Promise<BrowserStatus> {
@@ -841,7 +878,7 @@ export class BrowserManager {
     this.closing = true;
     try {
       while (this.slotQueue.length) this.slotQueue.shift()?.();
-      const pendingWork: Promise<unknown>[] = [...this.starting.values()];
+      const pendingWork: Promise<unknown>[] = [...this.pendingStarts.values(), ...this.starting.values()];
       if (this.buildPromise) pendingWork.push(this.buildPromise);
       if (this.initPromise) pendingWork.push(this.initPromise);
       if (pendingWork.length > 0) {

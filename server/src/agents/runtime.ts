@@ -693,13 +693,17 @@ export class AgentWorker {
     session.primed = true;
     session.lastSeenTs = now();
     let timer: NodeJS.Timeout | undefined;
+    let timedOut = false;
     try {
       const turn = conn.prompt(session.sessionId, text);
+      void turn.catch(() => {});
       const timeout = new Promise<never>((_, rej) => {
         timer = setTimeout(() => {
+          timedOut = true;
           conn.cancel(session.sessionId);
           rej(new Error("turn took too long and was stopped"));
         }, this.rt.opts.turnTimeoutMs);
+        timer.unref?.();
       });
       let r = await Promise.race([turn, timeout]);
       if (this.stopping || this.rt.isShuttingDown) return "done";
@@ -709,7 +713,9 @@ export class AgentWorker {
       if (r.stopReason !== "cancelled" && looksLikeTextToolCall(reply)) {
         this.log({ kind: "lifecycle", text: "the reply was a tool call written as text; asked again" }, d.chatId);
         this.replyBuf.set(session.sessionId, "");
-        r = await Promise.race([conn.prompt(session.sessionId, TOOL_CALL_REMINDER), timeout]);
+        const retryTurn = conn.prompt(session.sessionId, TOOL_CALL_REMINDER);
+        void retryTurn.catch(() => {});
+        r = await Promise.race([retryTurn, timeout]);
         if (this.stopping || this.rt.isShuttingDown) return "done";
         reply = (this.replyBuf.get(session.sessionId) ?? "").trim();
         textCall = looksLikeTextToolCall(reply);
@@ -743,6 +749,11 @@ export class AgentWorker {
     } catch (e) {
       if (this.stopping || this.rt.isShuttingDown) return "done";
       const msg = (e as Error).message;
+      if (timedOut && this.conn === conn) {
+        // Kill and drop a timed-out engine process so a wedged session cannot block later deliveries.
+        this.dropConnection(conn, this.proc, msg);
+        this.setState("stopped", msg);
+      }
       this.svc.setDeliveryState(d.id, "failed", msg);
       // Never retry a whole turn automatically: it may have had side effects.
       this.svc.insertMessage({
