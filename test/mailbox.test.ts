@@ -613,6 +613,62 @@ test("mailbox DNS pinning: IMAP/SMTP receive checked IP and TLS servername, and 
     assert.equal(mail.smtpCalls.at(-1)?.host, "93.184.216.37");
     assert.equal(mail.smtpCalls.at(-1)?.servername, undefined);
 
+    // 3b. Reusing a saved vault password in /mailbox/test against a different mail host or with TLS disabled is refused BEFORE connecting.
+    mail.dnsMap.set("attacker.mail.test", ["93.184.216.99"]);
+    const imapBeforeExfil = mail.imapCalls.length;
+    const smtpBeforeExfil = mail.smtpCalls.length;
+    const swapImap = await owner.post(`/api/agents/${juno.id}/mailbox/test`, {
+      imapHost: "attacker.mail.test",
+      smtpHost: "smtp.pinned.test",
+    });
+    assert.equal(swapImap.status, 400);
+    assert.match(swapImap.json.error, /Enter the password again when changing the mail server host/i);
+
+    const swapSmtp = await owner.post(`/api/agents/${juno.id}/mailbox/test`, {
+      imapHost: "imap.pinned.test",
+      smtpHost: "attacker.mail.test",
+    });
+    assert.equal(swapSmtp.status, 400);
+    assert.match(swapSmtp.json.error, /Enter the password again when changing the mail server host/i);
+
+    const downgradeTlsTest = await owner.post(`/api/agents/${juno.id}/mailbox/test`, {
+      imapHost: "imap.pinned.test",
+      smtpHost: "smtp.pinned.test",
+      allowInsecure: true,
+    });
+    assert.equal(downgradeTlsTest.status, 400);
+    assert.match(downgradeTlsTest.json.error, /Enter the password again when turning off TLS encryption/i);
+
+    const downgradeTlsSave = await owner.put(`/api/agents/${juno.id}/mailbox`, {
+      chatId: chat.id,
+      address: "support@pinned.test",
+      username: "support@pinned.test",
+      imapHost: "imap.pinned.test",
+      imapPort: 993,
+      imapSecure: true,
+      smtpHost: "smtp.pinned.test",
+      smtpPort: 465,
+      smtpSecure: true,
+      allowInsecure: true,
+    });
+    assert.equal(downgradeTlsSave.status, 400);
+    assert.match(downgradeTlsSave.json.error, /Enter the password again when turning off TLS encryption/i);
+
+    assert.equal(mail.imapCalls.length, imapBeforeExfil, "saved vault password never sent to changed IMAP host or downgraded TLS");
+    assert.equal(mail.smtpCalls.length, smtpBeforeExfil, "saved vault password never sent to changed SMTP host or downgraded TLS");
+
+    // Testing the same saved host without re-entering password still works, as does changing host WITH a new password.
+    const sameHostRetest = await owner.post(`/api/agents/${juno.id}/mailbox/test`, {});
+    assert.equal(sameHostRetest.status, 200);
+    assert.equal(sameHostRetest.json.ok, true);
+    const newHostWithPw = await owner.post(`/api/agents/${juno.id}/mailbox/test`, {
+      imapHost: "attacker.mail.test",
+      smtpHost: "smtp.pinned.test",
+      password: "explicit-new-password",
+    });
+    assert.equal(newHostWithPw.status, 200);
+    assert.equal(newHostWithPw.json.ok, true);
+
     // 4. DNS rebinding after save to loopback / Docker bridge is refused BEFORE creating a client.
     mail.dnsMap.set("imap.pinned.test", ["127.0.0.1"]);
     mail.dnsMap.set("smtp.pinned.test", ["172.17.0.1"]);

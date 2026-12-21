@@ -1152,9 +1152,14 @@ export class MailboxManager {
       return this.viewOf(this.getRecord(existing.id)!);
     }
 
-    // Moving a saved password to another mail host requires re-entering the password.
-    if (existing && !input.password && (imapHost !== existing.imapHost || smtpHost !== existing.smtpHost)) {
-      throw new Error("Enter the password again when changing the mail server host");
+    // Moving a saved password to another mail host or turning off TLS requires re-entering the password.
+    if (existing && !input.password) {
+      if (imapHost.toLowerCase() !== existing.imapHost.toLowerCase() || smtpHost.toLowerCase() !== existing.smtpHost.toLowerCase()) {
+        throw new Error("Enter the password again when changing the mail server host");
+      }
+      if (allowInsecure && !existing.allowInsecure) {
+        throw new Error("Enter the password again when turning off TLS encryption");
+      }
     }
     const passwordEnc = input.password ? this.sealPassword(input.password) : existing!.passwordEnc;
 
@@ -1449,22 +1454,6 @@ export class MailboxManager {
     const useOAuth = !input.password && !!existing && isOAuthMailboxAuthKind(existing.authKind);
     const address = String(useOAuth ? existing.address : (input.address ?? existing?.address ?? "")).trim();
     const username = String(useOAuth ? existing.username : (input.username ?? existing?.username ?? address)).trim();
-    let password = "";
-    let accessToken = "";
-    let refreshToken = "";
-    if (useOAuth) {
-      const tok = await this.getOAuthAccessToken(existing.id);
-      accessToken = tok.accessToken;
-      if (existing.oauthTokensEnc) {
-        try {
-          refreshToken = this.openOAuthTokens(existing.oauthTokensEnc).refreshToken;
-        } catch {}
-      }
-    } else {
-      password = input.password ? String(input.password) : existing && existing.passwordEnc ? this.openPassword(existing.passwordEnc) : "";
-      if (!password) throw new Error("Password is required");
-    }
-
     const imapHostRaw = String(useOAuth ? existing.imapHost : (input.imapHost ?? existing?.imapHost ?? ""));
     const smtpHostRaw = String(useOAuth ? existing.smtpHost : (input.smtpHost ?? existing?.smtpHost ?? ""));
     const imapPortRaw = useOAuth ? existing.imapPort : (input.imapPort ?? existing?.imapPort ?? 993);
@@ -1488,6 +1477,30 @@ export class MailboxManager {
       allowPrivateNet,
       allowInsecure,
     });
+
+    let password = "";
+    let accessToken = "";
+    let refreshToken = "";
+    if (useOAuth) {
+      const tok = await this.getOAuthAccessToken(existing.id);
+      accessToken = tok.accessToken;
+      if (existing.oauthTokensEnc) {
+        try {
+          refreshToken = this.openOAuthTokens(existing.oauthTokensEnc).refreshToken;
+        } catch {}
+      }
+    } else {
+      if (existing && !input.password) {
+        if (imapHost.toLowerCase() !== existing.imapHost.toLowerCase() || smtpHost.toLowerCase() !== existing.smtpHost.toLowerCase()) {
+          throw new Error("Enter the password again when changing the mail server host");
+        }
+        if (allowInsecure && !existing.allowInsecure) {
+          throw new Error("Enter the password again when turning off TLS encryption");
+        }
+      }
+      password = input.password ? String(input.password) : existing && existing.passwordEnc ? this.openPassword(existing.passwordEnc) : "";
+      if (!password) throw new Error("Password is required");
+    }
     const requireTls = !allowInsecure;
     const hosted = this.opts.isHosted();
     const authFields = accessToken ? { accessToken } : { pass: password };

@@ -357,10 +357,9 @@ export class Gateway {
         }
         used.add(finalName);
         const def = buildCatalogToolDef(c, cfg, td, finalName, this);
+        if (this.decide(def, ctx.chatId, ctx.agent.autonomy) === "off") continue;
         if (enabledSet.has(td.toolName)) {
-          if (this.decide(def, ctx.chatId, ctx.agent.autonomy) === "off") {
-            unloaded.push({ def, appName: c.name, slug: String(cfg.slug ?? ""), rawSlug: td.slug });
-          } else if (loaded.length < MAX_CATALOG_TOOLS_PER_AGENT) {
+          if (loaded.length < MAX_CATALOG_TOOLS_PER_AGENT) {
             loaded.push(def);
           } else {
             trimmedCount++;
@@ -1989,6 +1988,18 @@ export class Gateway {
         ? (t.category === "core" ? "" : "allowed by rule")
         : "";
     const safeArgs = t.sanitizeArgs ? t.sanitizeArgs(args ?? {}, ctx) : args;
+    if (decision === "off") {
+      appendToolCall(this.db, {
+        agentId: ctx.agent.id,
+        chatId: ctx.chatId,
+        tool: name,
+        args: safeArgs,
+        asIdentity: identity,
+        approval: "turned off by rule",
+        status: "blocked",
+      });
+      return { text: `Tool ${name} is turned off in this chat.`, isError: true };
+    }
     if (decision === "block") {
       appendToolCall(this.db, {
         agentId: ctx.agent.id,
@@ -2405,9 +2416,17 @@ function connectionTools(c: any, gw: Gateway): ToolDef[] {
       return text ? JSON.parse(text) : {};
     };
     const repoOk = (repo: string) => {
-      if (repos.length && !repos.includes(repo)) throw new Error(`repo ${repo} is not connected (allowed: ${repos.join(", ")})`);
-      if (!/^[\w.-]+\/[\w.-]+$/.test(repo)) throw new Error("repo must look like owner/name");
-      return repo;
+      const clean = String(repo ?? "");
+      if (repos.length && !repos.includes(clean)) throw new Error(`repo ${clean} is not connected (allowed: ${repos.join(", ")})`);
+      if (!/^[\w.-]+\/[\w.-]+$/.test(clean)) throw new Error("repo must look like owner/name");
+      const [owner, name] = clean.split("/");
+      if (owner === "." || owner === ".." || name === "." || name === "..") throw new Error("repo must look like owner/name");
+      return clean;
+    };
+    const numOk = (raw: unknown) => {
+      const n = Number(raw);
+      if (!Number.isInteger(n) || n < 1) throw new Error("number must be a positive integer");
+      return n;
     };
     const R = str("owner/name");
     return [
@@ -2417,9 +2436,13 @@ function connectionTools(c: any, gw: Gateway): ToolDef[] {
         resource,
         description: "List open issues in a repo.",
         inputSchema: S({ repo: R, state: { type: "string", enum: ["open", "closed", "all"] } }, ["repo"]),
-        run: async (a) =>
-          (await gh("GET", `/repos/${repoOk(a.repo)}/issues?state=${a.state ?? "open"}&per_page=30`)).map((i: any) => `#${i.number} ${i.title}`).join("\n") ||
-          "(none)",
+        run: async (a) => {
+          const state = a.state === "closed" || a.state === "all" ? a.state : "open";
+          return (
+            (await gh("GET", `/repos/${repoOk(a.repo)}/issues?state=${state}&per_page=30`)).map((i: any) => `#${i.number} ${i.title}`).join("\n") ||
+            "(none)"
+          );
+        },
       },
       {
         name: "github_get_issue",
@@ -2428,7 +2451,7 @@ function connectionTools(c: any, gw: Gateway): ToolDef[] {
         description: "Read an issue or pull request with its body.",
         inputSchema: S({ repo: R, number: num("issue number") }, ["repo", "number"]),
         run: async (a) => {
-          const i = await gh("GET", `/repos/${repoOk(a.repo)}/issues/${Number(a.number)}`);
+          const i = await gh("GET", `/repos/${repoOk(a.repo)}/issues/${numOk(a.number)}`);
           return `#${i.number} ${i.title}\n\n${i.body ?? ""}`;
         },
       },
@@ -2450,7 +2473,7 @@ function connectionTools(c: any, gw: Gateway): ToolDef[] {
         description: "Comment on an issue or pull request.",
         inputSchema: S({ repo: R, number: num("issue or PR number"), body: str("comment") }, ["repo", "number", "body"]),
         run: async (a) => {
-          const r = await gh("POST", `/repos/${repoOk(a.repo)}/issues/${Number(a.number)}/comments`, { body: a.body });
+          const r = await gh("POST", `/repos/${repoOk(a.repo)}/issues/${numOk(a.number)}/comments`, { body: a.body });
           return `Commented: ${r.html_url ?? "ok"}`;
         },
       },
@@ -2477,7 +2500,7 @@ function connectionTools(c: any, gw: Gateway): ToolDef[] {
         description: "Merge a pull request.",
         inputSchema: S({ repo: R, number: num("PR number") }, ["repo", "number"]),
         run: async (a) => {
-          await gh("PUT", `/repos/${repoOk(a.repo)}/pulls/${Number(a.number)}/merge`, {});
+          await gh("PUT", `/repos/${repoOk(a.repo)}/pulls/${numOk(a.number)}/merge`, {});
           return "Merged.";
         },
       },

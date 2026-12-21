@@ -422,12 +422,40 @@ export function useSsoToken(app: App, tok: string): { userId: string } | { error
   return { userId: u.id };
 }
 
+/** Build a validated control-plane URL confined to `/api/hosted/<instanceId>/`. */
+export function resolveHostingUrl(consoleUrl: string, instanceId: string, path: string): string {
+  const raw = String(path ?? "");
+  if (/[\r\n\x00-\x1f?#\\]/.test(raw)) throw new Error("invalid hosting path");
+  const clean = raw.replace(/^\/+/, "");
+  if (clean) {
+    for (const seg of clean.split("/")) {
+      if (!seg) continue;
+      let decoded = seg;
+      try {
+        decoded = decodeURIComponent(seg);
+      } catch {
+        throw new Error("invalid hosting path");
+      }
+      if (seg === "." || seg === ".." || decoded === "." || decoded === ".." || /[/\\?#\x00-\x1f]/.test(decoded)) {
+        throw new Error("invalid hosting path");
+      }
+    }
+  }
+  const base = new URL(consoleUrl.replace(/\/+$/, ""));
+  const prefix = `${base.pathname.replace(/\/+$/, "")}/api/hosted/${encodeURIComponent(instanceId)}/`;
+  const target = new URL(`${base.origin}${prefix}${clean}`);
+  if (target.origin !== base.origin || !target.pathname.startsWith(prefix)) {
+    throw new Error("invalid hosting path");
+  }
+  return target.toString();
+}
+
 /** Forward a Settings > Hosting call to the control plane, adding the secret server side. */
 export async function hostingFetch(app: App, path: string, init: { method: string; body?: string; contentType?: string }): Promise<Response> {
   const h = hosting(app);
   if (!h) throw new Error("not a hosted workspace");
-  const clean = path.replace(/^\/+/, "").replace(/\.\.+/g, "");
-  return fetch(`${h.consoleUrl}/api/hosted/${encodeURIComponent(h.instanceId)}/${clean}`, {
+  const targetUrl = resolveHostingUrl(h.consoleUrl, h.instanceId, path);
+  return fetch(targetUrl, {
     method: init.method,
     headers: { authorization: `Bearer ${h.secret}`, ...(init.body ? { "content-type": init.contentType ?? "application/json" } : {}) },
     body: init.body,

@@ -331,8 +331,13 @@ test("model proxy: engines get a stand-in token, the proxy adds the real key and
     await fetch(`${an.provider.baseUrl}/v1/messages`, { method: "POST", headers: { "x-api-key": an.provider.apiKey }, body: "{}" });
     assert.equal(seen.at(-1).url, "/v1/messages");
     assert.equal(seen.at(-1).xkey, "sk-ant-real");
-    // the path can't leave the provider
+    // the path can't leave the provider or escape its base path prefix (including URL-encoded dot segments)
     assert.throws(() => proxy.upstream(real, "v1", "/../../etc"), /bad path/);
+    assert.throws(() => proxy.upstream(real, "v1", "/%2e%2e/admin"), /bad path/);
+    assert.throws(() => proxy.upstream(real, "v1", "/.%2e/admin"), /bad path/);
+    assert.throws(() => proxy.upstream(real, "v1", "/foo%2f..%2fadmin"), /bad path/);
+    assert.throws(() => proxy.upstream(real, "v1", "/\\..\\admin"), /bad path/);
+    assert.throws(() => proxy.upstream(real, "v1", "-other/chat"), /bad path/);
     assert.equal(new URL(proxy.upstream(real, "v1", "/@evil.example.com/x")).host, new URL(up).host, "an @ in the path stays on the provider");
     // a revoked or unknown token gets nothing
     proxy.revokeAgent("a_1");
@@ -1003,4 +1008,84 @@ test("voice: VoiceModeSession state machine transitions, calling, timer, minimis
   await advance(1_500);
   assert.equal(s2.snapshot.state, "ended");
   assert.equal(s2.snapshot.endReason, "no_speech");
+});
+
+test("push subscription validation blocks internal, loopback, metadata and credentialed endpoints", async () => {
+  const { validatePushSubscription } = await import("../server/src/push.ts");
+  const keys = { p256dh: "A".repeat(40), auth: "B".repeat(20) };
+
+  // Public push service endpoints remain valid
+  for (const good of [
+    "https://fcm.googleapis.com/fcm/send/abc123",
+    "https://updates.push.services.mozilla.com/wpush/v2/xyz",
+    "https://push.test/sub/1",
+  ]) {
+    const out = validatePushSubscription({ endpoint: good, keys });
+    assert.equal(out.endpoint, good);
+  }
+
+  // Loopback, private, link-local/metadata, local/internal hostnames, single-label names, and credentials are rejected
+  for (const bad of [
+    "https://localhost/push",
+    "https://sub.localhost/push",
+    "https://127.0.0.1/push",
+    "https://[::1]/push",
+    "https://169.254.169.254/latest/meta-data",
+    "https://10.0.0.1/push",
+    "https://172.16.0.1/push",
+    "https://192.168.1.1/push",
+    "https://metadata.google.internal/computeMetadata/v1",
+    "https://host.docker.internal/push",
+    "https://printer.local/push",
+    "https://bproxy/push",
+    "https://user:pass@fcm.googleapis.com/fcm/send/abc",
+  ]) {
+    assert.throws(() => validatePushSubscription({ endpoint: bad, keys }), /public internet host|credentials/i, `should reject ${bad}`);
+  }
+});
+
+test("github connection tool rejects repo path traversal and invalid issue numbers", async () => {
+  const { openDb } = await import("../server/src/db.ts");
+  const { Vault } = await import("../server/src/crypto.ts");
+  const { Bus } = await import("../server/src/bus.ts");
+  const { Services } = await import("../server/src/services.ts");
+  const { Gateway } = await import("../server/src/gateway.ts");
+  const { mkdtempSync, rmSync } = await import("node:fs");
+  const { join } = await import("node:path");
+  const { tmpdir } = await import("node:os");
+  const { randomBytes } = await import("node:crypto");
+
+  const dir = mkdtempSync(join(tmpdir(), "cc-gh-unit-"));
+  const db = openDb(join(dir, "test.db"));
+  try {
+    const bus = new Bus();
+    const svc = new Services(db, bus);
+    const vault = new Vault(randomBytes(32).toString("base64url"));
+    const gw = new Gateway(db, svc, vault, { dataDir: dir });
+    db.prepare(
+      `INSERT INTO agents(id, handle, name, role_title, style, colour, engine, model, instructions, autonomy, sandbox, email, budget_cents, created_by, created_at)
+       VALUES('a_1','pip','Pip','Helper','classic','coral','hermes','','','act','local','pip@agents.local',0,'u_1',1)`,
+    ).run();
+    const chatId = svc.createChat("group", "Dev", "u_1", [{ type: "agent", id: "a_1" }]);
+    const sid = gw.putSecret("gh", "ghp_" + "x".repeat(36));
+    db.prepare(
+      `INSERT INTO connections(id, app, name, identity, owner_user_id, secret_id, config, status, created_at)
+       VALUES('conn_gh','github','GitHub','agent','',?,'{"apiBase":"http://127.0.0.1:1"}','ok',1)`,
+    ).run(sid);
+    gw.setGrants("connection", "conn_gh", [{ type: "workspace" }]);
+
+    const ctx = { agent: svc.agent("a_1")!, chatId, requester: { type: "user", id: "u_1" } };
+    for (const badRepo of ["../user", "../..", "owner/..", "./repo", "owner/."]) {
+      const res = await gw.call("github_list_issues", { repo: badRepo }, ctx);
+      assert.equal(res.isError, true, `should reject repo ${badRepo}`);
+      assert.match(res.text, /owner\/name/);
+    }
+    const badNum = await gw.call("github_get_issue", { repo: "lumen/site", number: "not-a-number" }, ctx);
+    assert.equal(badNum.isError, true);
+    assert.match(badNum.text, /positive integer/);
+    await gw.closeAll();
+  } finally {
+    db.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
