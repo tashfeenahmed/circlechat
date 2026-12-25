@@ -27,6 +27,7 @@ import { ComposioService } from "./composio.ts";
 import { AppEvents } from "./events.ts";
 import { WebSearch, type BuiltinSearch, type SearchProviderId } from "./websearch.ts";
 import type { WatchDeps } from "./watch.ts";
+import { SetupCards } from "./setupCards.ts";
 
 const execFileP = promisify(execFile);
 
@@ -116,6 +117,7 @@ export class App {
   composio: ComposioService;
   web: WebSearch;
   events: AppEvents;
+  setup: SetupCards;
   bridges = new Map<string, SlackBridge>();
   telegram: TelegramManager;
   chatApps: ChatApps;
@@ -242,6 +244,8 @@ export class App {
       pollMs: cfg.eventPollMs,
     });
     this.gateway.events = this.events;
+    this.setup = new SetupCards(this.db, this.svc, this.gateway, this.composio);
+    this.gateway.setup = this.setup;
   }
 
   start(): void {

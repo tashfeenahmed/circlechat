@@ -486,6 +486,21 @@ CREATE TABLE IF NOT EXISTS catalog_calls (
   day TEXT PRIMARY KEY,
   count INTEGER NOT NULL DEFAULT 0
 );
+
+-- cards an agent posts to connect an app or set up an agent; id = the message id
+CREATE TABLE IF NOT EXISTS setup_cards (
+  id TEXT PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE,
+  chat_id TEXT NOT NULL,
+  agent_id TEXT NOT NULL,
+  target_key TEXT NOT NULL,
+  state TEXT NOT NULL DEFAULT 'waiting',
+  goal_id TEXT NOT NULL DEFAULT '',
+  created_at INTEGER NOT NULL,
+  expires_at INTEGER NOT NULL,
+  decided_by TEXT NOT NULL DEFAULT '',
+  decided_at INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS setup_cards_chat ON setup_cards(chat_id, target_key, state);
 `;
 
 // Columns added to existing tables after 2.0. CREATE TABLE IF NOT EXISTS does not change a table that
@@ -524,6 +539,7 @@ const ADDED_COLUMNS: [table: string, column: string, definition: string][] = [
   ["triggers", "event_config", "TEXT NOT NULL DEFAULT ''"],
   ["triggers", "event_state", "TEXT NOT NULL DEFAULT '{}'"],
   ["triggers", "event_remote", "TEXT NOT NULL DEFAULT ''"],
+  ["catalog_states", "card", "TEXT NOT NULL DEFAULT ''"],
 ];
 
 function addMissingColumns(db: DB): void {

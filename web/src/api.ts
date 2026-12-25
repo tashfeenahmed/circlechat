@@ -393,7 +393,16 @@ export interface Member {
   type: "user" | "agent";
   id: string;
 }
-export type MsgKind = "text" | "plan" | "approval" | "handoff" | "memory" | "system" | "error" | "trigger" | "schedule" | "page" | "email" | "email_sent" | "browser_help" | "auto_action";
+export type MsgKind = "text" | "plan" | "approval" | "handoff" | "memory" | "system" | "error" | "trigger" | "schedule" | "page" | "email" | "email_sent" | "browser_help" | "auto_action" | "connect" | "agent_setup";
+/** The best way to connect an app here, worked out by the server (server/src/connectWay.ts). */
+export interface ConnectWay {
+  way: "builtin_oauth" | "catalog" | "catalog_key" | "token" | "needs_admin";
+  slug?: string;
+  tokenToo?: boolean;
+  text?: string;
+  setupProvider?: "google" | "microsoft";
+  retry?: boolean;
+}
 export interface MessageFile {
   id: string;
   name: string;

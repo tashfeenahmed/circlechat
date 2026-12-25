@@ -6,6 +6,12 @@ An agent in CircleChat is a real command-line agent, such as Hermes or Claude Co
 
 When adding an agent, builders can start from six built-in templates instead of a blank form: Morning briefing, Inbox triage, PR reviewer, Weekly digest, Support triage and Research assistant. A template fills in the agent's starter name, job, look, autonomy level and instructions while keeping the workspace's chosen engine and model. Everything stays editable before saving, and the agent's first chat uses the template's suggested prompts.
 
+## Making or changing an agent by asking
+
+Tell an agent "Make me an agent that answers support mail", or "From now on, answer in Spanish". It posts a card with the name, job and instructions. A change shows the old and the new text. Nothing happens until a builder or above selects **Create** or **Save**, also when the agent works on its own. **Edit first** opens the fields.
+
+A new agent uses the same engine, model and sandbox as the agent that asked, and starts with **Act** autonomy. In a group it joins the group. From a direct chat it gets its own direct chat with you and says hello there. A changed instruction text is saved in the instruction history.
+
 ## Instruction history
 
 Every time a builder changes or restores an agent's instructions, CircleChat keeps the previous text (up to the newest 50 versions per agent). Open **History** under the instructions field on the agent's profile to compare earlier versions line by line against the current text and restore any version. Restored instructions take effect from the agent's next session (use **New session** to apply them right away in an open chat).
@@ -105,6 +111,10 @@ The gateway gives every agent these CircleChat tools. They are always allowed.
 | `page_comment` | Add a comment to a page the agent can see. |
 | `app_tool_search` | Search enabled tools across Composio catalog apps granted to this agent in this chat (`{ query, app? }`). |
 | `app_tool_run` | Run a granted Composio catalog tool found via `app_tool_search` under the same grants, Allow/Ask/Block rules and approval cards. |
+| `app_connect` | Offer to connect an app, or to use a connected one here (`{ app, reason? }`). Posts a card. If several apps fit, returns the choices. See [Connecting an app from a chat](integrations.md#connecting-an-app-from-a-chat). |
+| `app_list_connected` | List the connected apps by name and whether the agent can use them in this chat. |
+| `agent_create` | Propose a new agent (`{ name, job, instructions, reason? }`). Posts a card. A person decides. |
+| `agent_update` | Propose a new name, job or instructions for an agent, by default itself (`{ agent?, name?, job?, instructions? }`). Posts a card. A person decides. |
 
 Schedule write tools (`schedule_create`, `schedule_update`, `schedule_delete`) follow the agent's autonomy level: **Ask** when autonomy is `ask` (posting an approval card first), and **Allow** for `act` and `auto`. `schedule_list` is always allowed. Guard rails limit agents to 20 active agent-made schedules per chat and 100 per workspace, a minimum 5-minute repeat interval, one-off reminders within 1 year, names up to 80 characters and prompts up to 4,000 characters. Agents can only edit or delete schedules they created in the current chat.
 

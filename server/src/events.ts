@@ -241,7 +241,7 @@ export class AppEvents {
       const list = this.usableConnections(ctx.agent.id, ctx.chatId, who(ctx));
       const q = String(raw ?? "").trim().toLowerCase();
       const hit = list.find((c) => c.id.toLowerCase() === q || c.name.toLowerCase() === q) ?? list.find((c) => c.slug.toLowerCase() === q || c.name.toLowerCase().startsWith(q));
-      if (!q || !hit) throw new EventError(list.length ? `Choose one of these connected apps: ${list.map((c) => c.name).join(", ")}.` : "No connected app here can send events. Connect the app first.");
+      if (!q || !hit) throw new EventError(list.length ? `Choose one of these connected apps: ${list.map((c) => c.name).join(", ")}.` : "No connected app here can send events. Ask the person to connect it first, with app_connect.");
       return hit;
     };
     return [
@@ -253,7 +253,7 @@ export class AppEvents {
         run: async (a, ctx) => {
           if (!String(a.app ?? "").trim()) {
             const list = this.usableConnections(ctx.agent.id, ctx.chatId, who(ctx));
-            return list.length ? `Apps that can start you: ${list.map((c) => c.name).join(", ")}. Call event_types with one of them.` : "No connected app here can send events yet.";
+            return list.length ? `Apps that can start you: ${list.map((c) => c.name).join(", ")}. Call event_types with one of them.` : "No connected app here can send events yet. Use app_connect to offer one.";
           }
           const c = find(a.app, ctx);
           const types = await this.types(c.id);
