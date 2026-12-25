@@ -145,7 +145,7 @@ export function skillTools(gw: Gateway, skills: SkillStore): ToolDef[] {
         }
         const saved = ap.detail?.savedSkill;
         if (!saved) throw new Error("The skill was not saved.");
-        return `Saved as "${saved.title}" (${saved.name}, version ${saved.version})${saved.edited ? ", with changes by the person who accepted it" : ""}. It is on the Skills page: /skills/${saved.id}`;
+        return `A person pressed Save, so the skill is saved and in use now. Do not say that it waits for approval. Saved as "${saved.title}" (${saved.name}, version ${saved.version})${saved.edited ? ", with changes by the person who accepted it" : ""}. It is on the Skills page: /skills/${saved.id}`;
       },
     },
   ];

@@ -33,6 +33,7 @@
 /* ---------- text of a skill ---------- */
 .sk-part { font-size: 12.5px; font-weight: 600; color: var(--ink-3); margin: 12px 0 3px; }
 .sk-part:first-child { margin-top: 0; }
+.sk-plain, .sk-raw, .sk-diff { font-variant-ligatures: none; font-feature-settings: "liga" 0, "calt" 0; }
 .sk-plain { white-space: pre-wrap; overflow-wrap: anywhere; }
 .sk-raw { margin: 6px 0 2px; font: 12.5px/1.55 ui-monospace, "SF Mono", Menlo, monospace; white-space: pre-wrap; overflow-wrap: anywhere; max-height: 420px; overflow-y: auto; }
 .sk-diff { font-family: inherit; font-size: inherit; line-height: 1.5; background: transparent; padding: 0; margin-top: 4px; flex: none; border-radius: 8px; }
@@ -52,7 +53,9 @@
 /* ---------- card ---------- */
 .sk-card { max-width: 620px; }
 .sk-reason { color: var(--ink-2); margin-bottom: 10px; }
-.sk-text { font-size: 14.5px; line-height: 1.5; }
+.sk-text { font-size: 14.5px; line-height: 1.5; font-variant-ligatures: none; }
+/* inside a card a file is a plain row, not a box in a box */
+.sk-text .sk-file { background: none; padding: 2px 0; border-radius: 0; }
 .sk-text.cut { max-height: 250px; overflow: hidden; -webkit-mask-image: linear-gradient(#000 78%, transparent); mask-image: linear-gradient(#000 78%, transparent); }
 .sk-more { font-size: 13.5px; font-weight: 600; color: var(--accent); cursor: pointer; padding: 6px 0; min-height: 32px; }
 .sk-actions { padding: 4px 16px 14px; flex-wrap: wrap; }
