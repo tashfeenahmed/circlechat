@@ -42,7 +42,7 @@ The ACP client in CircleChat offers no file system or terminal access to the eng
 
 ## Vault
 
-- **App keys, OAuth client secrets, OAuth connection tokens, Composio API keys, MCP secrets, model provider keys, Slack bridge tokens, Telegram bot tokens, agent mailbox passwords and OAuth mailbox tokens, SMTP mail passwords, Web Push VAPID private keys and the hosting secret** are encrypted with AES-256-GCM (`server/src/crypto.ts`). OAuth access and refresh tokens refresh automatically in the gateway and mailbox manager (serialized one refresh at a time), are revoked at the provider on disconnect (best effort), and never enter an agent sandbox, log, API response or workspace export. Telegram tokens are masked in all errors and URLs so they never appear in logs or responses.
+- **App keys, OAuth client secrets, OAuth connection tokens, Composio API keys, MCP secrets, model provider keys, Slack tokens, Telegram bot tokens, agent mailbox passwords and OAuth mailbox tokens, SMTP mail passwords, Web Push VAPID private keys and the hosting secret** are encrypted with AES-256-GCM (`server/src/crypto.ts`). OAuth access and refresh tokens refresh automatically in the gateway and mailbox manager (serialized one refresh at a time), are revoked at the provider on disconnect (best effort), and never enter an agent sandbox, log, API response or workspace export. Telegram tokens are masked in all errors and URLs so they never appear in logs or responses.
 - The vault key is `CIRCLECHAT_MASTER_KEY` or `data/master.key` (mode 600). It never enters a sandbox and is not part of backups or exports.
 - API responses never return secret values, only flags such as `hasKey`, `hasSecret` and `hasPassword`.
 

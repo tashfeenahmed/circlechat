@@ -31,6 +31,7 @@ export async function startApp(
     maxUploadMb?: number;
     telegramPollTimeoutSec?: number;
     telegramBackoffBaseMs?: number;
+    slackApiUrl?: string;
     mailPollIntervalMs?: number;
     mailOAuthRefreshWindowMs?: number;
     mailClientFactory?: MailClientFactory;
@@ -69,6 +70,7 @@ export async function startApp(
     maxUploadMb: opts.maxUploadMb,
     telegramPollTimeoutSec: opts.telegramPollTimeoutSec ?? 1,
     telegramBackoffBaseMs: opts.telegramBackoffBaseMs ?? 50,
+    slackApiUrl: opts.slackApiUrl,
     mailPollIntervalMs: opts.mailPollIntervalMs ?? 60_000,
     mailOAuthRefreshWindowMs: opts.mailOAuthRefreshWindowMs,
     mailClientFactory: opts.mailClientFactory,

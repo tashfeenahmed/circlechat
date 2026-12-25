@@ -40,6 +40,7 @@ import { requestIsHttps, requestOrigin, exportWorkspace, eraseWorkspace, hosting
 import { describeTriggerSchedule, isValidTimeZone, nextTriggerRunAt, watchSummary } from "./triggers.ts";
 import { getMailSettings, saveMailSettings, deleteMailSettings, mailConfigured, sendMail, renderEmail } from "./mail.ts";
 import { normalizeProviderId } from "./bridges/mailAdvice.ts";
+import { ChatAppError, SLACK_API, isChatAppId, listSlackChannels, slackApi } from "./bridges/chatApps.ts";
 import { MailboxAccountMismatchError, MAX_MAILBOXES_PER_WORKSPACE, isValidEmailAddress } from "./bridges/mailbox.ts";
 import { getOAuthMailboxSpecByOAuthProvider, isOAuthMailboxAuthKind, parseScopeList } from "./bridges/mailboxOAuth.ts";
 import { extractPageFileIds, type Page } from "./pages.ts";
@@ -1277,6 +1278,28 @@ export function buildApi(app: App): Hono<Env> {
     );
     if (row.identity === "user") gateway.setGrants("connection", cid, [{ type: "workspace" }]);
     return c.redirect(`/settings/apps?catalog_connected=${encodeURIComponent(cid)}`, 302);
+  });
+
+  // ---------------------------------------------------------------- Slack and Teams events (from our control plane only)
+  api.post("/api/chat-apps/events", async (c) => {
+    if (!hosting(app)) throw new HttpError(404, "not found");
+    if (Number(c.req.header("content-length") ?? Infinity) > 256 * 1024) throw new HttpError(413, "too large");
+    const raw = await c.req.text();
+    if (!app.chatApps.verify(c.req.header("x-circlechat-timestamp") ?? "", c.req.header("x-circlechat-signature") ?? "", raw)) throw new HttpError(401, "Not allowed");
+    await app.chatApps.onEvent(json<unknown>(raw, null));
+    return c.json({ ok: true });
+  });
+  // The browser comes back from Slack here. The ticket only works for the admin who started.
+  api.get("/api/chat-apps/slack/finish", async (c) => {
+    if (!hosting(app)) throw new HttpError(404, "not found");
+    const a = authUser(c);
+    const back = (error: string) => c.redirect(`/settings/chat-apps?${error ? `chat_app_error=${error}` : "slack=connected"}`, 302);
+    if (a?.kind !== "session" || RANK[a.user.role] < RANK.admin) return back("signin");
+    try {
+      return back(await app.chatApps.finishSlack(String(c.req.query("ticket") ?? "").slice(0, 200), a.user.id));
+    } catch {
+      return back("failed");
+    }
   });
 
   // everything below needs a session or personal API key
@@ -4063,6 +4086,8 @@ export function buildApi(app: App): Hono<Env> {
     requireRole(c.get("user"), "admin");
     const b = await c.req.json();
     canSee(c.get("user"), String(need(b.chatId, "chatId")));
+    // Slack sends a bot only the channels it is in. An app without this right is invited by hand, as before.
+    await slackApi(b.apiBase || SLACK_API, String(need(b.botToken, "botToken")), "conversations.join", { channel: String(need(b.channel, "channel")) }).catch(() => {});
     const bid = id("br_");
     const sec = gateway.putSecret(`bridge:${bid}`, JSON.stringify({ botToken: need(b.botToken, "botToken"), appToken: need(b.appToken, "appToken") }));
     db.prepare("INSERT INTO bridges(id, kind, chat_id, external_id, secret_id, config, created_at) VALUES(?, 'slack', ?, ?, ?, ?, ?)").run(
@@ -4099,6 +4124,66 @@ export function buildApi(app: App): Hono<Env> {
     db.prepare("UPDATE bridges SET enabled = ? WHERE id = ?").run(on ? 1 : 0, r.id);
     if (on) await app.startBridge(r.id).catch(() => {});
     else app.bridges.get(r.id)?.stop();
+    return c.json({ ok: true });
+  });
+
+  // Setup help for the manual bridge: the channels a pasted bot token can see. The token is not stored.
+  api.post("/api/bridges/slack/channels", async (c) => {
+    requireRole(c.get("user"), "admin");
+    const b = await c.req.json();
+    const tok = String(need(b.botToken, "botToken"));
+    try {
+      return c.json({ channels: await listSlackChannels((method, body) => slackApi(app.cfg.slackApiUrl ?? SLACK_API, tok, method, body)) });
+    } catch (e) {
+      throw bad(e instanceof ChatAppError ? e.message : "Could not reach Slack");
+    }
+  });
+
+  // ---------------------------------------------------------------- one-click Slack and Microsoft Teams (hosted)
+  const chatApp = async <T>(run: () => Promise<T>): Promise<T> => {
+    try {
+      return await run();
+    } catch (e) {
+      throw e instanceof ChatAppError ? bad(e.message) : e;
+    }
+  };
+  api.get("/api/chat-apps", async (c) => c.json(await app.chatApps.view(isAdmin(c.get("user")))));
+  api.post("/api/chat-apps/slack/connect", async (c) => {
+    requireSession(c);
+    const u = c.get("user");
+    requireRole(u, "admin");
+    return c.json({ url: await chatApp(() => app.chatApps.startSlack(u.id, oauthOrigin(c))) });
+  });
+  api.get("/api/chat-apps/slack/channels", async (c) => {
+    requireRole(c.get("user"), "admin");
+    return c.json({ channels: await chatApp(() => app.chatApps.slackChannels()) });
+  });
+  api.post("/api/chat-apps/teams/code", async (c) => {
+    requireSession(c);
+    const u = c.get("user");
+    requireRole(u, "admin");
+    return c.json(await chatApp(() => app.chatApps.teamsCode(u.id)));
+  });
+  api.put("/api/chat-apps/:app", async (c) => {
+    requireRole(c.get("user"), "admin");
+    const which = c.req.param("app");
+    if (!isChatAppId(which)) throw new HttpError(404, "not found");
+    const b = await c.req.json();
+    if (b.channels !== undefined && !(Array.isArray(b.channels) && b.channels.every((x: unknown) => typeof x === "string"))) throw bad("channels must be a list of ids");
+    await chatApp(() =>
+      app.chatApps.choose(which, {
+        agentId: b.agentId === undefined ? undefined : String(b.agentId),
+        channels: b.channels,
+        dm: b.dm === undefined ? undefined : b.dm === true,
+      }),
+    );
+    return c.json(await app.chatApps.view(true));
+  });
+  api.delete("/api/chat-apps/:app", async (c) => {
+    requireRole(c.get("user"), "admin");
+    const which = c.req.param("app");
+    if (!isChatAppId(which)) throw new HttpError(404, "not found");
+    await chatApp(() => app.chatApps.disconnect(which));
     return c.json({ ok: true });
   });
 
@@ -4424,6 +4509,8 @@ export function buildApi(app: App): Hono<Env> {
     requireRole(c.get("user"), "admin");
     if (!hosting(app)) throw new HttpError(404, "This workspace isn't hosted by CircleChat");
     const rest = c.req.path.replace(/^\/api\/hosting\/?/, "");
+    // These answer with tokens and take a user id from this server's word: never open to a browser.
+    if (/chat-apps/i.test(rest)) throw new HttpError(404, "not found");
     const body = ["GET", "HEAD"].includes(c.req.method) ? undefined : await c.req.text();
     let r: Response;
     try {

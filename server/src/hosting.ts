@@ -242,6 +242,8 @@ const EXPORT_TABLES = [
   "telegram_bots",
   "telegram_link_codes",
   "telegram_message_map",
+  "chat_app_links",
+  "chat_app_threads",
   "mailboxes",
   "mail_messages",
   "deliveries",
@@ -452,7 +454,7 @@ export function resolveHostingUrl(consoleUrl: string, instanceId: string, path: 
 }
 
 /** Forward a Settings > Hosting call to the control plane, adding the secret server side. */
-export async function hostingFetch(app: App, path: string, init: { method: string; body?: string; contentType?: string }): Promise<Response> {
+export async function hostingFetch(app: App, path: string, init: { method: string; body?: string; contentType?: string; timeoutMs?: number }): Promise<Response> {
   const h = hosting(app);
   if (!h) throw new Error("not a hosted workspace");
   const targetUrl = resolveHostingUrl(h.consoleUrl, h.instanceId, path);
@@ -460,6 +462,6 @@ export async function hostingFetch(app: App, path: string, init: { method: strin
     method: init.method,
     headers: { authorization: `Bearer ${h.secret}`, ...(init.body ? { "content-type": init.contentType ?? "application/json" } : {}) },
     body: init.body,
-    signal: AbortSignal.timeout(60_000),
+    signal: AbortSignal.timeout(init.timeoutMs ?? 60_000),
   });
 }

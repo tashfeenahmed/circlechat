@@ -262,14 +262,23 @@ Bodies for `POST /api/connections`:
 | PUT | `/api/oauth/providers/:provider` | Admin | `{ clientId, clientSecret?, tenant?, enabledLogin?, allowedDomains?, autoJoin? }` | Saves or updates `google` or `microsoft` OAuth app credentials (client secret is write-only and encrypted in the vault). Leaving out `clientSecret` keeps the stored secret. |
 | DELETE | `/api/oauth/providers/:provider` | Admin | | Removes the `google` or `microsoft` OAuth configuration. |
 
-## Chat apps (Slack and Telegram bridges)
+## Chat apps (Slack, Microsoft Teams and Telegram)
 
 | Method | Path | Role | Body or query | Notes |
 |---|---|---|---|---|
 | GET | `/api/bridges` | Admin | | Slack bridges with `status` and `error`. |
 | POST | `/api/bridges` | Admin | `{ chatId, channel, botToken, appToken }` | Stores both tokens in the vault and starts the Slack bridge. Returns `{ id, started, error? }`. |
+| POST | `/api/bridges/slack/channels` | Admin | `{ botToken }` | The channels this token can see, for the setup form. The token is not stored. |
 | PATCH | `/api/bridges/:id` | Admin | `{ enabled }` | |
 | DELETE | `/api/bridges/:id` | Admin | | |
+| GET | `/api/chat-apps` | Any | | One-click Slack and Teams: `{ hosted, slack: { available, link }, teams: { available, link } }`. `available` is false when self-hosted or when CircleChat Cloud does not offer the app. Only admins get channels, errors and the Teams app links. |
+| POST | `/api/chat-apps/slack/connect` | Admin (session) | | Returns the Slack page `{ url }` to open. |
+| GET | `/api/chat-apps/slack/finish` | Admin (session) | `?ticket=` | Slack sends the browser back here. The ticket works once, only for the admin who started. |
+| GET | `/api/chat-apps/slack/channels` | Admin | | Public channels, and private ones the bot is in. |
+| POST | `/api/chat-apps/teams/code` | Admin (session) | | A one-time `{ command, expiresAt }` to send to the bot in Teams. |
+| PUT | `/api/chat-apps/:app` | Admin | `{ agentId?, channels?, dm? }` | `app` is `slack` or `teams`. `channels` is a list of Slack channel ids. |
+| DELETE | `/api/chat-apps/:app` | Admin | | Disconnects and deletes the token. Chats stay. |
+| POST | `/api/chat-apps/events` | Signed by CircleChat Cloud | | Hosted only. HMAC-SHA256 of `v0:<timestamp>:<body>` with the hosting secret, at most 5 minutes old. |
 | GET | `/api/telegram/bots` | Any | | Connected Telegram bots with live `status` (`connecting`, `connected`, `rejected`, `unreachable`, `stopped`), `error`, and `links` filtered to chats you can see. Never returns bot tokens. |
 | POST | `/api/telegram/bots` | Builder | `{ token }` | Validates the BotFather token with `getMe`, stores it encrypted in the vault, and starts long polling. At most 3 bots per workspace. |
 | DELETE | `/api/telegram/bots/:id` | Builder | | Stops polling, removes all linked chats for this bot and deletes its token from the vault. |
@@ -296,7 +305,7 @@ Bodies for `POST /api/connections`:
 |---|---|---|---|---|
 | GET | `/api/workspace/export` | Owner | | Downloads the full export as `.tar.gz`. See [Deployment](deployment.md#backups). |
 | POST | `/api/workspace/delete` | Owner | `{ password, confirm }` | `confirm` must be the workspace name. Deletes everything and returns the server to first-run setup. Not available on hosted installs. |
-| any | `/api/hosting/*` | Admin | | Hosted installs only: forwarded to the control plane with the instance secret added on the server. `GET /api/hosting/` may include optional `payment_failed_until` (ISO timestamp) and `resize_running` (boolean) fields for admin notices, and `POST /api/hosting/plan` passes through `409` conflicts when a server resize is already running. |
+| any | `/api/hosting/*` | Admin | | Hosted installs only: forwarded to the control plane with the instance secret added on the server (never the `chat-apps` paths). `GET /api/hosting/` may include optional `payment_failed_until` (ISO timestamp) and `resize_running` (boolean) fields for admin notices, and `POST /api/hosting/plan` passes through `409` conflicts when a server resize is already running. |
 | GET | `/api/search` | Any | `?q=` (at least 2 characters) | `{ agents, chats, messages, tasks }` from chats you can see. Messages match body text and attached file names, and include `files` when present. |
 
 ## Built-in agent tools (MCP)
@@ -372,5 +381,6 @@ For live browser viewing and human control, connect to `/ws/browser/:agentId` (o
 | `trigger_deleted` | `chatId`, `triggerId` |
 | `page` | `chatId`, `scope`, `page?`, `pageId?`, `deleted?` |
 | `page_comment` | `chatId`, `scope`, `pageId`, `comment?`, `commentId?`, `deleted?` |
+| `chat_app` | `app` (`slack` or `teams`; read `/api/chat-apps` again) |
 | `telegram_link` | `chatId`, `botId`, `code?`, `link?`, `removedBridgeId?` |
 | `mailbox` | `chatId`, `agentId`, `mailbox` (connected, updated, paused, resumed or removed) |

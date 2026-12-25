@@ -289,7 +289,9 @@ export class Services {
     const c = this.db.prepare("SELECT * FROM chats WHERE id = ?").get(cid) as any;
     if (!c) return undefined;
     const members = this.db.prepare("SELECT member_type AS type, member_id AS id FROM chat_members WHERE chat_id = ?").all(cid);
-    return { id: c.id, kind: c.kind, name: c.name, createdAt: c.created_at, members };
+    // "slack" or "teams" when this chat is a thread there (one-click chat apps)
+    const source = (this.db.prepare("SELECT app FROM chat_app_threads WHERE chat_id = ?").get(cid) as { app: string } | undefined)?.app;
+    return { id: c.id, kind: c.kind, name: c.name, createdAt: c.created_at, members, ...(source ? { source } : {}) };
   }
   isMember(cid: string, type: "user" | "agent", mid: string): boolean {
     return !!this.db.prepare("SELECT 1 FROM chat_members WHERE chat_id = ? AND member_type = ? AND member_id = ?").get(cid, type, mid);

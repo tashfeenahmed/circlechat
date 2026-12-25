@@ -477,6 +477,8 @@ export interface Chat {
   markedUnread?: boolean;
   unreadDot?: boolean;
   pinned?: boolean;
+  /** a thread in Slack or Teams (one-click chat apps) */
+  source?: "slack" | "teams";
 }
 export interface Approval {
   id: string;
@@ -642,6 +644,26 @@ export interface PageComment {
   resolvedAt: number | null;
 }
 
+export interface ChatAppLink {
+  name: string;
+  state: "setup" | "on" | "revoked";
+  agentId: string;
+  /** the next three are for admins only */
+  dm?: boolean;
+  channels?: { id: string; name: string }[];
+  error?: string;
+}
+export interface ChatAppsView {
+  hosted: boolean;
+  slack: { available: boolean; link: ChatAppLink | null };
+  teams: { available: boolean; link: ChatAppLink | null; appUrl?: string; packageUrl?: string };
+}
+export interface SlackChannel {
+  id: string;
+  name: string;
+  private: boolean;
+  people: number;
+}
 export interface TelegramLink {
   id: string;
   botId: string;
@@ -746,4 +768,5 @@ export type BusEvent =
   | { type: "page"; chatId: string; scope: PageScope; page?: PageSummary; pageId?: string; deleted?: boolean }
   | { type: "page_comment"; chatId: string; scope: PageScope; pageId: string; comment?: PageComment; commentId?: string; deleted?: boolean }
   | { type: "telegram_link"; chatId: string; botId: string; code?: string; link?: TelegramLink; removedBridgeId?: string }
+  | { type: "chat_app"; app: "slack" | "teams" }
   | { type: "mailbox"; chatId: string; agentId: string; mailbox: Mailbox | null };

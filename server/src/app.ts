@@ -14,6 +14,8 @@ import { Triggers } from "./triggers.ts";
 import { PushService } from "./push.ts";
 import { SlackBridge } from "./bridges/slack.ts";
 import { TelegramManager, defaultPublicBaseUrl } from "./bridges/telegram.ts";
+import { ChatApps } from "./bridges/chatApps.ts";
+import { hosting, hostingFetch } from "./hosting.ts";
 import { MailboxManager, type MailClientFactory } from "./bridges/mailbox.ts";
 import { maxUploadBytes } from "./files.ts";
 import { PageStore } from "./pages.ts";
@@ -46,6 +48,8 @@ export interface AppConfig {
   telegramPollTimeoutSec?: number;
   /** Telegram error backoff base in ms (default 1000; shorter in tests) */
   telegramBackoffBaseMs?: number;
+  /** Test seam: Slack Web API base for one-click Slack. */
+  slackApiUrl?: string;
   /** Mailbox poll interval in ms (default 2 minutes) */
   mailPollIntervalMs?: number;
   /** Mailbox OAuth refresh lead time in ms (default 2 minutes; shorter in tests) */
@@ -100,6 +104,7 @@ export class App {
   composio: ComposioService;
   bridges = new Map<string, SlackBridge>();
   telegram: TelegramManager;
+  chatApps: ChatApps;
   mailboxes: MailboxManager;
   engineJobs = new Map<string, { state: "running" | "done" | "error"; log: string }>();
   jwksCache = new JwksCache();
@@ -151,6 +156,12 @@ export class App {
       pollTimeoutSec: cfg.telegramPollTimeoutSec,
       backoffBaseMs: cfg.telegramBackoffBaseMs,
       publicBaseUrl: () => defaultPublicBaseUrl(this.db, this.gateway.publicUrl),
+    });
+    this.chatApps = new ChatApps(this.db, this.svc, this.bus, this.gateway, {
+      hosting: () => hosting(this),
+      call: (path, init) => hostingFetch(this, path, { ...init, timeoutMs: 20_000 }),
+      publicBaseUrl: () => defaultPublicBaseUrl(this.db, this.gateway.publicUrl),
+      slackApiUrl: cfg.slackApiUrl,
     });
     this.mailboxes = new MailboxManager(this.db, this.svc, this.bus, this.vault, {
       dataDir: cfg.dataDir,
@@ -212,6 +223,7 @@ export class App {
     const bootBridges = this.startBridges().catch(() => {});
     this.bootPromise = Promise.all([bootSweep, bootBridges]).then(() => undefined);
     this.telegram.startAll();
+    this.chatApps.start();
     this.mailboxes.startAll();
     this.composio.start();
     this.browser.start();
@@ -240,6 +252,7 @@ export class App {
       this.push.stop(),
       this.triggers.shutdown(),
       this.telegram.stopAll(),
+      this.chatApps.stop(),
       this.mailboxes.stopAll(),
       this.composio.stop(),
       this.bootPromise?.catch(() => {}),
