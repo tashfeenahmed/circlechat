@@ -132,7 +132,7 @@ test("triggers UI: friendly schedule picker, time zone, end date, chat schedule 
   await page.evaluate(() => {
     const el = document.querySelector('.modal input[aria-label="Ends"]') as HTMLInputElement;
     const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!;
-    setter.call(el, "2026-12-20T18:00");
+    setter.call(el, "2099-12-20T18:00");
     el.dispatchEvent(new Event("input", { bubbles: true }));
     el.dispatchEvent(new Event("change", { bubbles: true }));
   });

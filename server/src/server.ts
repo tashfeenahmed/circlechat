@@ -311,16 +311,22 @@ export function createHttpServer(app: App, opts?: { webDistDir?: string }): Http
     const uid = user.id;
     const visible = (chatId: string) => {
       const c = app.svc.chat(chatId);
-      return !!c && (c.kind === "agents" || app.svc.isMember(chatId, "user", user.id));
+      return !!c && (c.kind === "agents" || app.svc.isMember(chatId, "user", uid));
     };
-    const isAdminUser = () => {
-      const r = app.db.prepare("SELECT role FROM users WHERE id = ?").get(uid) as { role: string } | undefined;
-      return r?.role === "owner" || r?.role === "admin";
+    const currentRole = (): Role | null => {
+      const r = app.db.prepare("SELECT role FROM users WHERE id = ?").get(uid) as { role: Role } | undefined;
+      return r?.role ?? null;
     };
     const off = app.bus.onEvent((e) => {
       if (app.isStopped || ws.readyState !== WebSocket.OPEN) return;
+      const role = currentRole();
+      if (!role) return;
+      const admin = role === "owner" || role === "admin";
+      const builder = admin || role === "builder";
+      const seesChat = (chatId: string | undefined) => admin || (!!chatId && visible(chatId));
+
       if (e.type === "page" || e.type === "page_comment") {
-        if (e.scope !== "workspace" && !isAdminUser() && (!e.chatId || !visible(e.chatId))) return;
+        if (e.scope !== "workspace" && !seesChat(e.chatId)) return;
         ws.send(JSON.stringify(e));
         return;
       }
@@ -329,17 +335,51 @@ export function createHttpServer(app: App, opts?: { webDistDir?: string }): Http
         return;
       }
       if (e.type === "browser_status" || e.type === "browser_action") {
-        if (user.role === "member") {
+        if (role === "member") {
           if (e.chatId) {
             if (!visible(e.chatId)) return;
-          } else if (!canViewAgentBrowser(app, user, e.agentId)) {
+          } else if (!canViewAgentBrowser(app, { id: uid, role }, e.agentId)) {
             return;
           }
         }
         ws.send(JSON.stringify(e));
         return;
       }
-      if ((e.type === "message" || e.type === "message_updated") && (e.message as any)?.meta?.ownerOnly && !isAdminUser()) return;
+      if (e.type === "approval") {
+        const ap = e.approval as { chatId?: string; detail?: { requester?: { type?: string; id?: string } } } | undefined;
+        const mine = ap?.detail?.requester?.type === "user" && ap.detail.requester.id === uid;
+        if (!seesChat(ap?.chatId) && !mine) return;
+        ws.send(JSON.stringify(e));
+        return;
+      }
+      if (e.type === "memory") {
+        const mem = e.memory as { scope?: string; scopeId?: string } | undefined;
+        if (mem?.scope === "chat" && !seesChat(mem.scopeId)) return;
+        ws.send(JSON.stringify(e));
+        return;
+      }
+      if (e.type === "delivery") {
+        const d = e.delivery as { chatId?: string } | undefined;
+        if (d?.chatId ? !seesChat(d.chatId) : !builder) return;
+        ws.send(JSON.stringify(e));
+        return;
+      }
+      if (e.type === "agent_activity") {
+        if (e.chatId ? !seesChat(e.chatId) : !builder) return;
+        ws.send(JSON.stringify(e));
+        return;
+      }
+      if (e.type === "trigger" || e.type === "trigger_deleted") {
+        if (!seesChat(e.chatId)) return;
+        if (e.type === "trigger" && e.trigger && typeof e.trigger === "object") {
+          const { secret: _s, watchUrl: _wu, watchConfig: _wc, watchState: _ws, ...safe } = e.trigger as Record<string, unknown>;
+          ws.send(JSON.stringify({ ...e, trigger: safe }));
+          return;
+        }
+        ws.send(JSON.stringify(e));
+        return;
+      }
+      if ((e.type === "message" || e.type === "message_updated") && (e.message as any)?.meta?.ownerOnly && !admin) return;
       if ("chatId" in e && e.chatId && !visible(e.chatId)) return;
       if (e.type === "chat" && !visible((e.chat as any).id)) return;
       ws.send(JSON.stringify(e));
