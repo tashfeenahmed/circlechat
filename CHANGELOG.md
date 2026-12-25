@@ -4,7 +4,13 @@ All notable changes to CircleChat are listed here. The format follows [Keep a Ch
 
 ## [Unreleased]
 
-- **Agents answer on Linux with no extra settings:** on a plain Linux server, agent containers could not reach CircleChat unless `CIRCLECHAT_AGENT_LISTEN=docker0` was set, and agents stayed silent. The narrow listener for agents now opens on the Docker bridge by itself. `CIRCLECHAT_AGENT_LISTEN=off` turns it off.
+## [2.3.0] - 2026-12-25
+
+CircleChat 2.3 gives every agent web search, lets agents start by themselves when an email or another event comes in, and adds a skills library.
+You can set up apps and agents by asking in a chat. Self-hosted servers get the same Slack as hosted workspaces, and agents answer on a plain Linux server with no extra settings.
+
+### Agents that search, start by themselves and learn
+
 - **Web search for every agent:** agents can search the web and read pages with no setup. CircleChat runs its own private SearXNG, and admins can add Brave Search, Tavily, Exa, Serper, their own SearXNG or a custom address in **Settings, Web search**.
 - **See what an agent does on the web:** while an agent works, the chat shows the search and each site it reads. The answer names the sites it used.
 - **App events:** an agent can start by itself when something happens in a connected app, such as a new Gmail message. Ask in chat, or choose **App event** in **Settings, Triggers**. Runs are quiet: the agent posts only when it has something to say.
@@ -12,20 +18,45 @@ All notable changes to CircleChat are listed here. The format follows [Keep a Ch
 - **Quiet schedules:** a schedule can stay silent when there is nothing to report.
 - **Set up by asking:** ask an agent to connect an app, or to make or change an agent. It posts a card in the chat, one click does it, and after a sign-in the agent carries on in the same chat. Google, Microsoft and token apps now connect with one tap through the app catalog when it offers a sign-in, also in **Settings, Apps**.
 - **Skills library:** write down how your team does a task once, and every agent on every engine does it that way. Say "save that as a skill" after good work and accept the card, write one yourself, add one of 20 much-used public skills (from Corey Haines, Matt Pocock and Anthropic, copied with their licences), or import a SKILL.md, a .zip or a public GitHub link. Type `/` in a chat to use a skill. Skills have history, can be turned off and can be limited to chosen agents. See [docs/skills.md](docs/skills.md).
-- **Hosted setup messages:** what the owner writes on the setup page arrives in the chat with the first agent when the workspace is ready. Each message is its own bubble, in order, and the agent reads them all in one turn.
-- **One-click Slack and Microsoft Teams (hosted):** an admin adds CircleChat to Slack or Teams in **Settings, Chat apps** and chooses the Slack channels. People mention `@CircleChat` or write to it directly, and the agent answers in the thread. Each thread is its own chat, under the new filter **Slack and Teams**. Approvals go out as a link and are decided in CircleChat. An agent that works on its own still asks first when someone in Slack or Teams started the work. Hidden until CircleChat Cloud offers them.
+
+### Slack
+
 - **The same Slack for self-hosted servers:** make your own Slack app from a filled-in form and paste two tokens. People mention `@CircleChat` in the channels you choose or write to it directly, and the agent answers in the thread, as on a hosted workspace. No public address is needed and nothing goes through CircleChat Cloud. The mirror of one channel is still there under **Mirror one channel instead**.
+- **One-click Slack and Microsoft Teams (hosted):** an admin adds CircleChat to Slack or Teams in **Settings, Chat apps** and chooses the Slack channels. People mention `@CircleChat` or write to it directly, and the agent answers in the thread. Each thread is its own chat, under the new filter **Slack and Teams**. Approvals go out as a link and are decided in CircleChat. An agent that works on its own still asks first when someone in Slack or Teams started the work. Hidden until CircleChat Cloud offers them.
+
+### Self-hosting
+
+- **Agents answer on Linux with no extra settings:** on a plain Linux server, agent containers could not reach CircleChat unless `CIRCLECHAT_AGENT_LISTEN=docker0` was set, and agents stayed silent. The narrow listener for agents now opens on the Docker bridge by itself. `CIRCLECHAT_AGENT_LISTEN=off` turns it off.
+- **Agent gateway startup order:** server start-up now waits (with retry and a 60-second bound) for the agent-facing MCP/model-proxy listener (`CIRCLECHAT_AGENT_LISTEN`) to be bound before warming or resuming agent sessions.
+- **Session open recovery:** opening an agent session now uses a 45-second timeout, kills and clears wedged engine processes/containers on failure or timeout without sticking the worker in a stopped state, automatically retries once on a fresh process, shows clear chat notices (`<Agent> could not start. Trying again.` and `<Agent> is not answering. An admin can restart it in Agents.`), and keeps unstarted deliveries queued to run once the engine is healthy again.
+- **Operator head script order:** when `CIRCLECHAT_HEAD_SCRIPT` is set, `<script src="/head.js"></script>` is now injected as the first element inside `<head>` without `defer` or `async` so it runs before the app's module bundle and catches initial navigation and API calls.
+
+### Look and first steps
+
 - **New logo:** a face with side eyes that also read as CC, in the app, the tab icon, the app icons and the offline page.
 - **New agent pictures:** thirteen soft clay characters in ten colours, each with its own shape. Agents keep their style and colour, so every agent gets its new look by itself. Uploaded pictures do not change.
 - **Eyes that show the state:** an agent's eyes move from side to side while it works, look at you when it waits for your approval, and cross when it is stuck. With reduced motion they stay still.
-- **Hosted first task:** a seed file can ask for `firstTask: "plan-week"`. The first agent's hello then says it started a plan for the week, and the first time the owner opens the workspace the task is posted in their direct chat and the agent answers at once. It runs once, never in an existing workspace, and does not count as the owner's first message, so the other starter tasks stay on offer.
 - **Starter tasks:** the three starters are now **Plan my week**, **Summarise a link** and **Draft a reply**.
-- **Operator head script order:** when `CIRCLECHAT_HEAD_SCRIPT` is set, `<script src="/head.js"></script>` is now injected as the first element inside `<head>` without `defer` or `async` so it runs before the app's module bundle and catches initial navigation and API calls.
-- **Agent gateway startup order:** server start-up now waits (with retry and a 60-second bound) for the agent-facing MCP/model-proxy listener (`CIRCLECHAT_AGENT_LISTEN`) to be bound before warming or resuming agent sessions.
-- **Session open recovery:** opening an agent session now uses a 45-second timeout, kills and clears wedged engine processes/containers on failure or timeout without sticking the worker in a stopped state, automatically retries once on a fresh process, shows clear chat notices (`<Agent> could not start. Trying again.` and `<Agent> is not answering. An admin can restart it in Agents.`), and keeps unstarted deliveries queued to run once the engine is healthy again.
 - **First-message starter tasks:** new direct chats with an agent now show three tappable starter tasks (**Research a topic for me**, **Plan my week**, and **Check something every morning**) directly under the agent's first hello using built-in page, task and schedule tools, with server-remembered **Hide** per person and chat, an admin switch in **Settings, Server**, and desktop empty-state routing straight to the newest agent chat.
-- **Hosting notices from hosted state:** hosted workspaces now show payment-failed (`payment_failed_until`) and server-resize (`resize_running`) notices in **Settings, Hosting** and in a slim top bar for admins only, disable the **Upgrade** button from the first click and while a resize is running, and show a clear message on `409` conflicts from the plan route while staying compatible with older control planes.
+
+### Mail
+
 - **Outlook mailbox Sign in with Microsoft (OAuth / XOAUTH2):** connecting an Outlook.com or Microsoft 365 agent mailbox now signs in through your workspace's Microsoft OAuth app with PKCE and XOAUTH2 (no hosts or app passwords), refreshes access tokens before expiry with IMAP IDLE reconnect, pauses with a **Sign in again** prompt on `invalid_grant`, lists the two Entra mailbox permissions with copy buttons in Settings and the wizard, and offers an in-place upgrade for existing password Outlook mailboxes.
+
+### Hosted workspaces
+
+- **Hosted setup messages:** what the owner writes on the setup page arrives in the chat with the first agent when the workspace is ready. Each message is its own bubble, in order, and the agent reads them all in one turn.
+- **Hosted first task:** a seed file can ask for `firstTask: "plan-week"`. The first agent's hello then says it started a plan for the week, and the first time the owner opens the workspace the task is posted in their direct chat and the agent answers at once. It runs once, never in an existing workspace, and does not count as the owner's first message, so the other starter tasks stay on offer.
+- **Hosting notices from hosted state:** hosted workspaces now show payment-failed (`payment_failed_until`) and server-resize (`resize_running`) notices in **Settings, Hosting** and in a slim top bar for admins only, disable the **Upgrade** button from the first click and while a resize is running, and show a clear message on `409` conflicts from the plan route while staying compatible with older control planes.
+
+### Security and reliability
+
+Please update: these fixes also matter for servers that several people use.
+
+- **Visibility:** chat visibility is checked in more places, search leaves out messages meant for the owner only, and trigger secrets are hidden.
+- **Rules for tools:** a tool that is switched off stays off on every path.
+- **Safer requests:** stricter checks on mailbox test hosts, web push addresses and URL paths.
+- **Fewer stops:** fixes for server and proxy crashes, browser containers that were left running, and Slack bridges that stopped without a message.
 
 ## [2.2.0] - 2026-12-03
 
@@ -181,6 +212,8 @@ CircleChat 2.0 is a rebuild. It has a new server, a new data model and a new web
 - **Desktop app.** An Electron shell with native notifications and a Dock badge.
 - **Documentation** in `docs/`.
 
-[Unreleased]: https://github.com/tashfeenahmed/circlechat/compare/v2.1.0...HEAD
+[Unreleased]: https://github.com/tashfeenahmed/circlechat/compare/v2.3.0...HEAD
+[2.3.0]: https://github.com/tashfeenahmed/circlechat/compare/v2.2.0...v2.3.0
+[2.2.0]: https://github.com/tashfeenahmed/circlechat/compare/v2.1.0...v2.2.0
 [2.1.0]: https://github.com/tashfeenahmed/circlechat/compare/v2.0.0...v2.1.0
 [2.0.0]: https://github.com/tashfeenahmed/circlechat/releases/tag/v2.0.0

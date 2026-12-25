@@ -2367,7 +2367,7 @@ export class Gateway {
     if (cached) return cached;
     const env: Record<string, string> = {};
     for (const [k, sid] of Object.entries(json<Record<string, string>>(s.env_secrets, {}))) env[k] = this.getSecret(sid);
-    const client = new Client({ name: "circlechat-gateway", version: "2.2.0" });
+    const client = new Client({ name: "circlechat-gateway", version: "2.3.0" });
     if (s.transport === "stdio") {
       const transport = new StdioClientTransport({
         command: s.command,
@@ -2453,7 +2453,7 @@ export class Gateway {
     const live = this.resolveContext(info.agentId);
     const ctx: CallContext = { agent, chatId: live?.chatId ?? info.chatId, requester: live?.requester ?? info.requester };
     if (this.startedOutside(ctx)) ctx.agent = { ...agent, autonomy: "ask" };
-    const server = new Server({ name: "circlechat", version: "2.2.0" }, { capabilities: { tools: {} } });
+    const server = new Server({ name: "circlechat", version: "2.3.0" }, { capabilities: { tools: {} } });
     server.setRequestHandler(ListToolsRequestSchema, async () => ({
       tools: (await this.toolsFor(ctx)).map((t) => ({ name: t.name, description: t.description, inputSchema: t.inputSchema })),
     }));
