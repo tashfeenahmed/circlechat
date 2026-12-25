@@ -4,6 +4,7 @@ import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } fro
 import {
   api,
   type CatalogStatus,
+  type ConnectWay,
   type ComposioCatalogApp,
   type ComposioCatalogDetail,
   type ComposioToolMeta,
@@ -16,6 +17,7 @@ import { useBus, usePhone, useStore } from "../store.tsx";
 import { AgentAv, Empty, Filters, Icon, Modal, Pagination, Seg, Toggle, Tri, shortWhen, hhmm, dollars, formatCallPrice, type Decision } from "../ui/ui.tsx";
 import { ChatAvatar, MemberChip, argsSummary, chatTitle } from "./Chats.tsx";
 import { ChatAppRow, SlackAndTeams } from "./SlackTeams.tsx";
+import { OneTapModal, startSignIn } from "./SetupCards.tsx";
 import {
   DAY_OPTIONS,
   MAX_ONE_OFF_MS,
@@ -160,7 +162,7 @@ function PolicyEditor({ tools, value, onChange }: { tools: [string, string, Deci
 }
 
 // ================================================================ apps
-interface Connection {
+export interface Connection {
   id: string;
   app: "github" | "http" | "oauth" | "composio";
   name: string;
@@ -174,7 +176,7 @@ interface Connection {
   policies: Record<string, Decision>;
 }
 
-function AppLogo({ app, preset, slug: catSlug, size = 40, label = "" }: { app: string; preset?: string; slug?: string; size?: number; label?: string }) {
+export function AppLogo({ app, preset, slug: catSlug, size = 40, label = "" }: { app: string; preset?: string; slug?: string; size?: number; label?: string }) {
   if (app === "composio" && catSlug) {
     return (
       <span className="cat-logo" style={{ width: size, height: size }} title={label || undefined}>
@@ -196,8 +198,11 @@ function AppLogo({ app, preset, slug: catSlug, size = 40, label = "" }: { app: s
   );
 }
 
-interface CatalogApp {
+export interface CatalogApp {
   id: string;
+  /** the best way to connect it here, from the server */
+  connect?: ConnectWay;
+  catalogSlugs?: string[];
   name: string;
   category: string;
   blurb: string;
@@ -269,6 +274,8 @@ export function Apps() {
   const [q, setQ] = useState("");
   const [pick, setPick] = useState<CatalogApp | null>(null);
   const [needsSetup, setNeedsSetup] = useState<CatalogApp | null>(null);
+  const [twoWays, setTwoWays] = useState<CatalogApp | null>(null);
+  const [githubTile, setGithubTile] = useState<CatalogApp>(GITHUB_TILE);
   const [startingApp, setStartingApp] = useState("");
   const [banner, setBanner] = useState<{ ok: boolean; text: string } | null>(null);
   // Composio catalog state (page, search, category synced with URL ?apps=&q=&cat=)
@@ -309,7 +316,10 @@ export function Apps() {
   useEffect(() => {
     api
       .get("/api/apps/catalog")
-      .then((r) => setCatalog(r.apps))
+      .then((r) => {
+        setCatalog(r.apps);
+        setGithubTile({ ...GITHUB_TILE, ...r.github });
+      })
       .catch(() => {});
     api
       .get<CatalogStatus>("/api/catalog/status")
@@ -548,9 +558,22 @@ export function Apps() {
       setStartingApp("");
     }
   };
-  const onConnectTile = (a: CatalogApp) => {
+  const oneTap = async (a: CatalogApp) => {
+    setStartingApp(a.id);
+    try {
+      const conn = await startSignIn({ way: a.connect!, appId: a.id });
+      if (conn) load();
+      else return; // on the way to the sign-in
+    } catch (e) {
+      fail(e);
+    }
+    setStartingApp("");
+  };
+  const onConnectTile = (a: CatalogApp, token = false) => {
+    if (!token && a.connect?.way === "catalog") return a.connect.tokenToo ? setTwoWays(a) : void oneTap(a);
     if (a.id === "github") return setConnect("github");
     if (a.auth === "oauth") {
+      if (a.connect?.retry) return toast(a.connect.text!, true);
       if (!a.providerConfigured) return setNeedsSetup(a);
       return void startOAuth(a.id);
     }
@@ -677,7 +700,7 @@ export function Apps() {
         <input className="input sm app-search" style={{ marginLeft: "auto", maxWidth: 240 }} value={q} onChange={(e) => setQ(e.target.value)} placeholder="Search apps" aria-label="Search apps" />
       </div>
       {CATEGORY_ORDER.map((cat) => {
-        const apps = [GITHUB_TILE, ...catalog].filter(
+        const apps = [githubTile, ...catalog].filter(
           (a) => a.category === cat && (!q.trim() || (a.name + " " + a.blurb).toLowerCase().includes(q.trim().toLowerCase())),
         );
         if (!apps.length) return null;
@@ -688,7 +711,7 @@ export function Apps() {
             </div>
             <div className="app-grid">
               {apps.map((a) => {
-                const has = list.some((c) => (a.id === "github" ? c.app === "github" : c.config.preset === a.id));
+                const has = list.some((c) => (a.id === "github" ? c.app === "github" : c.config.preset === a.id) || (c.app === "composio" && !!a.catalogSlugs?.includes(c.config.slug)));
                 return (
                   <div
                     key={a.id}
@@ -1024,6 +1047,18 @@ export function Apps() {
             go("/settings/oauth");
           }}
           onClose={() => setNeedsSetup(null)}
+        />
+      )}
+      {twoWays && (
+        <OneTapModal
+          app={twoWays}
+          busy={startingApp === twoWays.id}
+          onSignIn={() => void oneTap(twoWays)}
+          onToken={() => {
+            setTwoWays(null);
+            onConnectTile(twoWays, true);
+          }}
+          onClose={() => setTwoWays(null)}
         />
       )}
       {pick && (
@@ -1603,7 +1638,7 @@ function OAuthSetupModal({ app, isAdmin, onGoSettings, onClose }: { app: Catalog
   );
 }
 
-function PresetModal({ app, onClose, onCreated }: { app: CatalogApp; onClose: () => void; onCreated: (c: Connection) => void }) {
+export function PresetModal({ app, onClose, onCreated, inChat }: { app: CatalogApp; inChat?: boolean; onClose: () => void; onCreated: (c: Connection) => void }) {
   const { toast } = useStore();
   const [fields, setFields] = useState<Record<string, string>>({});
   const [secret, setSecret] = useState("");
@@ -1624,7 +1659,7 @@ function PresetModal({ app, onClose, onCreated }: { app: CatalogApp; onClose: ()
         setErr(t.detail);
         return;
       }
-      toast(`${t.detail}. Now choose who can use it.`);
+      if (!inChat) toast(`${t.detail}. Now choose who can use it.`);
       onCreated(created);
     } catch (e) {
       if (created) await api.del(`/api/connections/${created.id}`).catch(() => {});
@@ -1706,7 +1741,7 @@ function PresetModal({ app, onClose, onCreated }: { app: CatalogApp; onClose: ()
   );
 }
 
-function ConnectModal({ initial = "github", onClose, onCreated }: { initial?: "github" | "http"; onClose: () => void; onCreated: (c: Connection) => void }) {
+export function ConnectModal({ initial = "github", onClose, onCreated, inChat }: { initial?: "github" | "http"; inChat?: boolean; onClose: () => void; onCreated: (c: Connection) => void }) {
   const { fail, toast } = useStore();
   const [f, setF] = useState({ app: initial as "github" | "http", name: initial === "github" ? "GitHub" : "", identity: "agent" as "agent" | "user", secret: "", repos: "", baseUrl: "", authHeader: "Authorization", authScheme: "Bearer " });
   const [busy, setBusy] = useState(false);
@@ -1718,7 +1753,7 @@ function ConnectModal({ initial = "github", onClose, onCreated }: { initial?: "g
       if (f.app === "github") body.repos = f.repos.split(/[\s,]+/).filter(Boolean);
       else Object.assign(body, { baseUrl: f.baseUrl, authHeader: f.authHeader, authScheme: f.authScheme });
       const r = await api.post("/api/connections", body);
-      toast(`${f.name} connected. Now choose who can use it.`);
+      if (!inChat) toast(`${f.name} connected. Now choose who can use it.`);
       onCreated(r.connection);
     } catch (e) {
       fail(e);
@@ -1743,7 +1778,7 @@ function ConnectModal({ initial = "github", onClose, onCreated }: { initial?: "g
   return (
     <Modal
       title={f.app === "github" ? "Connect GitHub" : "Connect an HTTP API"}
-      sub="Step 1 of 2 · Details"
+      sub={inChat ? undefined : "Step 1 of 2 · Details"}
       icon={<AppLogo app={f.app} />}
       onClose={onClose}
       width={640}
@@ -1756,14 +1791,14 @@ function ConnectModal({ initial = "github", onClose, onCreated }: { initial?: "g
           <button className="btn ghost" onClick={onClose}>
             Cancel
           </button>
-          <button className="btn primary" disabled={busy || !f.name.trim() || (f.app === "http" && !f.baseUrl.trim())} onClick={create}>
-            Next
+          <button className="btn primary" disabled={busy || !f.name.trim() || (inChat && !f.secret.trim()) || (f.app === "http" && !f.baseUrl.trim())} onClick={create}>
+            {inChat ? "Connect" : "Next"}
           </button>
         </>
       }
     >
       <div className="form">
-        <div>
+        <div hidden={inChat}>
           <label className="label">App</label>
           <Seg
             value={f.app}

@@ -182,10 +182,10 @@ Pages are living Markdown documents and dashboards (supporting tables, `chart`, 
 
 | Method | Path | Role | Body or query | Notes |
 |---|---|---|---|---|
-| GET | `/api/apps/catalog` | Any | | The app catalog: ids, names, categories, auth mode (`token` or `oauth`), provider setup status, OAuth actions, fields and token help. |
+| GET | `/api/apps/catalog` | Any | | The app catalog: ids, names, categories, auth mode (`token` or `oauth`), provider setup status, OAuth actions, fields and token help. `connect` on each app (and in `github`) is the best way to connect it here: `way` is `builtin_oauth`, `catalog`, `token` or `needs_admin`. |
 | GET | `/api/connections` | Any | | All connections with grants, policies, account email and scope summary (never tokens). |
 | POST | `/api/connections` | Any for `identity: "user"`, Builder for `"agent"` | see below | Creates a token/GitHub/HTTP connection. A personal connection is granted everywhere at once and still only works on its owner's requests. |
-| POST | `/api/connections/oauth/start` | Builder | `{ app, identity?, reconnectId? }` | Starts one-tap OAuth connection for a Google or Microsoft catalog app (`access_type=offline` and `prompt=consent` for Google; `offline_access` for Microsoft). Returns `{ url }`, or 400 with `needsSetup: true` if the provider is not configured. |
+| POST | `/api/connections/oauth/start` | Builder | `{ app, identity?, reconnectId?, card? }` | Starts one-tap OAuth connection for a Google or Microsoft catalog app (`access_type=offline` and `prompt=consent` for Google; `offline_access` for Microsoft). Returns `{ url }`, or 400 with `needsSetup: true` if the provider is not configured. `card: { id, scope: "chat" \| "agent" }` finishes a connect card and returns to its chat. |
 | PATCH | `/api/connections/:id` | Builder, or the owner of a personal connection | `{ name?, repos?, baseUrl?, secret?, enabled? }` | `enabled: false` turns it off. OAuth connections can't be renamed. |
 | PUT | `/api/connections/:id/grants` | Builder | `{ grants: [{ type: "workspace" \| "chat" \| "agent", id? }] }` | Replaces all grants. `[]` is off everywhere. |
 | PUT | `/api/connections/:id/policies` | Builder | `{ policies: { "<tool>": "allow" \| "ask" \| "block" } }` | A key `"<tool>@chat:<chat id>"` sets the rule for one chat. |
@@ -201,7 +201,11 @@ Pages are living Markdown documents and dashboards (supporting tables, `chart`, 
 | GET | `/api/catalog` | Any | `?q=&category=&page=&pageSize=` | Searches the cached Composio app catalog (default 24 apps per page, capped at 48, excluding deprecated apps, built-in duplicates and the internal meta-toolkit). Returns `{ configured, managed, unavailable, unavailableReason, syncing, apps, page, pageCount, categories }`. |
 | GET | `/api/catalog/apps/:slug` | Any | | Returns details, auth mode, required/optional fields and existing connections for one Composio catalog app. |
 | GET | `/api/catalog/logo/:slug` | Any | | Proxies and caches the app's logo image from the allowlisted logo host (200 KB cap, image validation) with a neutral letter-tile SVG fallback. |
-| POST | `/api/catalog/connect` | Builder | `{ slug, mode?, identity?, accountLabel?, fields?, reconnectId? }` | Connects a Composio catalog app: returns `{ url, state }` for OAuth Connect Link, or `{ connection }` for no-auth and API-key/Basic/Bearer apps. |
+| POST | `/api/catalog/connect` | Builder | `{ slug, mode?, identity?, accountLabel?, fields?, reconnectId?, card? }` | Connects a Composio catalog app: returns `{ url, state }` for OAuth Connect Link, or `{ connection }` for no-auth and API-key/Basic/Bearer apps. |
+| GET | `/api/setup-cards/:id/step` | Builder in the chat | | How the app on a connect card can be connected now: `{ step: { way, slug?, tokenToo?, text?, setupProvider?, app, reconnectId } }`. |
+| POST | `/api/setup-cards/:id/allow` | Builder in the chat | `{ connectionId?, scope: "chat" \| "agent", fresh? }` | Lets the card's agent use a connection, in this chat or everywhere it works, and wakes it. |
+| POST | `/api/setup-cards/:id/accept` | Builder in the chat | `{ name?, job?, instructions? }` | Creates or changes the agent on the card, with your edits. Returns `{ ok, agent, chatId? }`. |
+| POST | `/api/setup-cards/:id/decline` | Builder in the chat | | Not now. |
 | GET | `/api/mcp` | Any | | MCP servers with tools, grants and policies. |
 | POST | `/api/mcp` | Builder | `{ name, transport: "http" \| "stdio", url?, command?, args?, secrets? }` | Connects and lists tools, all off. Returns `{ server, refresh }`. |
 | POST | `/api/mcp/:id/refresh` | Builder | | Lists tools again. New tools arrive off. Returns `{ tools, added, server }`. |
@@ -354,6 +358,10 @@ Every agent session receives these built-in CircleChat tools over `/mcp/:token` 
 | `browser_fill_code` | `{ loginId }` | Fills the current RFC 6238 2FA code straight into the focused or detected OTP field on matching `https:` host or subdomain. Never returns the code. |
 | `app_tool_search` | `{ query, app? }` | Searches enabled tools across Composio catalog connections granted to this agent in this chat (default Allow). |
 | `app_tool_run` | `{ tool, arguments? }` | Runs a granted Composio catalog tool found with `app_tool_search` under the same grants, Allow/Ask/Block policy, approval cards and tool log rules as directly loaded tools. |
+| `app_connect` | `{ app, reason? }` | Posts a connect card, or says that the app is ready here. Only when a person in CircleChat started the work. |
+| `app_list_connected` | `{}` | Names of the connected apps and whether the agent can use them here. |
+| `agent_create` | `{ name, job, instructions, reason?, replaces? }` | Posts a card for a new agent. |
+| `agent_update` | `{ agent?, name?, job?, instructions?, reason? }` | Posts a card with the change. Without changes, returns the current setup. |
 
 ## Websocket
 

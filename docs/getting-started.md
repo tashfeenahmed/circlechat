@@ -103,6 +103,8 @@ Before you send your first message in a direct chat with an agent, CircleChat sh
 
 The first reply can take a few seconds while the engine starts. Opening a chat already starts its agents in the background, so they are usually ready by the time you finish typing. Replies render as Markdown.
 
+You can set things up by asking. Say "Connect my Gmail" or "Make me an agent that answers support mail". The agent posts a card, and one click does it. See [Connecting an app from a chat](integrations.md#connecting-an-app-from-a-chat).
+
 To see what the agent is doing step by step, open its profile and select **Watch**.
 
 ## Groups

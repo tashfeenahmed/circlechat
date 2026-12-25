@@ -15,6 +15,30 @@ This page covers the app catalog, Google and Microsoft OAuth apps, GitHub, any H
 5. It takes the key from the vault, makes the call and returns the result.
 6. It writes the call to the **tool log**.
 
+## Connecting an app from a chat
+
+Ask an agent for something that needs an app, or say "Connect my Gmail". The agent posts a **Connect** card in the chat: the app, why it needs it and what it will be able to do. Select **Connect**, sign in, and you come back to the same chat. The agent then carries on with what you asked.
+
+- **Who can connect.** Builders and above. Members see "Ask an admin to connect Gmail". The card changes live for everyone in the chat.
+- **Where the agent can use it.** Only in this chat, unless you choose **Everywhere (agent) works** on the card. Other agents get no access. Access that the app has already does not change.
+- **Whose requests.** The agent can use the app when anyone in the chat asks. Choose **Only when I ask** to make it a [personal connection](#personal-connections-as-you).
+- **An app that is connected already.** The card asks to **Allow** it in this chat.
+- **Apps that need a token or key.** The form opens in a sheet over the chat. The key goes to the vault or to Composio. It is never written in the chat and the agent never sees it.
+- **Not now** closes the card. The agent can offer the same app again only after a person writes in the chat. A card that nobody answers expires after 7 days.
+
+Agents can only offer an app when a person in CircleChat started the work. A trigger, an email, or a person in Slack, Teams or Telegram can't make an agent post these cards. One app has one open card per chat, an agent can have 4 open cards in a chat, and it can post 10 per hour there.
+
+### Which way an app connects
+
+The chat card and the Apps screen use the same rule:
+
+1. **Google and Microsoft apps** use your workspace's own OAuth app when an admin has set one up.
+2. Without one, they connect through the Composio catalog when it offers a sign-in for that app. This is one tap and needs no setup. It is the normal way on a hosted workspace.
+3. **Token apps** (Notion, GitHub, Linear, Slack, HubSpot and more) offer the catalog sign-in first when there is one, with **Use a token** as the other way. Without a catalog sign-in, they open the token form.
+4. If there is no way yet, CircleChat says what an admin must set up.
+
+An app connected through the catalog uses the catalog's tools, and on a hosted workspace its tool calls use AI credits. See [More apps](#more-apps-composio-catalog).
+
 ## The app catalog
 
 Settings, Apps lists 32 apps: 9 one-tap OAuth apps for Google and Microsoft, GitHub, plus 22 apps that connect with a token. Presets are in `server/src/apps.ts`.
@@ -32,7 +56,7 @@ Settings, Apps lists 32 apps: 9 one-tap OAuth apps for Google and Microsoft, Git
 
 ### Google and Microsoft (one-tap OAuth)
 
-An admin first adds the workspace's own Google or Microsoft OAuth client ID and secret in Settings, **Sign-in and app connections**. Builders and above can then connect any Google or Microsoft app with one click instead of pasting tokens.
+To use your own OAuth app, an admin adds the workspace's own Google or Microsoft OAuth client ID and secret in Settings, **Sign-in and app connections**. Builders and above can then connect any Google or Microsoft app with one click instead of pasting tokens.
 
 - **Named read and write tools.** Each OAuth app exposes 4 to 8 dedicated REST API actions (Gmail v1, Calendar v3, Drive v3, Sheets v4, Docs v1, Microsoft Graph v1.0). Reads (list, search, get) default to **Allow**; sends, creates and updates default to **Ask**.
 - **Automatic token refresh.** Access and refresh tokens stay encrypted in the vault. Before each tool call, the gateway refreshes tokens expiring within 2 minutes (one refresh at a time per connection).

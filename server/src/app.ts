@@ -24,6 +24,7 @@ import { BrowserManager } from "./browser/manager.ts";
 import type { BrowserBackend } from "./browser/types.ts";
 import { LoginVault } from "./logins.ts";
 import { ComposioService } from "./composio.ts";
+import { SetupCards } from "./setupCards.ts";
 
 const execFileP = promisify(execFile);
 
@@ -102,6 +103,7 @@ export class App {
   browser: BrowserManager;
   logins: LoginVault;
   composio: ComposioService;
+  setup: SetupCards;
   bridges = new Map<string, SlackBridge>();
   telegram: TelegramManager;
   chatApps: ChatApps;
@@ -202,6 +204,8 @@ export class App {
       getEnvKey: cfg.composioEnvKey,
     });
     this.gateway.composio = this.composio;
+    this.setup = new SetupCards(this.db, this.svc, this.gateway, this.composio);
+    this.gateway.setup = this.setup;
   }
 
   start(): void {

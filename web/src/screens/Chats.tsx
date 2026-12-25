@@ -10,6 +10,7 @@ import { Markdown, extractLocalMdImages } from "../ui/Markdown.tsx";
 import { VoiceModeSheet } from "../ui/VoiceModeSheet.tsx";
 import { WaveformCanvas } from "../ui/Waveform.tsx";
 import { BrowserPanel, BrowserThumbnailCard } from "./Browser.tsx";
+import { AgentSetupCard, ConnectCard } from "./SetupCards.tsx";
 import {
   THUMB_IDLE_HIDE_MS,
   chatUrlWithBrowser,
@@ -1709,6 +1710,8 @@ function Bubble({
   else if (m.kind === "email") content = <EmailCard m={m} onOpenLightbox={onOpenLightbox} />;
   else if (m.kind === "email_sent") content = <EmailSentCard m={m} />;
   else if (m.kind === "browser_help") content = <BrowserHelpCard m={m} onOpenBrowser={onOpenBrowser} />;
+  else if (m.kind === "connect") content = <ConnectCard m={m} />;
+  else if (m.kind === "agent_setup") content = <AgentSetupCard m={m} />;
   else
     content = (
       <div className="bub-wrap" onTouchStart={startPress} onTouchEnd={endPress} onTouchMove={endPress} onTouchCancel={endPress}>

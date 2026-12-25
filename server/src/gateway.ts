@@ -36,6 +36,7 @@ import {
   type CatalogToolDef,
   type ComposioService,
 } from "./composio.ts";
+import type { SetupCards } from "./setupCards.ts";
 import { getAlwaysAskRules, getAutoApprovalsEnabled, matchesAlwaysAsk, resolveToolApproval } from "./approvals.ts";
 
 export type Decision = "allow" | "ask" | "block" | "off";
@@ -105,6 +106,7 @@ export class Gateway {
   browser?: BrowserManager; // wired by App for per-agent browser tools
   logins?: LoginVault; // wired by App for website logins and 2FA codes
   composio?: ComposioService; // wired by App for Composio catalog tools
+  setup?: SetupCards; // wired by App for "set up by asking" (connect apps, make agents)
   /** fetch seam for OAuth token refreshes and OAuth app API calls (wired by App for tests) */
   getOAuthFetch: () => typeof fetch = () => fetch;
 
@@ -1173,6 +1175,7 @@ export class Gateway {
       ...this.browserTools(),
       ...this.loginTools(),
       ...this.catalogMetaTools(),
+      ...(this.setup?.tools() ?? []),
     ];
   }
 
@@ -1206,6 +1209,15 @@ export class Gateway {
               return terms.every((t) => hay.includes(t));
             })
             .slice(0, 10);
+          // an app connected during this conversation: its tools are loaded, but this agent's tool list is older
+          const inApp = (await this.toolsFor(ctx))
+            .filter((t) => t.resource?.type === "connection" && !hits.some((h) => h.def.name === t.name))
+            .filter((t) => !appFilter || t.resource!.name.toLowerCase().includes(appFilter) || t.name.toLowerCase().includes(appFilter.replace(/\s+/g, "_")));
+          const match = inApp.filter((t) => terms.every((w) => `${t.name} ${t.resource!.name} ${t.description}`.toLowerCase().includes(w)));
+          const late = (match.length || hits.length || !appFilter ? match : inApp)
+            .slice(0, 10 - hits.length)
+            .map((t) => `- ${t.name} (${t.resource!.name}, ${t.category})\n  Description: ${t.description || "(none)"}\n  Schema: ${JSON.stringify(t.inputSchema)}`);
+          if (!hits.length && late.length) return `Found ${late.length} tool${late.length === 1 ? "" : "s"} of your connected apps (call directly, or with app_tool_run if it is not in your list):\n${late.join("\n")}`;
           if (!hits.length) {
             return trimmedCount > 0
               ? `No unloaded tools matched "${query}" (${trimmedCount} enabled tools were trimmed by the ${MAX_CATALOG_TOOLS_PER_AGENT}-tool limit).`
@@ -1219,7 +1231,7 @@ export class Gateway {
             trimmedCount > 0
               ? `Found ${hits.length} tool${hits.length === 1 ? "" : "s"} (${trimmedCount} enabled tools were trimmed by the ${MAX_CATALOG_TOOLS_PER_AGENT}-tool limit):`
               : `Found ${hits.length} unloaded tool${hits.length === 1 ? "" : "s"} (call with app_tool_run):`;
-          return `${header}\n${lines.join("\n")}`;
+          return `${header}\n${[...lines, ...late].join("\n")}`;
         },
       },
       {
@@ -1919,7 +1931,7 @@ export class Gateway {
     const first = this.svc.message(this.currentGoal(ctx));
     return !!first && outside(first.authorType, first.authorId);
   }
-  private currentGoal(ctx: CallContext): string {
+  currentGoal(ctx: CallContext): string {
     const r = this.db
       .prepare("SELECT goal_id FROM deliveries WHERE agent_id = ? AND state = 'injected' ORDER BY updated_at DESC LIMIT 1")
       .get(ctx.agent.id) as any;
@@ -1944,7 +1956,8 @@ export class Gateway {
       const wantLow = targetName.toLowerCase();
       const found =
         unloaded.find((x) => x.def.name.toLowerCase() === wantLow || x.rawSlug.toLowerCase() === wantLow)?.def ??
-        loaded.find((x) => x.name.toLowerCase() === wantLow || (x.policyTool && x.policyTool.toLowerCase() === wantLow));
+        loaded.find((x) => x.name.toLowerCase() === wantLow || (x.policyTool && x.policyTool.toLowerCase() === wantLow)) ??
+        (await this.toolsFor(ctx)).find((x) => x.resource?.type === "connection" && x.name.toLowerCase() === wantLow);
       if (!found) {
         const broken = this.findNeedsReconnectTool(targetName, ctx);
         if (broken) {

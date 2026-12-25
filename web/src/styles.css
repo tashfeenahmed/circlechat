@@ -2666,3 +2666,34 @@ mark { background: #FFF1B8; border-radius: 3px; color: inherit; }
   }
   .pub-footer { padding: 18px 0 0 !important; }
 }
+
+/* ---------- set up by asking: connect an app, make or change an agent ---------- */
+.setup-card { border: 0; background: var(--raised); padding: 14px 16px; display: flex; flex-direction: column; gap: 10px; }
+.setup-h { display: flex; align-items: center; gap: 12px; }
+.setup-h .grow { min-width: 0; }
+.setup-h b { display: block; font-size: 15px; line-height: 1.3; overflow-wrap: anywhere; }
+.setup-h .small { overflow-wrap: anywhere; }
+.setup-h .applogo.img { box-shadow: var(--sh-1); }
+.setup-ic { width: 40px; height: 40px; border-radius: 12px; background: var(--accent-soft); color: var(--accent); display: grid; place-items: center; flex: none; }
+.setup-card .status { padding: 3px 8px; border-radius: 7px; }
+.setup-b { font-size: 14.5px; display: flex; flex-direction: column; gap: 8px; }
+.setup-b p { overflow-wrap: anywhere; }
+.setup-b del { color: var(--ink-3); }
+.setup-picks { display: flex; flex-wrap: wrap; gap: 6px; margin-left: -8px; }
+.setup-picks select { appearance: none; field-sizing: content; font: inherit; font-size: 13px; color: var(--ink-2); border: 0; border-radius: 9px; height: 30px; max-width: 100%; padding: 0 24px 0 8px; cursor: pointer; text-overflow: ellipsis; background: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%236E7183' stroke-width='2.2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E") no-repeat right 7px center / 13px; }
+.setup-picks select:hover { background-color: var(--sunk); }
+.setup-f { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
+.setup-link { font-size: 13px; color: var(--ink-3); padding: 6px 4px; border-radius: 6px; align-self: flex-start; }
+.setup-link:hover { color: var(--ink); }
+.setup-f .setup-link { margin-left: auto; align-self: center; }
+.setup-text { white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.5; }
+.setup-text.short { max-height: 152px; overflow: hidden; -webkit-mask-image: linear-gradient(#000 70%, transparent); mask-image: linear-gradient(#000 70%, transparent); }
+.setup-text .diff-line { padding: 1px 8px; border-radius: 5px; }
+textarea.input.setup-area { height: 260px; font-size: 14.5px; }
+@media (max-width: 760px) {
+  .setup-f .btn { min-height: 40px; }
+  .setup-picks { gap: 0 6px; }
+  .setup-picks select { height: 40px; font-size: 13px; }
+  textarea.input.setup-area { height: 38vh; font-size: 16px; }
+  .setup-link { min-height: 40px; }
+}
