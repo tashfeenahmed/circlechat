@@ -100,75 +100,118 @@ async function resolveAndValidate(rawHost, port) {
 
 // ---------------------------------------------------------------- Forward Proxy (for Chromium)
 const proxyServer = http.createServer(async (req, res) => {
-  let url;
+  let clientAborted = false;
+  let up = null;
+  req.on("error", () => {
+    clientAborted = true;
+    up?.destroy();
+  });
+  res.on("close", () => {
+    if (!res.writableEnded) {
+      clientAborted = true;
+      up?.destroy();
+    }
+  });
   try {
-    url = new URL(req.url ?? "");
-  } catch {
-    return void res.writeHead(400, { "content-type": "text/plain" }).end("absolute URL expected\n");
-  }
-  if (url.protocol !== "http:") {
-    denyLog(`${req.method} ${url.protocol}//${url.hostname}`, "unsupported protocol");
-    return void res.writeHead(403, { "content-type": "text/plain" }).end("CircleChat blocked this protocol\n");
-  }
-  const port = Number(url.port || 80);
-  const check = await resolveAndValidate(url.hostname, port);
-  if (!check.ok) {
-    denyLog(`${req.method} ${url.hostname}:${port}`, check.reason);
-    return void res.writeHead(403, { "content-type": "text/plain" }).end(`CircleChat blocked ${url.hostname}: ${check.reason}\n`);
-  }
-  const headers = { ...req.headers };
-  delete headers["proxy-connection"];
-  delete headers["proxy-authorization"];
-  headers.host = url.host;
-  const up = http.request(
-    {
-      hostname: url.hostname,
-      port,
-      method: req.method,
-      path: url.pathname + url.search,
-      headers,
-      // Connect strictly to the validated IP (prevents DNS rebinding)
-      lookup: (_h, opts, cb) => {
-        if (typeof opts === "function") return opts(null, check.ip, check.family);
-        if (opts && opts.all) return cb(null, [{ address: check.ip, family: check.family }]);
-        cb(null, check.ip, check.family);
+    let url;
+    try {
+      url = new URL(req.url ?? "");
+    } catch {
+      return void res.writeHead(400, { "content-type": "text/plain" }).end("absolute URL expected\n");
+    }
+    if (url.protocol !== "http:") {
+      denyLog(`${req.method} ${url.protocol}//${url.hostname}`, "unsupported protocol");
+      return void res.writeHead(403, { "content-type": "text/plain" }).end("CircleChat blocked this protocol\n");
+    }
+    const port = Number(url.port || 80);
+    const check = await resolveAndValidate(url.hostname, port);
+    if (clientAborted || req.destroyed || res.destroyed) return;
+    if (!check.ok) {
+      denyLog(`${req.method} ${url.hostname}:${port}`, check.reason);
+      return void res.writeHead(403, { "content-type": "text/plain" }).end(`CircleChat blocked ${url.hostname}: ${check.reason}\n`);
+    }
+    const headers = { ...req.headers };
+    delete headers["proxy-connection"];
+    delete headers["proxy-authorization"];
+    headers.host = url.host;
+    up = http.request(
+      {
+        hostname: url.hostname,
+        port,
+        method: req.method,
+        path: url.pathname + url.search,
+        headers,
+        // Connect strictly to the validated IP (prevents DNS rebinding)
+        lookup: (_h, opts, cb) => {
+          if (typeof opts === "function") return opts(null, check.ip, check.family);
+          if (opts && opts.all) return cb(null, [{ address: check.ip, family: check.family }]);
+          cb(null, check.ip, check.family);
+        },
       },
-    },
-    (r) => {
-      res.writeHead(r.statusCode ?? 502, r.headers);
-      r.pipe(res);
-    },
-  );
-  up.on("error", (e) => (res.headersSent ? res.end() : res.writeHead(502, { "content-type": "text/plain" }).end(`${e.message}\n`)));
-  req.on("error", () => up.destroy());
-  req.pipe(up);
+      (r) => {
+        if (res.destroyed) {
+          r.destroy();
+          return;
+        }
+        res.writeHead(r.statusCode ?? 502, r.headers);
+        r.pipe(res);
+      },
+    );
+    up.on("error", (e) => {
+      if (res.destroyed) return;
+      if (res.headersSent) res.end();
+      else res.writeHead(502, { "content-type": "text/plain" }).end(`${e.message}\n`);
+    });
+    req.pipe(up);
+  } catch (e) {
+    up?.destroy();
+    if (!res.destroyed && !res.headersSent) {
+      res.writeHead(502, { "content-type": "text/plain" }).end(`${e?.message || "proxy error"}\n`);
+    }
+  }
 });
 
 proxyServer.on("connect", async (req, socket, head) => {
-  const raw = String(req.url ?? "");
-  const m = /^(\[[^\]]+\]|[^:]+):(\d+)$/.exec(raw);
-  if (!m) {
-    socket.end("HTTP/1.1 400 Bad Request\r\n\r\n");
-    return;
-  }
-  const host = m[1];
-  const port = Number(m[2]);
-  const check = await resolveAndValidate(host, port);
-  if (!check.ok) {
-    denyLog(`CONNECT ${host}:${port}`, check.reason);
-    socket.end("HTTP/1.1 403 Forbidden\r\n\r\n");
-    return;
-  }
-  const up = net.connect({ host: check.ip, port, family: check.family }, () => {
-    socket.write("HTTP/1.1 200 Connection established\r\n\r\n");
-    if (head?.length) up.write(head);
-    up.pipe(socket);
-    socket.pipe(up);
+  let up = null;
+  socket.on("error", () => {
+    up?.destroy();
   });
-  up.on("error", () => {
+  socket.on("close", () => {
+    up?.destroy();
+  });
+  try {
+    const raw = String(req.url ?? "");
+    const m = /^(\[[^\]]+\]|[^:]+):(\d+)$/.exec(raw);
+    if (!m) {
+      if (!socket.destroyed) socket.end("HTTP/1.1 400 Bad Request\r\n\r\n");
+      return;
+    }
+    const host = m[1];
+    const port = Number(m[2]);
+    const check = await resolveAndValidate(host, port);
+    if (socket.destroyed) return;
+    if (!check.ok) {
+      denyLog(`CONNECT ${host}:${port}`, check.reason);
+      socket.end("HTTP/1.1 403 Forbidden\r\n\r\n");
+      return;
+    }
+    up = net.connect({ host: check.ip, port, family: check.family }, () => {
+      if (socket.destroyed) {
+        up.destroy();
+        return;
+      }
+      socket.write("HTTP/1.1 200 Connection established\r\n\r\n");
+      if (head?.length) up.write(head);
+      up.pipe(socket);
+      socket.pipe(up);
+    });
+    up.on("error", () => {
+      if (!socket.destroyed) socket.end("HTTP/1.1 502 Bad Gateway\r\n\r\n");
+    });
+  } catch {
+    up?.destroy();
     if (!socket.destroyed) socket.end("HTTP/1.1 502 Bad Gateway\r\n\r\n");
-  });
-  socket.on("error", () => up.destroy());
+  }
 });
 
 proxyServer.listen(PROXY_PORT, "0.0.0.0", () => {
@@ -179,6 +222,10 @@ proxyServer.listen(PROXY_PORT, "0.0.0.0", () => {
 const SAFE_CONTAINER = /^cc-browser-[a-z0-9-]+$/;
 
 const ctlServer = http.createServer((req, res) => {
+  let up = null;
+  req.on("error", () => {
+    up?.destroy();
+  });
   if (req.url === "/healthz") {
     return void res.writeHead(200, { "content-type": "text/plain" }).end("ok");
   }
@@ -196,11 +243,12 @@ const ctlServer = http.createServer((req, res) => {
   delete headers["x-cc-proxy-token"];
   headers.host = `${target}:9223`;
 
-  const up = http.request({ hostname: target, port: 9223, method: req.method, path, headers }, (r) => {
+  up = http.request({ hostname: target, port: 9223, method: req.method, path, headers }, (r) => {
     res.writeHead(r.statusCode ?? 502, r.headers);
     r.pipe(res);
   });
   up.on("error", (e) => {
+    if (res.destroyed) return;
     if (!res.headersSent) res.writeHead(502, { "content-type": "application/json" });
     res.end(JSON.stringify({ error: e.message }));
   });

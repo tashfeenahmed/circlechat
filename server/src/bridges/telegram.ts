@@ -101,7 +101,7 @@ export function markdownToTelegramHtml(md: string): string {
       .replace(/[^a-z0-9_-]/g, "");
     const escaped = escapeTelegramHtml(String(code).replace(/\r\n/g, "\n").replace(/\n$/, ""));
     blocks.push(cleanLang ? `<pre><code class="language-${cleanLang}">${escaped}</code></pre>` : `<pre>${escaped}</pre>`);
-    return `\x00BLK${idx}\x00`;
+    return `\x01BLK${idx}\x01`;
   });
 
   // 2. Extract inline code spans.
@@ -121,18 +121,32 @@ export function markdownToTelegramHtml(md: string): string {
   // 4. Escape every remaining HTML character so no raw tags survive.
   s = escapeTelegramHtml(s);
 
-  // 5. Allow bold and italic formatting.
-  s = s.replace(/\*\*([^\n*]+?)\*\*/g, "<b>$1</b>");
-  s = s.replace(/__([^\n_]+?)__/g, "<b>$1</b>");
-  s = s.replace(/(^|[^*\w])\*([^\n*]+?)\*(?!\*)/g, "$1<i>$2</i>");
-  s = s.replace(/(^|[^\w])_([^\n_]+?)_(?!\w)/g, "$1<i>$2</i>");
+  // 5. Allow bold and italic formatting without crossing already-opened tags or code blocks.
+  s = s.replace(/\*\*([^\n*<>\x01]+?)\*\*/g, "<b>$1</b>");
+  s = s.replace(/__([^\n_<>\x01]+?)__/g, "<b>$1</b>");
+  s = s.replace(/(^|[^*\w])\*([^\n*<>\x01]+?)\*(?!\*)/g, "$1<i>$2</i>");
+  s = s.replace(/(^|[^\w])_([^\n_<>\x01]+?)_(?!\w)/g, "$1<i>$2</i>");
 
   // 6. Restore extracted links, inline code and code blocks.
   s = s.replace(/\x00LNK(\d+)\x00/g, (_m, i) => links[Number(i)] ?? "");
   s = s.replace(/\x00INL(\d+)\x00/g, (_m, i) => inlines[Number(i)] ?? "");
-  s = s.replace(/\x00BLK(\d+)\x00/g, (_m, i) => blocks[Number(i)] ?? "");
+  s = s.replace(/\x01BLK(\d+)\x01/g, (_m, i) => blocks[Number(i)] ?? "");
 
   return s;
+}
+
+function fitEscapedPlain(preHtml: string, raw: string, maxLen: number): { chunk: string; consumed: number } {
+  const budget = maxLen - preHtml.length;
+  if (budget <= 0 || !raw.length) return { chunk: preHtml.length <= maxLen ? preHtml : "", consumed: 0 };
+  let lo = 0;
+  let hi = Math.min(raw.length, budget);
+  while (lo < hi) {
+    const mid = Math.ceil((lo + hi) / 2);
+    if (escapeTelegramHtml(raw.slice(0, mid)).length <= budget) lo = mid;
+    else hi = mid - 1;
+  }
+  if (lo <= 0) return { chunk: preHtml.length <= maxLen ? preHtml : "", consumed: 0 };
+  return { chunk: preHtml + escapeTelegramHtml(raw.slice(0, lo)), consumed: lo };
 }
 
 /**
@@ -148,8 +162,9 @@ export function splitTelegramHtml(prefixHtml: string, md: string, maxLen = TELEG
   let first = true;
 
   while (remaining.length > 0) {
+    const origRemaining = remaining;
     const pre = first ? prefixHtml : "";
-    const budget = Math.max(64, maxLen - pre.length);
+    const budget = Math.max(1, maxLen - pre.length);
     const candidate = pre + markdownToTelegramHtml(remaining);
     if (candidate.length <= maxLen) {
       chunks.push(candidate);
@@ -157,13 +172,26 @@ export function splitTelegramHtml(prefixHtml: string, md: string, maxLen = TELEG
     }
 
     // Binary search for the largest prefix of `remaining` whose rendered HTML fits in `maxLen`.
-    let lo = 1;
+    let lo = 0;
     let hi = Math.min(remaining.length, budget);
     while (lo < hi) {
       const mid = Math.ceil((lo + hi) / 2);
       const html = pre + markdownToTelegramHtml(remaining.slice(0, mid));
       if (html.length <= maxLen) lo = mid;
       else hi = mid - 1;
+    }
+    if (lo <= 0) {
+      const fallback = fitEscapedPlain(pre, origRemaining, maxLen);
+      if (fallback.consumed > 0) {
+        chunks.push(fallback.chunk);
+        remaining = origRemaining.slice(fallback.consumed).replace(/^\n+/, "");
+      } else if (pre && pre.length <= maxLen) {
+        chunks.push(pre);
+      } else {
+        break;
+      }
+      first = false;
+      continue;
     }
     let cut = lo;
 
@@ -193,10 +221,16 @@ export function splitTelegramHtml(prefixHtml: string, md: string, maxLen = TELEG
           piece = safePiece;
           remaining = "```\n" + remaining.slice(safeCut);
         } else {
-          // Plain escaped chunk as last resort (guaranteed <= maxLen).
-          const plain = escapeTelegramHtml(remaining.slice(0, Math.max(1, Math.floor(budget / 2))));
-          chunks.push((pre + plain).slice(0, maxLen));
-          remaining = remaining.slice(Math.max(1, Math.floor(budget / 2)));
+          // Plain escaped chunk as last resort (never slices inside HTML tags or entities).
+          const fallback = fitEscapedPlain(pre, origRemaining, maxLen);
+          if (fallback.consumed > 0) {
+            chunks.push(fallback.chunk);
+            remaining = origRemaining.slice(fallback.consumed).replace(/^\n+/, "");
+          } else if (pre && pre.length <= maxLen) {
+            chunks.push(pre);
+          } else {
+            break;
+          }
           first = false;
           continue;
         }
@@ -206,7 +240,20 @@ export function splitTelegramHtml(prefixHtml: string, md: string, maxLen = TELEG
     }
 
     const rendered = pre + markdownToTelegramHtml(piece.trimEnd());
-    chunks.push(rendered.length <= maxLen ? rendered : rendered.slice(0, maxLen));
+    if (rendered.length <= maxLen) {
+      chunks.push(rendered);
+    } else {
+      const fallback = fitEscapedPlain(pre, origRemaining, maxLen);
+      if (fallback.consumed > 0) {
+        chunks.push(fallback.chunk);
+        remaining = origRemaining.slice(fallback.consumed);
+      } else if (pre && pre.length <= maxLen) {
+        chunks.push(pre);
+        remaining = origRemaining;
+      } else {
+        break;
+      }
+    }
     remaining = remaining.replace(/^\n+/, "");
     first = false;
   }
@@ -590,8 +637,43 @@ class TelegramBotRunner {
       const next = prev
         .catch(() => {})
         .then(() => this.sendOutbound(link.telegramChatId, m))
-        .catch(() => {});
+        .catch(() => {})
+        .finally(() => {
+          if (this.sendQueue.get(key) === next) this.sendQueue.delete(key);
+        });
       this.sendQueue.set(key, next);
+    }
+  }
+
+  private formatCardHtml(label: string, body: string, link: string): string {
+    const header = `<b>${escapeTelegramHtml(label)}</b>: `;
+    const footer = `\n<a href="${escapeTelegramHtml(link)}">Open in CircleChat</a>`;
+    const maxBodyHtml = Math.max(0, TELEGRAM_MAX_MESSAGE_LEN - header.length - footer.length);
+    const rawBody = body || label;
+    const escapedBody = escapeTelegramHtml(rawBody);
+    if (escapedBody.length <= maxBodyHtml) {
+      return header + escapedBody + footer;
+    }
+    const { chunk } = fitEscapedPlain("", rawBody, Math.max(0, maxBodyHtml - 3));
+    return header + chunk + "..." + footer;
+  }
+
+  private async sendHtmlMessage(
+    tgChatId: string,
+    html: string,
+    fallbackPlain: string,
+    extra: Record<string, unknown>,
+    signal?: AbortSignal,
+  ): Promise<any> {
+    try {
+      return await this.apiCall("sendMessage", { chat_id: tgChatId, text: html, parse_mode: "HTML", ...extra }, signal);
+    } catch (e: any) {
+      if (e?.code === "REJECTED" || e?.name === "AbortError") throw e;
+      if (/parse entities/i.test(String(e?.message ?? ""))) {
+        const plain = fallbackPlain.slice(0, TELEGRAM_MAX_MESSAGE_LEN);
+        return await this.apiCall("sendMessage", { chat_id: tgChatId, text: plain, ...extra }, signal);
+      }
+      throw e;
     }
   }
 
@@ -604,8 +686,9 @@ class TelegramBotRunner {
     if (m.kind === "approval") {
       const apId = m.meta?.approvalId ? String(m.meta.approvalId) : "";
       const link = apId ? `${baseUrl}/needs/${apId}` : `${baseUrl}/chats/${m.chatId}`;
-      const text = `<b>Approval needed</b>: ${escapeTelegramHtml(m.body)}\n<a href="${escapeTelegramHtml(link)}">Open in CircleChat</a>`;
-      const sent = await this.apiCall("sendMessage", { chat_id: tgChatId, text, parse_mode: "HTML", disable_web_page_preview: true }, sig);
+      const text = this.formatCardHtml("Approval needed", m.body, link);
+      const fallback = `Approval needed: ${m.body}\n${link}`;
+      const sent = await this.sendHtmlMessage(tgChatId, text, fallback, { disable_web_page_preview: true }, sig);
       this.recordOutboundMap(tgChatId, sent?.message_id, m.id);
       return;
     }
@@ -622,8 +705,9 @@ class TelegramBotRunner {
                 ? "Email sent"
                 : "Trigger";
       const link = `${baseUrl}/chats/${m.chatId}`;
-      const text = `<b>${label}</b>: ${escapeTelegramHtml(m.body || label)}\n<a href="${escapeTelegramHtml(link)}">Open in CircleChat</a>`;
-      const sent = await this.apiCall("sendMessage", { chat_id: tgChatId, text, parse_mode: "HTML", disable_web_page_preview: true }, sig);
+      const text = this.formatCardHtml(label, m.body || label, link);
+      const fallback = `${label}: ${m.body || label}\n${link}`;
+      const sent = await this.sendHtmlMessage(tgChatId, text, fallback, { disable_web_page_preview: true }, sig);
       this.recordOutboundMap(tgChatId, sent?.message_id, m.id);
       return;
     }
@@ -645,14 +729,17 @@ class TelegramBotRunner {
       const chunks = splitTelegramHtml(prefix, bodyText, TELEGRAM_MAX_MESSAGE_LEN);
       for (let i = 0; i < chunks.length; i++) {
         if (this.closed) return;
-        const sent = await this.apiCall(
-          "sendMessage",
-          {
-            chat_id: tgChatId,
-            text: chunks[i],
-            parse_mode: "HTML",
-            ...(i === 0 && replyTgId ? { reply_to_message_id: replyTgId } : {}),
-          },
+        const plainChunk = chunks[i]
+          .replace(/<[^>]+>/g, "")
+          .replace(/&quot;/g, '"')
+          .replace(/&gt;/g, ">")
+          .replace(/&lt;/g, "<")
+          .replace(/&amp;/g, "&");
+        const sent = await this.sendHtmlMessage(
+          tgChatId,
+          chunks[i],
+          plainChunk,
+          i === 0 && replyTgId ? { reply_to_message_id: replyTgId } : {},
           sig,
         );
         this.recordOutboundMap(tgChatId, sent?.message_id, m.id);
