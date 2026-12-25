@@ -9,7 +9,7 @@ import { join } from "node:path";
 import { execFileSync } from "node:child_process";
 import type { AddressInfo } from "node:net";
 import { startApp, setupOwner, mockAgent, agentReply, Client } from "./helpers.ts";
-import { requestIsHttps, requestHost, applySeedFile, resolveListenAddress } from "../server/src/hosting.ts";
+import { agentListenSpec, requestIsHttps, requestHost, applySeedFile, resolveListenAddress } from "../server/src/hosting.ts";
 import { createAgentServer } from "../server/src/server.ts";
 import { hashPassword } from "../server/src/crypto.ts";
 
@@ -22,6 +22,14 @@ const loginCookie = async (url: string, headers: Record<string, string>) => {
   assert.equal(r.status, 200);
   return r.headers.get("set-cookie") ?? "";
 };
+
+test("on plain Linux the listener for agents opens on the docker bridge by itself", () => {
+  const host = "127.0.0.1";
+  assert.deepEqual(agentListenSpec({ host, platform: "linux" }), { spec: "docker0", auto: true });
+  assert.deepEqual(agentListenSpec({ host, platform: "linux", listen: "10.0.0.5" }), { spec: "10.0.0.5", auto: false });
+  for (const o of [{ host, platform: "darwin" }, { host: "0.0.0.0", platform: "linux" }, { host, platform: "linux", listen: "off" }, { host, platform: "linux", agentUrl: "http://10.0.0.9:3100" }])
+    assert.equal(agentListenSpec(o).spec, "");
+});
 
 test("proxy trust: Secure cookies only when the proxy says https and trust is on", async () => {
   assert.equal(requestIsHttps("https://x/", () => undefined, false), true);

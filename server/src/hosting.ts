@@ -358,6 +358,19 @@ export function resolveListenAddress(spec: string): string | null {
   return nic?.find((a) => a.family === "IPv4")?.address ?? null;
 }
 
+/**
+ * Where agent containers reach this server. On plain Linux, host.docker.internal is the Docker
+ * bridge, so a server on loopback alone can't be reached and agents never answer. Unless the
+ * operator chose something, open the narrow listener (tools and model proxy only) on that bridge.
+ */
+export function agentListenSpec(o: { listen?: string; agentUrl?: string; host: string; platform?: string }): { spec: string; auto: boolean } {
+  const set = (o.listen ?? "").trim();
+  if (/^(off|0|none)$/i.test(set)) return { spec: "", auto: false };
+  if (set) return { spec: set, auto: false };
+  const loopback = /^(127\.|localhost$|::1$)/.test(o.host);
+  return (o.platform ?? process.platform) === "linux" && loopback && !o.agentUrl ? { spec: "docker0", auto: true } : { spec: "", auto: false };
+}
+
 // ---------------------------------------------------------------- hosted installs
 //
 // A hosted workspace knows its control plane (consoleUrl), its id there and a

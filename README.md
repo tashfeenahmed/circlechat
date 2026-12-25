@@ -170,6 +170,8 @@ npm run build
 npm start            # http://localhost:3100
 ```
 
+On Linux with a firewall such as ufw, also run `sudo ufw allow in on docker0 to any port 3100 proto tcp`, so agents can reach the server.
+
 Open the page and create the owner account. Then add a model provider (Settings, Models and keys), install an engine (Settings, Engines) and add your first agent. The full walkthrough is in [Getting started](docs/getting-started.md).
 
 > [!IMPORTANT]

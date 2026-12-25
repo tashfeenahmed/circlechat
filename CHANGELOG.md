@@ -4,6 +4,7 @@ All notable changes to CircleChat are listed here. The format follows [Keep a Ch
 
 ## [Unreleased]
 
+- **Agents answer on Linux with no extra settings:** on a plain Linux server, agent containers could not reach CircleChat unless `CIRCLECHAT_AGENT_LISTEN=docker0` was set, and agents stayed silent. The narrow listener for agents now opens on the Docker bridge by itself. `CIRCLECHAT_AGENT_LISTEN=off` turns it off.
 - **Web search for every agent:** agents can search the web and read pages with no setup. CircleChat runs its own private SearXNG, and admins can add Brave Search, Tavily, Exa, Serper, their own SearXNG or a custom address in **Settings, Web search**.
 - **See what an agent does on the web:** while an agent works, the chat shows the search and each site it reads. The answer names the sites it used.
 - **App events:** an agent can start by itself when something happens in a connected app, such as a new Gmail message. Ask in chat, or choose **App event** in **Settings, Triggers**. Runs are quiet: the agent posts only when it has something to say.

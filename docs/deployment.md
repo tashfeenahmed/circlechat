@@ -76,14 +76,14 @@ Only turn it on when the server can be reached through the proxy alone. If clien
 
 Agent containers reach the tool gateway at `host.docker.internal`. On Linux that name points to the Docker bridge address (usually `172.17.0.1`), not to loopback. A server bound to `127.0.0.1` can't be reached from a container.
 
-Set `CIRCLECHAT_AGENT_LISTEN=docker0`. CircleChat then opens a second listener on the bridge address that serves only:
+On Linux, CircleChat does this by itself when it listens on loopback. To choose the address yourself, set `CIRCLECHAT_AGENT_LISTEN=docker0` (or `off`). CircleChat opens a second listener on the bridge address that serves only:
 
 - `/mcp/<token>`: the tool endpoint. Each URL carries a per-session token.
 - `/healthz`: returns `ok`.
 
 Everything else returns 404 on that listener. The API and the web app stay on loopback, and the bridge address is not reachable from the internet. If `docker0` has no address yet (Docker not started), the server waits and retries every 5 seconds.
 
-With a host firewall such as ufw, allow the port from the bridge only:
+With a host firewall such as ufw, agents do not answer until you allow the port from the bridge:
 
 ```bash
 sudo ufw allow in on docker0 to any port 3100 proto tcp

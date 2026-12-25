@@ -7,8 +7,8 @@
 //   CIRCLECHAT_AGENT_URL  how agents in containers reach this server (default http://host.docker.internal:<port>)
 //   CIRCLECHAT_AGENT_EGRESS  open (default) | none | allowlist: what agent containers may reach (see agents/egress.ts)
 //   CIRCLECHAT_AGENT_EGRESS_ALLOW  hosts agents may reach in allowlist mode, e.g. github.com,*.npmjs.org
-//   CIRCLECHAT_AGENT_LISTEN  extra address (IP or interface, e.g. docker0) that serves only /mcp/* for agent
-//                         containers on Linux, where host.docker.internal is the bridge IP, not loopback
+//   CIRCLECHAT_AGENT_LISTEN  extra address (IP or interface) that serves only /mcp/* for agent containers. On Linux
+//                         it is docker0 by itself, because host.docker.internal is the bridge IP there; "off" = none
 //   CIRCLECHAT_TRUST_PROXY 1 = behind a TLS reverse proxy: honour X-Forwarded-Proto/Host (Secure cookies)
 //   CIRCLECHAT_SEED       path to a seed file applied once on first boot, then deleted (see hosting.ts)
 //   CIRCLECHAT_HEAD_SCRIPT  optional path to an operator script served at /head.js and loaded by every page
@@ -17,7 +17,7 @@ import { existsSync, readFileSync, writeFileSync, mkdirSync, chmodSync } from "n
 import { join, resolve } from "node:path";
 import { App, newMasterKey } from "./app.ts";
 import { createHttpServer, createAgentServer, listenAgentServer } from "./server.ts";
-import { applySeedFile, resolveListenAddress } from "./hosting.ts";
+import { agentListenSpec, applySeedFile, resolveListenAddress } from "./hosting.ts";
 import { REPO_ROOT } from "./agents/engines.ts";
 import { getSetting } from "./db.ts";
 import { egressConfigFromEnv, ensureEgress } from "./agents/egress.ts";
@@ -79,14 +79,20 @@ if (process.env.CIRCLECHAT_LOCAL_MODEL_URL && !getSetting(app.db, "providers")) 
 const server = createHttpServer(app);
 
 // Agent containers on Linux: a narrow /mcp/*-only listener on the docker bridge.
-const agentListen = process.env.CIRCLECHAT_AGENT_LISTEN ?? "";
+const { spec: agentListen, auto: agentAuto } = agentListenSpec({ listen: process.env.CIRCLECHAT_AGENT_LISTEN, agentUrl: process.env.CIRCLECHAT_AGENT_URL, host });
 const agentPort = Number(process.env.CIRCLECHAT_AGENT_PORT ?? port);
 const agentServer = agentListen ? createAgentServer(app) : null;
-const agentListener = agentServer ? listenAgentServer(agentServer, { spec: agentListen, port: agentPort, resolveAddress: resolveListenAddress }) : null;
+const agentListener = agentServer ? listenAgentServer(agentServer, {
+      spec: agentListen,
+      port: agentPort,
+      resolveAddress: resolveListenAddress,
+      // Not asked for: don't hold up the start, and stay quiet when Docker has no bridge here (Docker Desktop, rootless).
+      ...(agentAuto ? { maxWaitMs: 1_000, log: (m: string) => void (m.startsWith("Waiting") || console.log(m)), warn: (m: string) => void (m.includes("not listening after") || console.error(m)) } : {}),
+    }) : null;
 server.listen(port, host, async () => {
   app.gateway.publicUrl = `http://127.0.0.1:${port}`;
   app.gateway.agentReachableUrl = process.env.CIRCLECHAT_AGENT_URL ?? `http://host.docker.internal:${agentPort}`;
-  if (agentListener && !agentServer?.listening) {
+  if (agentListener && !agentAuto && !agentServer?.listening) {
     console.log(`Waiting for agent gateway on ${agentListen}:${agentPort} before starting agents...`);
   }
   if (agentListener) await agentListener.ready;
