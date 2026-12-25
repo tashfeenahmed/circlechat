@@ -221,7 +221,7 @@ CREATE TABLE IF NOT EXISTS telegram_message_map (
   PRIMARY KEY (bot_id, telegram_chat_id, telegram_msg_id)
 );
 CREATE INDEX IF NOT EXISTS telegram_message_map_cc ON telegram_message_map(bot_id, telegram_chat_id, circlechat_msg_id);
--- One-click Slack and Microsoft Teams on hosted workspaces (bridges/chatApps.ts)
+-- Slack and Microsoft Teams (bridges/chatApps.ts)
 CREATE TABLE IF NOT EXISTS chat_app_links (
   app TEXT PRIMARY KEY CHECK (app IN ('slack','teams')),
   external_id TEXT NOT NULL,
@@ -577,6 +577,7 @@ const ADDED_COLUMNS: [table: string, column: string, definition: string][] = [
   ["triggers", "event_remote", "TEXT NOT NULL DEFAULT ''"],
   ["catalog_states", "card", "TEXT NOT NULL DEFAULT ''"],
   ["agent_sessions", "skills_seen", "TEXT NOT NULL DEFAULT ''"],
+  ["chat_app_links", "app_secret_id", "TEXT NOT NULL DEFAULT ''"],
 ];
 
 function addMissingColumns(db: DB): void {

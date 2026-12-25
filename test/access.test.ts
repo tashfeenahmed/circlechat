@@ -740,6 +740,11 @@ test("A4 push notifications: routes, session-only, limits, live delivery, WS vis
     // live event delivery: @mention in group pushes to Sam when offline, suppressed when WS visible
     const pip = await mockAgent(owner, "pip");
     const grp = (await owner.post("/api/chats", { name: "Launch", users: [samUser.id], agents: [pip.id] })).json.chat;
+    // Pip answers each message in its own time, and each answer is a push too: wait, or a late one counts in the next step
+    const pipIsDone = async () => {
+      await waitFor(() => !h.app.db.prepare("SELECT 1 FROM deliveries WHERE state IN ('queued','injected')").get(), "pip is done");
+      await new Promise((r) => setTimeout(r, 50));
+    };
     delivered.length = 0;
     await owner.post(`/api/chats/${grp.id}/messages`, { body: "Hey @sam please review" });
     await waitFor(() => delivered.length >= 1, "push delivered for @mention");
@@ -747,6 +752,7 @@ test("A4 push notifications: routes, session-only, limits, live delivery, WS vis
     assert.equal(delivered[0].payload.chatId, grp.id);
     assert.equal(delivered[0].payload.url, `/chats/${grp.id}`);
 
+    await pipIsDone();
     // connect Sam's WebSocket and mark page visible -> suppresses push
     const ws = new WebSocket(`${h.url.replace("http", "ws")}/ws`, { headers: { cookie: sam.cookie } });
     await new Promise<void>((r) => ws.on("message", (d) => JSON.parse(String(d)).type === "hello" && r()));
@@ -758,6 +764,7 @@ test("A4 push notifications: routes, session-only, limits, live delivery, WS vis
     await new Promise((r) => setTimeout(r, 80));
     assert.equal(delivered.length, 0, "push suppressed while WS page is visible");
 
+    await pipIsDone();
     // mark hidden -> push resumes
     ws.send(JSON.stringify({ type: "presence", visible: false }));
     await waitFor(() => !h.app.push.isUserVisible(samUser.id), "sam hidden via ws");
@@ -765,6 +772,7 @@ test("A4 push notifications: routes, session-only, limits, live delivery, WS vis
     await waitFor(() => delivered.length >= 1, "push resumes when hidden");
     ws.close();
 
+    await pipIsDone();
     // 410 from push service deletes subscription immediately
     senderBehavior = async () => {
       const e: any = new Error("Gone");

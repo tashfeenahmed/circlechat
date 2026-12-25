@@ -2,7 +2,7 @@
 // Slack bridge: mirror one Slack channel and one CircleChat chat both ways.
 // Agents keep living in CircleChat (sandbox, approvals, logs); people can talk
 // to them from Slack. Uses Socket Mode, so no public URL is needed.
-import WebSocket from "ws";
+import { SlackSocket, type SocketStatus } from "./slackSocket.ts";
 import type { Services } from "../services.ts";
 import type { Bus } from "../bus.ts";
 
@@ -17,15 +17,12 @@ export interface SlackBridgeConfig {
 }
 
 export class SlackBridge {
-  private ws?: WebSocket;
+  private socket: SlackSocket;
   private off?: () => void;
-  private reconnectTimer?: NodeJS.Timeout;
-  private reconnectAttempts = 0;
   private closed = false;
   private names = new Map<string, string>();
   private botUserId = "";
-  status: "connecting" | "connected" | "error" | "stopped" = "stopped";
-  lastError = "";
+  private authError = "";
 
   private cfg: SlackBridgeConfig;
 
@@ -43,6 +40,18 @@ export class SlackBridge {
     this.bus = bus;
 
     this.agentName = agentName;
+
+    this.socket = new SlackSocket({
+      open: () => this.api("apps.connections.open", {}, "app"),
+      onEvent: (p) => this.onPayload(p),
+      reconnectBaseMs: cfg.reconnectBaseMs,
+    });
+  }
+  get status(): SocketStatus {
+    return this.authError ? "error" : this.socket.status;
+  }
+  get lastError(): string {
+    return this.authError || this.socket.lastError;
   }
 
   private async api(method: string, body: any, tokenKind: "bot" | "app" = "bot"): Promise<any> {
@@ -68,16 +77,14 @@ export class SlackBridge {
 
   async start(): Promise<void> {
     this.closed = false;
-    this.reconnectAttempts = 0;
-    this.status = "connecting";
+    this.authError = "";
     const auth = await this.api("auth.test", {});
     if (!auth.ok) {
-      this.status = "error";
-      this.lastError = String(auth.error ?? "auth failed");
+      this.authError = String(auth.error ?? "auth failed");
       throw new Error(`Slack auth failed: ${auth.error}`);
     }
     this.botUserId = auth.user_id ?? "";
-    await this.connect();
+    await this.socket.start();
     if (this.closed) return;
     // outbound: CircleChat -> Slack (skip anything that came from Slack)
     this.off?.();
@@ -95,81 +102,9 @@ export class SlackBridge {
     });
   }
 
-  private scheduleReconnect(): void {
-    if (this.closed || this.reconnectTimer) return;
-    this.status = "connecting";
-    const base = Math.max(10, this.cfg.reconnectBaseMs ?? 3000);
-    const delay = Math.min(30_000, base * 2 ** Math.min(this.reconnectAttempts, 5));
-    this.reconnectAttempts++;
-    this.reconnectTimer = setTimeout(() => {
-      this.reconnectTimer = undefined;
-      if (this.closed) return;
-      void this.connect().catch((e) => {
-        this.lastError = (e as Error)?.message ?? String(e);
-        this.status = "error";
-        this.scheduleReconnect();
-      });
-    }, delay);
-    this.reconnectTimer.unref();
-  }
-
-  private async connect(): Promise<void> {
-    if (this.closed) return;
-    const open = await this.api("apps.connections.open", {}, "app");
-    if (this.closed) return;
-    if (!open.ok || typeof open.url !== "string" || !open.url) {
-      this.status = "error";
-      this.lastError = String(open.error ?? "missing socket url");
-      throw new Error(`Socket Mode failed: ${this.lastError}`);
-    }
-    const ws = new WebSocket(open.url);
-    this.ws = ws;
-    ws.on("open", () => {
-      if (this.closed) {
-        ws.close();
-        return;
-      }
-      this.reconnectAttempts = 0;
-      this.lastError = "";
-      this.status = "connected";
-    });
-    ws.on("message", (raw) => {
-      void this.onFrame(String(raw)).catch((e) => {
-        this.lastError = (e as Error)?.message ?? String(e);
-      });
-    });
-    ws.on("close", () => {
-      if (this.ws === ws) this.ws = undefined;
-      if (this.closed) return;
-      this.scheduleReconnect();
-    });
-    ws.on("error", (e) => {
-      this.lastError = e.message;
-    });
-  }
-
-  private async onFrame(raw: string): Promise<void> {
-    if (this.closed) return;
-    let f: any;
-    try {
-      f = JSON.parse(raw);
-    } catch {
-      return;
-    }
-    if (f.envelope_id && this.ws?.readyState === WebSocket.OPEN) {
-      try {
-        this.ws.send(JSON.stringify({ envelope_id: f.envelope_id })); // ack within 3 s
-      } catch {}
-    }
-    if (f.type === "disconnect") {
-      try {
-        this.ws?.close();
-      } catch {}
-      return;
-    }
-    if (f.type !== "events_api") return;
-    const ev = f.payload?.event;
-    if (!ev || ev.type !== "message" || ev.subtype || ev.bot_id || ev.user === this.botUserId) return;
+  private async onPayload(payload: any): Promise<void> {
+    const ev = payload?.event;
+    if (this.closed || !ev || ev.type !== "message" || ev.subtype || ev.bot_id || ev.user === this.botUserId) return;
     if (ev.channel !== this.cfg.channel) return;
     // Slack writes mentions as plain @handle in our convention; also map "<@U..>" to nothing.
     const text = String(ev.text ?? "")
@@ -178,17 +113,13 @@ export class SlackBridge {
     if (!text) return;
     const name = await this.userName(ev.user);
     if (this.closed) return;
-    try {
-      this.svc.post({
-        chatId: this.cfg.chatId,
-        authorType: "user",
-        authorId: `slack:${ev.user}`,
-        body: text,
-        meta: { source: "slack", displayName: name, slackTs: ev.ts },
-      });
-    } catch (e) {
-      this.lastError = (e as Error)?.message ?? String(e);
-    }
+    this.svc.post({
+      chatId: this.cfg.chatId,
+      authorType: "user",
+      authorId: `slack:${ev.user}`,
+      body: text,
+      meta: { source: "slack", displayName: name, slackTs: ev.ts },
+    });
   }
 
   private async userName(uid: string): Promise<string> {
@@ -201,12 +132,8 @@ export class SlackBridge {
 
   stop(): void {
     this.closed = true;
-    clearTimeout(this.reconnectTimer);
-    this.reconnectTimer = undefined;
-    this.status = "stopped";
     this.off?.();
     this.off = undefined;
-    this.ws?.close();
-    this.ws = undefined;
+    this.socket.stop();
   }
 }

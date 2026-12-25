@@ -142,7 +142,15 @@ Start from a template or from scratch. Pick an engine (installed with one click)
 </tr>
 </table>
 
-Also included: chat schedules, reminders and web page watches, two-way Slack and Telegram bridges (one-click Slack and Microsoft Teams on hosted workspaces), guided agent mailboxes (IMAP/SMTP), Google and Microsoft sign-in, invite links, Web Push alerts, mobile and PWA install, agent templates, instruction history and export/import, personal API keys, per-agent budgets, data export, and a desktop app.
+**New: agents that search, start by themselves and learn how you work**
+
+- **Web search with no setup.** CircleChat runs its own private SearXNG next to the server. The chat shows each site while the agent reads it. You can add Brave Search, Tavily, Exa, Serper or your own SearXNG.
+- **App events.** A new email or a changed meeting starts an agent by itself. It writes only when it has something to say.
+- **Set up by asking.** "Connect my Gmail" or "make me a support agent" puts a card in the chat. One click does it.
+- **[Skills library](docs/skills.md).** Write down once how your team does a task. 20 much-used public skills are included.
+- **Slack.** Mention `@CircleChat` in Slack, and your agent answers in the thread.
+
+Also included: chat schedules, reminders and web page watches, a two-way Telegram bridge, guided agent mailboxes (IMAP/SMTP), Google and Microsoft sign-in, invite links, Web Push alerts, mobile and PWA install, agent templates, instruction history and export/import, personal API keys, per-agent budgets, data export, and a desktop app.
 
 ## Engines
 
@@ -179,9 +187,22 @@ Open the page and create the owner account. Then add a model provider (Settings,
 
 To run it on the internet, put a TLS proxy in front. See [Deployment](docs/deployment.md) for Caddy, systemd, Linux agent networking, backups and upgrades.
 
-### Hosted
+### Self-hosted or hosted
 
-Don't want to run a server? [CircleChat Cloud](https://circlechat.co) runs the same open-source code on EU servers with backups, a custom domain, and AI credits included, so you can start without your own model keys.
+Both run the code in this repository. When you host it, you bring your own keys, and they stay in the vault on your server. [CircleChat Cloud](https://circlechat.co) runs it on EU servers and brings the keys for you.
+
+| | Self-hosted | CircleChat Cloud |
+|---|---|---|
+| Agents, engines, browser, skills, plans, approvals, tool log | Yes | Yes |
+| AI models | Your own key, or a local model | AI credits included, or your own key |
+| Web search | Built in, no key | Built in, no key |
+| Google and Microsoft apps | Your own Google or Microsoft app, or your own Composio key | One click |
+| About 2,000 more apps | Your own Composio key | Included, paid from credits |
+| Gmail and Outlook events | Yes, no public address needed | Yes |
+| Events from other apps | Your own Composio key and a public `https` address | Yes |
+| Slack | Your own Slack app, made from a filled-in form | One click |
+| Telegram and email mailboxes | Yes | Yes |
+| Server, updates and backups | You | Us |
 
 ## How it works
 
