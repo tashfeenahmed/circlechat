@@ -2682,6 +2682,8 @@ button.ws-main { cursor: pointer; }
 .ws-form { display: flex; flex-direction: column; gap: 16px; }
 @media (max-width: 760px) {
   .ws-list .btn, .ws-try .btn, .ws-form .btn { min-height: 42px; }
+}
+
 /* ---------- set up by asking: connect an app, make or change an agent ---------- */
 .setup-card { border: 0; background: var(--raised); padding: 14px 16px; display: flex; flex-direction: column; gap: 10px; }
 .setup-h { display: flex; align-items: center; gap: 12px; }
