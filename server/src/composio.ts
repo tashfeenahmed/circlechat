@@ -586,6 +586,7 @@ export class ComposioService {
   private unavailable = false;
   private unavailableReason = "";
   private outOfCredits = false;
+  private events = false;
   private logoHost: string;
   private allowHttpLogo: boolean;
   private fetchImpl: typeof fetch;
@@ -769,6 +770,7 @@ export class ComposioService {
       const price = body?.pricePerCallEur;
       if (typeof price === "number" && Number.isFinite(price) && price >= 0) {
         this.pricePerCallEur = price;
+        this.events = body.events === true;
         this.metaFetchedAt = now();
         this.unavailable = false;
         this.unavailableReason = "";
@@ -956,6 +958,15 @@ export class ComposioService {
       }
       return { ok: false, detail: "Could not reach Composio. Check your connection and try again." };
     }
+  }
+
+  /** Managed mode: our control plane says when it can pass on app events. */
+  supportsEvents(): boolean {
+    return this.events;
+  }
+  /** Other catalog calls, for events.ts. */
+  async apiCall<T = any>(method: string, path: string, body?: unknown): Promise<T> {
+    return (await this.request<T>(method, path, body === undefined ? {} : { body })).body;
   }
 
   // ---------------------------------------------------------------- HTTP transport

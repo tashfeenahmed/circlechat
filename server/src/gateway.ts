@@ -36,6 +36,7 @@ import {
   type CatalogToolDef,
   type ComposioService,
 } from "./composio.ts";
+import type { AppEvents } from "./events.ts";
 import { RECENT, formatResults, type Recent, type WebSearch } from "./websearch.ts";
 import { getAlwaysAskRules, getAutoApprovalsEnabled, matchesAlwaysAsk, resolveToolApproval } from "./approvals.ts";
 
@@ -106,6 +107,7 @@ export class Gateway {
   browser?: BrowserManager; // wired by App for per-agent browser tools
   logins?: LoginVault; // wired by App for website logins and 2FA codes
   composio?: ComposioService; // wired by App for Composio catalog tools
+  events?: AppEvents; // wired by App for app events
   web?: WebSearch; // wired by App for web_search and web_read
   /** fetch seam for OAuth token refreshes and OAuth app API calls (wired by App for tests) */
   getOAuthFetch: () => typeof fetch = () => fetch;
@@ -330,6 +332,23 @@ export class Gateway {
     return t.category === "read" ? "allow" : t.category === "write" ? "ask" : "block";
   }
 
+  /**
+   * A personal connection works only on its owner's own requests. An event that the owner made
+   * for this same connection is such a request.
+   */
+  private personalOk(c: any, ctx: CallContext): boolean {
+    if (c.identity !== "user") return true;
+    if (ctx.requester.type === "user") return ctx.requester.id === c.owner_user_id;
+    if ((ctx.requester.type as string) !== "trigger" || !c.owner_user_id) return false;
+    const r = this.db
+      .prepare(
+        `SELECT t.event_config AS cfg, t.requested_by AS who FROM deliveries d JOIN trigger_runs r ON r.delivery_id = d.id JOIN triggers t ON t.id = r.trigger_id
+         WHERE d.agent_id = ? AND d.state = 'injected' ORDER BY d.updated_at DESC LIMIT 1`,
+      )
+      .get(ctx.agent.id) as { cfg: string; who: string } | undefined;
+    return !!r?.cfg && r.who === c.owner_user_id && json<{ connectionId?: string }>(r.cfg, {}).connectionId === c.id;
+  }
+
   private collectCatalogTools(
     ctx: CallContext,
     reservedNames: Set<string>,
@@ -346,7 +365,7 @@ export class Gateway {
     const used = new Set<string>(reservedNames);
     for (const c of conns) {
       if (!this.granted("connection", c.id, ctx.agent.id, ctx.chatId)) continue;
-      if (c.identity === "user" && !(ctx.requester.type === "user" && ctx.requester.id === c.owner_user_id)) continue;
+      if (!this.personalOk(c, ctx)) continue;
       const cfg = json<any>(c.config, {});
       const list: CatalogToolDef[] = Array.isArray(cfg.tools) ? cfg.tools : [];
       const enabledSet = new Set<string>(Array.isArray(cfg.enabledTools) ? cfg.enabledTools.map(String) : []);
@@ -382,7 +401,7 @@ export class Gateway {
     for (const c of conns) {
       if (!this.granted("connection", c.id, ctx.agent.id, ctx.chatId)) continue;
       // personal connections act "as you": only usable on that person's own requests
-      if (c.identity === "user" && !(ctx.requester.type === "user" && ctx.requester.id === c.owner_user_id)) continue;
+      if (!this.personalOk(c, ctx)) continue;
       tools.push(...connectionTools(c, this));
     }
     const reserved = new Set(tools.map((t) => t.name));
@@ -828,6 +847,7 @@ export class Gateway {
                   ),
                   tz: str("IANA time zone (e.g. America/New_York); omit to use the requester's zone"),
                   until: str("optional ISO date-time after which a repeating schedule or watch stops"),
+                  quiet: { type: "boolean", description: "true: post only when there is something useful to say. Use it for checks" },
                 },
                 ["name", "prompt"],
               ),
@@ -844,6 +864,7 @@ export class Gateway {
                   watch: a.watch && typeof a.watch === "object" ? a.watch : undefined,
                   tz,
                   until: a.until !== undefined ? String(a.until) : undefined,
+                  quiet: a.quiet === true,
                 });
                 const w = watchSummary(t);
                 if (w) {
@@ -856,11 +877,11 @@ export class Gateway {
             {
               name: "schedule_list",
               category: "core" as const,
-              description: "List the schedules and page watches in this chat with their id, schedule, next run and state.",
+              description: "List the schedules, page watches and app events in this chat with their id, schedule, next run and state.",
               inputSchema: S({}),
               run: async (_a, ctx) => {
                 if (!ctx.chatId) return "(no chat)";
-                const list = this.triggers!.listByChat(ctx.chatId).filter((t) => t.kind === "schedule");
+                const list = this.triggers!.listByChat(ctx.chatId).filter((t) => t.kind === "schedule" || t.event);
                 if (!list.length) return "(no schedules in this chat)";
                 return list
                   .map((t) => {
@@ -893,7 +914,7 @@ export class Gateway {
               name: "schedule_update",
               category: "core" as const,
               askWhenAskAutonomy: true,
-              description: "Update or pause/resume a schedule or page watch you created in this chat.",
+              description: "Update or pause/resume a schedule, page watch or app event you created in this chat.",
               inputSchema: S(
                 {
                   id: str("schedule id"),
@@ -914,6 +935,7 @@ export class Gateway {
                   tz: str("new IANA time zone"),
                   until: str("new ISO end date-time, or empty string to clear"),
                   enabled: { type: "boolean", description: "true to resume, false to pause" },
+                  quiet: { type: "boolean", description: "true: post only when there is something useful to say" },
                 },
                 ["id"],
               ),
@@ -927,6 +949,7 @@ export class Gateway {
                   tz: a.tz,
                   until: a.until,
                   enabled: a.enabled,
+                  quiet: a.quiet,
                 });
                 const w = watchSummary(t);
                 if (w) {
@@ -940,7 +963,7 @@ export class Gateway {
               name: "schedule_delete",
               category: "core" as const,
               askWhenAskAutonomy: true,
-              description: "Delete a schedule you created in this chat.",
+              description: "Delete a schedule, page watch or app event you created in this chat.",
               inputSchema: S({ id: str("schedule id") }, ["id"]),
               run: async (a, ctx) => {
                 const t = this.triggers!.deleteByAgent(ctx.agent.id, ctx.chatId, String(a.id ?? ""));
@@ -1173,6 +1196,7 @@ export class Gateway {
           ] as ToolDef[])
         : []),
       ...this.webTools(),
+      ...(this.events?.tools() ?? []),
       ...this.browserTools(),
       ...this.loginTools(),
       ...this.catalogMetaTools(),
@@ -2200,7 +2224,7 @@ export class Gateway {
     const wantLow = toolName.toLowerCase();
     for (const c of rows) {
       if (!this.granted("connection", c.id, ctx.agent.id, ctx.chatId)) continue;
-      if (c.identity === "user" && !(ctx.requester.type === "user" && ctx.requester.id === c.owner_user_id)) continue;
+      if (!this.personalOk(c, ctx)) continue;
       const cfg = json<any>(c.config, {});
       if (c.app === "composio") {
         const tools: any[] = Array.isArray(cfg.tools) ? cfg.tools : [];

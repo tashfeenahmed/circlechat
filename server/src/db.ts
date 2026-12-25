@@ -167,6 +167,8 @@ CREATE TABLE IF NOT EXISTS triggers (
   fail_streak INTEGER NOT NULL DEFAULT 0, run_at INTEGER NOT NULL DEFAULT 0,
   created_by_type TEXT NOT NULL DEFAULT 'user', created_by_id TEXT NOT NULL DEFAULT '', requested_by TEXT NOT NULL DEFAULT '',
   watch_url TEXT NOT NULL DEFAULT '', watch_config TEXT NOT NULL DEFAULT '{}', watch_state TEXT NOT NULL DEFAULT '{}',
+  quiet INTEGER NOT NULL DEFAULT 0, purpose TEXT NOT NULL DEFAULT '',
+  event_config TEXT NOT NULL DEFAULT '', event_state TEXT NOT NULL DEFAULT '{}', event_remote TEXT NOT NULL DEFAULT '',
   created_at INTEGER NOT NULL
 );
 CREATE TABLE IF NOT EXISTS trigger_runs (
@@ -517,6 +519,11 @@ const ADDED_COLUMNS: [table: string, column: string, definition: string][] = [
   ["mailboxes", "oauth_expires_at", "INTEGER NOT NULL DEFAULT 0"],
   ["mailboxes", "oauth_scopes", "TEXT NOT NULL DEFAULT '[]'"],
   ["mailboxes", "oauth_reauth_required", "INTEGER NOT NULL DEFAULT 0"],
+  ["triggers", "quiet", "INTEGER NOT NULL DEFAULT 0"],
+  ["triggers", "purpose", "TEXT NOT NULL DEFAULT ''"],
+  ["triggers", "event_config", "TEXT NOT NULL DEFAULT ''"],
+  ["triggers", "event_state", "TEXT NOT NULL DEFAULT '{}'"],
+  ["triggers", "event_remote", "TEXT NOT NULL DEFAULT ''"],
 ];
 
 function addMissingColumns(db: DB): void {

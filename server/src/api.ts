@@ -44,6 +44,7 @@ import { ChatAppError, SLACK_API, isChatAppId, listSlackChannels, slackApi } fro
 import { MailboxAccountMismatchError, MAX_MAILBOXES_PER_WORKSPACE, isValidEmailAddress } from "./bridges/mailbox.ts";
 import { getOAuthMailboxSpecByOAuthProvider, isOAuthMailboxAuthKind, parseScopeList } from "./bridges/mailboxOAuth.ts";
 import { extractPageFileIds, type Page } from "./pages.ts";
+import { eventRoutes, eventWebhookRoute } from "./eventRoutes.ts";
 import { deliverSetupMessages, startFirstTask } from "./firstTask.ts";
 import {
   OAUTH_STATE_TTL_MS,
@@ -1286,7 +1287,9 @@ export function buildApi(app: App): Hono<Env> {
     if (Number(c.req.header("content-length") ?? Infinity) > 256 * 1024) throw new HttpError(413, "too large");
     const raw = await c.req.text();
     if (!app.chatApps.verify(c.req.header("x-circlechat-timestamp") ?? "", c.req.header("x-circlechat-signature") ?? "", raw)) throw new HttpError(401, "Not allowed");
-    await app.chatApps.onEvent(json<unknown>(raw, null));
+    const ev = json<any>(raw, null);
+    if (ev?.app === "catalog") app.events.receiveCatalog(ev);
+    else await app.chatApps.onEvent(ev);
     return c.json({ ok: true });
   });
   // The browser comes back from Slack here. The ticket only works for the admin who started.
@@ -1301,6 +1304,8 @@ export function buildApi(app: App): Hono<Env> {
       return back("failed");
     }
   });
+
+  eventWebhookRoute(api, app, (status, message) => new HttpError(status, message));
 
   // everything below needs a session or personal API key
   api.use("/api/*", async (c, next) => {
@@ -3466,6 +3471,7 @@ export function buildApi(app: App): Hono<Env> {
     db.prepare("DELETE FROM grants WHERE resource_type = 'connection' AND resource_id = ?").run(r.id);
     db.prepare("DELETE FROM policies WHERE resource_type = 'connection' AND resource_id = ?").run(r.id);
     db.prepare("DELETE FROM connections WHERE id = ?").run(r.id);
+    app.events.connectionRemoved(r.id);
     return c.json({ ok: true });
   });
   api.patch("/api/connections/:id", async (c) => {
@@ -3712,6 +3718,7 @@ export function buildApi(app: App): Hono<Env> {
     watchUrl: undefined,
     watchConfig: undefined,
     watchState: undefined,
+    eventRemote: undefined,
     hasSecret: !!t.secret,
     url: `/hooks/${t.id}`,
     watch: watchSummary(t),
@@ -3736,7 +3743,7 @@ export function buildApi(app: App): Hono<Env> {
     return c.json({
       schedules: app.triggers
         .listByChat(cid)
-        .filter((t) => t.kind === "schedule")
+        .filter((t) => t.kind === "schedule" || t.event)
         .map(trgOut),
     });
   });
@@ -3755,6 +3762,7 @@ export function buildApi(app: App): Hono<Env> {
     if (b.untilTs !== undefined) patch.untilTs = b.untilTs === null || b.untilTs === "" ? 0 : Number(b.untilTs);
     if (b.runAt !== undefined) patch.runAt = b.runAt === null || b.runAt === "" ? 0 : Number(b.runAt);
     if (b.enabled !== undefined) patch.enabled = !!b.enabled;
+    if (b.quiet !== undefined) patch.quiet = !!b.quiet;
     try {
       return c.json({ schedule: trgOut(app.triggers.update(tid, patch)) });
     } catch (e) {
@@ -3769,6 +3777,13 @@ export function buildApi(app: App): Hono<Env> {
     canManageSchedule(u, cid, existing);
     app.triggers.remove(tid);
     return c.json({ ok: true });
+  });
+  eventRoutes(api, app, {
+    user: (c) => c.get("user"),
+    requireBuilder: (u) => requireRole(u, "builder"),
+    seesChat: (u, cid) => seesChat(u, cid),
+    trgOut,
+    fail: (status, message) => new HttpError(status, message),
   });
   api.get("/api/triggers", (c) => {
     const u = c.get("user");
@@ -3828,6 +3843,7 @@ export function buildApi(app: App): Hono<Env> {
     if (b.agentId !== undefined) patch.agentId = svc.agent(String(b.agentId))?.id ?? String(b.agentId);
     if (b.prompt !== undefined) patch.prompt = String(need(b.prompt, "prompt")).slice(0, 4000);
     if (b.enabled !== undefined) patch.enabled = !!b.enabled;
+    if (b.quiet !== undefined) patch.quiet = !!b.quiet;
     if (b.watch !== undefined && b.watch !== null) patch.watch = b.watch;
     try {
       return c.json({ trigger: trgOut(app.triggers.update(existing.id, patch)) });

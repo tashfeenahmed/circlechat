@@ -13,7 +13,7 @@ import { engineById, agentDirs, copyFileInHome, sandboxMemory, type EngineContex
 import type { Services, Agent, Delivery } from "../services.ts";
 import { MENTION_ALL, mentions } from "../services.ts";
 import { cleanFileName, fileDiskPath, formatBytes, MAX_DELIVERY_COPY_BYTES } from "../files.ts";
-import { formatInZone, zonedParts } from "../triggers.ts";
+import { formatInZone, isQuietReply, zonedParts } from "../triggers.ts";
 import type { Gateway } from "../gateway.ts";
 import type { Bus, AgentStatus, ActivityEntry, AgentState } from "../bus.ts";
 import { appendToolCall } from "../toollog.ts";
@@ -709,6 +709,7 @@ export class AgentWorker {
       if (this.stopping || this.rt.isShuttingDown) return "done";
       let reply = (this.replyBuf.get(session.sessionId) ?? "").trim();
       let textCall = false;
+      let nothing = false;
       // A tool call written out as text: nothing ran. Ask once more in the same session.
       if (r.stopReason !== "cancelled" && looksLikeTextToolCall(reply)) {
         this.log({ kind: "lifecycle", text: "the reply was a tool call written as text; asked again" }, d.chatId);
@@ -733,7 +734,11 @@ export class AgentWorker {
             body: `${a.name} tried to use a tool by writing it out instead of calling it, so nothing ran. Ask again, or switch ${a.name} to a model that supports tool calling.`,
             meta: { agentId: a.id, deliveryId: d.id, reason: "text_tool_call" },
           });
-        else if (reply)
+        else if (d.fromType === "trigger" && isQuietReply(reply) && this.rt.gateway.triggers?.isQuiet(d.id)) {
+          nothing = true;
+          this.log({ kind: "lifecycle", text: "nothing to report, so nothing was posted" }, d.chatId);
+        } else if (reply) {
+          if (d.fromType === "trigger") this.rt.gateway.triggers?.reveal(d.id);
           this.svc.post({
             chatId: d.chatId,
             authorType: "agent",
@@ -743,7 +748,9 @@ export class AgentWorker {
             goalId: d.goalId,
             meta: { stopReason: r.stopReason },
           });
+        }
         this.svc.setDeliveryState(d.id, "answered");
+        if (nothing) this.rt.gateway.triggers?.settledQuiet(d.id);
       }
       this.svc.db.prepare("UPDATE agent_sessions SET updated_at = ? WHERE agent_id = ? AND scope = ?").run(now(), a.id, d.chatId);
     } catch (e) {
@@ -755,6 +762,7 @@ export class AgentWorker {
         this.setState("stopped", msg);
       }
       this.svc.setDeliveryState(d.id, "failed", msg);
+      if (d.fromType === "trigger") this.rt.gateway.triggers?.reveal(d.id);
       // Never retry a whole turn automatically: it may have had side effects.
       this.svc.insertMessage({
         chatId: d.chatId,
@@ -841,6 +849,9 @@ export class AgentWorker {
           "- Files: attachments people send are copied into your inbox/ folder (paths listed under 'Attached files'). Send files from your home or work folder with chat_attach.",
           '- Pages & visuals: use page_create / page_update / page_append / page_replace_section / page_get / page_list / page_comment for living docs and dashboards. Chat and pages render ```mermaid diagrams, ```callout (info/good/warn), and ```chart JSON (bar, line, area, pie, or stat: {"type":"bar","title":"Sales","x":["Mon"],"series":[{"name":"Rev","data":[12]}],"unit":"$"}).',
           "- Schedules & watches: manage recurring schedules, reminders and page watches with schedule_create / schedule_list / schedule_update / schedule_delete. Omit tz unless asked (defaults to the requester's zone), and confirm changes in one sentence.",
+          this.rt.gateway.events
+            ? "- Be proactive: when a person wants to know or wants work done when something happens in an app (a new email, a payment, a changed meeting, a new issue), use event_types and event_create, not a timed check. When you promise something for later or work needs a follow-up, set it with schedule_create yourself. After an app is connected, offer one useful event for it. Do not start things nobody would want."
+            : "",
           "- Email: when you have a mailbox, read and reply with email_list / email_get / email_reply (and email_send if enabled).",
           this.rt.gateway.web?.canSearch()
             ? "- Web: use web_search for anything recent or anything you are not sure about, then web_read to read the best results before you answer. Give the links you used. Don't guess facts that you can look up."

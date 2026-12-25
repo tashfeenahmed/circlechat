@@ -60,6 +60,9 @@ export async function startApp(
     searchProviderBase?: Partial<Record<SearchProviderId, string>>;
     searchAllowLoopback?: boolean;
     searchWatchDeps?: WatchDeps;
+    eventBatchMs?: number;
+    eventPollMs?: number;
+    eventTickMs?: number;
   } = {},
 ): Promise<Harness> {
   if (opts.baseDir) mkdirSync(opts.baseDir, { recursive: true });
@@ -102,6 +105,9 @@ export async function startApp(
     searchProviderBase: opts.searchProviderBase,
     searchAllowLoopback: opts.searchAllowLoopback,
     searchWatchDeps: opts.searchWatchDeps,
+    eventBatchMs: opts.eventBatchMs ?? 50,
+    eventPollMs: opts.eventPollMs,
+    eventTickMs: opts.eventTickMs,
   });
   const server = createHttpServer(app, { webDistDir: opts.webDistDir });
   await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));

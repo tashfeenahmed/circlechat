@@ -24,6 +24,7 @@ import { BrowserManager } from "./browser/manager.ts";
 import type { BrowserBackend } from "./browser/types.ts";
 import { LoginVault } from "./logins.ts";
 import { ComposioService } from "./composio.ts";
+import { AppEvents } from "./events.ts";
 import { WebSearch, type BuiltinSearch, type SearchProviderId } from "./websearch.ts";
 import type { WatchDeps } from "./watch.ts";
 
@@ -85,6 +86,10 @@ export interface AppConfig {
   searchProviderBase?: Partial<Record<SearchProviderId, string>>;
   searchAllowLoopback?: boolean;
   searchWatchDeps?: WatchDeps;
+  /** Test seams for app events. */
+  eventBatchMs?: number;
+  eventPollMs?: number;
+  eventTickMs?: number;
 }
 
 export interface StoredProvider {
@@ -110,6 +115,7 @@ export class App {
   logins: LoginVault;
   composio: ComposioService;
   web: WebSearch;
+  events: AppEvents;
   bridges = new Map<string, SlackBridge>();
   telegram: TelegramManager;
   chatApps: ChatApps;
@@ -224,6 +230,18 @@ export class App {
       allowLoopback: cfg.searchAllowLoopback,
     });
     this.gateway.web = this.web;
+    this.events = new AppEvents({
+      db: this.db,
+      svc: this.svc,
+      triggers: this.triggers,
+      gateway: this.gateway,
+      composio: this.composio,
+      isHosted,
+      publicBaseUrl: () => defaultPublicBaseUrl(this.db, this.gateway.publicUrl),
+      batchMs: cfg.eventBatchMs,
+      pollMs: cfg.eventPollMs,
+    });
+    this.gateway.events = this.events;
   }
 
   start(): void {
@@ -241,6 +259,7 @@ export class App {
       })
       .catch(() => {});
     this.triggers.start();
+    this.events.start(this.cfg.eventTickMs);
     this.push.start();
     const bootBridges = this.startBridges().catch(() => {});
     this.bootPromise = Promise.all([bootSweep, bootBridges]).then(() => undefined);
@@ -286,6 +305,7 @@ export class App {
       this.mailboxes.stopAll(),
       this.composio.stop(),
       this.web.stop(),
+      this.events.stop(),
       this.bootPromise?.catch(() => {}),
     ]);
 
