@@ -947,6 +947,7 @@ export function buildApi(app: App): Hono<Env> {
             ctaLabel: "Reset password",
             ctaUrl: link,
             footer: "If you did not ask for this, you can ignore this email.",
+            why: `Sent by ${workspace}. You got this email because you have an account there.`,
           });
           void sendMail(db, app.vault, {
             to: u.email,
@@ -1538,6 +1539,7 @@ export function buildApi(app: App): Hono<Env> {
         body: `${greeting}${me.name} invited you to join ${workspace}. Use the link below to create your account. It works once and ends in 7 days.`,
         ctaLabel: `Join ${workspace}`,
         ctaUrl: link,
+        why: `Sent by ${workspace}. You got this email because ${me.name} invited you. If you do not know them, you can ignore it.`,
       });
       try {
         await sendMail(db, app.vault, {
@@ -3986,6 +3988,7 @@ export function buildApi(app: App): Hono<Env> {
       body: `This is a test email from ${workspace}. CircleChat can now send password resets and team invites.`,
       ctaLabel: `Open ${workspace}`,
       ctaUrl: origin,
+      why: `Sent by ${workspace} because you tested its email settings.`,
     });
     try {
       await sendMail(db, app.vault, {

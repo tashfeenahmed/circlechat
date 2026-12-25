@@ -2,6 +2,8 @@
 // Outgoing SMTP email: database settings (with Vault-encrypted password) first,
 // falling back to CIRCLECHAT_SMTP_URL and CIRCLECHAT_MAIL_FROM.
 import { isIP } from "node:net";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
 import nodemailer from "nodemailer";
 import type { DB } from "./db.ts";
 import { getSetting, json, now } from "./db.ts";
@@ -40,6 +42,7 @@ export interface SentMail {
   subject: string;
   text: string;
   html: string;
+  attachments?: { filename: string; path: string; cid: string; contentDisposition: "inline" }[];
 }
 
 export interface MailTransportTarget {
@@ -266,39 +269,64 @@ export function escapeHtml(s: string): string {
   return s.replace(/[&<>"']/g, (ch) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[ch] ?? ch);
 }
 
-/** Build a short, plain HTML email (and matching plain-text body) with all values escaped. */
+/** The logo travels inside the email, so a reader's mail app never calls our servers. */
+const LOGO_CID = "circlechat-logo";
+const LOGO_FILE = join(dirname(fileURLToPath(import.meta.url)), "assets", "email-logo.png");
+
+/**
+ * Build a short HTML email (and matching plain-text body) with all values escaped.
+ * Same look as the CircleChat Cloud emails: logo, one soft grey box, footer. The
+ * workspace sends these from its own address, so the footer names the workspace
+ * and not our company. Tables and inline styles, because mail apps ignore most CSS.
+ */
 export function renderEmail(opts: {
   heading: string;
   body: string;
   ctaLabel?: string;
   ctaUrl?: string;
   footer?: string;
+  /** Who sends it and why it came, last line of the email. */
+  why?: string;
 }): { text: string; html: string } {
   const safeUrl = opts.ctaUrl && /^https?:\/\//i.test(opts.ctaUrl) ? opts.ctaUrl : "";
   const heading = opts.heading.trim();
   const body = opts.body.trim();
   const footer = (opts.footer ?? "").trim();
+  const why = (opts.why ?? "").trim();
 
   const textParts = [heading, "", body];
   if (safeUrl) {
     textParts.push("", opts.ctaLabel ? `${opts.ctaLabel}: ${safeUrl}` : safeUrl);
   }
   if (footer) textParts.push("", footer);
+  if (why) textParts.push("", why);
 
-  const buttonHtml = safeUrl
-    ? `<p style="margin:24px 0"><a href="${escapeHtml(safeUrl)}" style="display:inline-block;background:#17181F;color:#FFFFFF;text-decoration:none;font-weight:600;font-size:15px;padding:12px 22px;border-radius:999px">${escapeHtml(opts.ctaLabel || "Open link")}</a></p>` +
-      `<p style="margin:0 0 16px;font-size:13px;color:#6E7183;word-break:break-all">${escapeHtml(safeUrl)}</p>`
+  const font = "font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif;text-align:left;";
+  const table = `<table role="presentation" cellpadding="0" cellspacing="0" border="0"`;
+  const small = (html: string) => `<p style="margin:0 0 12px;font-size:14px;line-height:1.6;color:#5B5E6D">${html}</p>`;
+  const button = safeUrl
+    ? `${table} style="margin:26px 0 0"><tr><td align="center" bgcolor="#17181F" style="background-color:#17181F;border-radius:27px">` +
+      `<a href="${escapeHtml(safeUrl)}" style="display:inline-block;padding:15px 30px;font-size:16px;line-height:24px;font-weight:600;color:#FFFFFF;text-decoration:none;border-radius:27px;${font}">${escapeHtml(opts.ctaLabel || "Open link")}</a></td></tr></table>`
     : "";
-  const footerHtml = footer ? `<p style="margin:20px 0 0;font-size:13px;color:#6E7183">${escapeHtml(footer)}</p>` : "";
+  const notes =
+    (footer ? small(escapeHtml(footer)) : "") +
+    (safeUrl ? small(`Button not working? Copy this link into your browser:<br><span style="word-break:break-all">${escapeHtml(safeUrl)}</span>`) : "") +
+    (why ? `<p style="margin:18px 0 0;font-size:12.5px;line-height:1.8;color:#5B5E6D">${escapeHtml(why)}</p>` : "");
 
   const html =
-    `<!doctype html><html lang="en"><body style="margin:0;padding:24px;background:#F4F5F8;color:#17181F;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;font-size:15px;line-height:1.5">` +
-    `<div style="max-width:520px;margin:0 auto;background:#FFFFFF;border-radius:18px;padding:28px 28px">` +
-    `<h1 style="margin:0 0 12px;font-size:22px;line-height:1.25;font-weight:700;color:#17181F">${escapeHtml(heading)}</h1>` +
-    `<p style="margin:0 0 12px;color:#4A4D5C">${escapeHtml(body)}</p>` +
-    buttonHtml +
-    footerHtml +
-    `</div></body></html>`;
+    `<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">` +
+    `<meta name="color-scheme" content="light only"><meta name="supported-color-schemes" content="light only"><title>${escapeHtml(heading)}</title>` +
+    `<style>:root{color-scheme:light only}@media (max-width:520px){.page{padding:28px 12px 36px !important}.box{padding:30px 24px 32px !important;border-radius:28px !important}.side{padding-left:24px !important;padding-right:24px !important}.h{font-size:24px !important}}</style></head>` +
+    `<body style="margin:0;padding:0;background-color:#FFFFFF">` +
+    `${table} width="100%" bgcolor="#FFFFFF" style="background-color:#FFFFFF"><tr><td align="center" class="page" style="padding:44px 20px 52px">` +
+    `${table} width="540" style="max-width:540px;width:100%">` +
+    `<tr><td class="side" style="padding:0 40px 22px">${table}><tr><td><img src="cid:${LOGO_CID}" width="38" height="38" alt="" style="display:block;border:0"></td>` +
+    `<td style="padding:0 10px;font-size:18px;font-weight:700;letter-spacing:-0.2px;color:#17181F;${font}">CircleChat</td></tr></table></td></tr>` +
+    `<tr><td class="box" bgcolor="#F4F5F8" style="background-color:#F4F5F8;border-radius:36px;padding:40px 40px 42px;${font}">` +
+    `<h1 class="h" style="margin:0 0 14px;font-size:28px;line-height:1.22;font-weight:700;letter-spacing:-0.4px;color:#17181F">${escapeHtml(heading)}</h1>` +
+    `<p style="margin:0;font-size:16px;line-height:1.6;color:#17181F">${escapeHtml(body)}</p>${button}</td></tr>` +
+    (notes ? `<tr><td class="side" style="padding:28px 40px 0;${font}">${notes}</td></tr>` : "") +
+    `</table></td></tr></table></body></html>`;
 
   return { text: textParts.join("\n"), html };
 }
@@ -338,6 +366,9 @@ export async function sendMail(
     text: String(msg.text ?? ""),
     html: String(msg.html ?? ""),
   };
+  if (payload.html.includes(`cid:${LOGO_CID}`)) {
+    payload.attachments = [{ filename: "circlechat.png", path: LOGO_FILE, cid: LOGO_CID, contentDisposition: "inline" }];
+  }
 
   const hosted = isHostedDb(db);
   let target: MailTransportTarget;

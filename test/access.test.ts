@@ -4,7 +4,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import vm from "node:vm";
-import { mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -108,6 +108,11 @@ test("A1 outgoing email: settings, encryption, env fallback, HTML escaping, test
     assert.equal(sent[0].to, "adm@lumen.test");
     assert.ok(sent[0].from.includes("noreply@lumen.test"));
     assert.ok(sent[0].html.includes("Email is working"));
+    assert.ok(sent[0].html.includes("cid:circlechat-logo"));
+    assert.equal(sent[0].attachments?.length, 1, "the logo travels inside the email");
+    assert.ok(existsSync(sent[0].attachments![0].path));
+    assert.doesNotMatch(sent[0].html, /<img[^>]+src="http/, "no picture is loaded from a server");
+    assert.match(sent[0].text, /because you tested its email settings\.$/);
     assert.ok(sent[0].text.includes("Email is working"));
 
     // mail server error is shortened and never leaks the password
