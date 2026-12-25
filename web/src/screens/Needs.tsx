@@ -4,6 +4,7 @@ import { useEffect, useState } from "react";
 import { api, type Approval } from "../api.ts";
 import { useBus, useStore, isPhone } from "../store.tsx";
 import { AgentAv, Empty, Filters, Icon, shortWhen, hhmm, ago } from "../ui/ui.tsx";
+import { SkillCard } from "../ui/skillParts.tsx";
 import { decide, decisionText, chatTitle } from "./Chats.tsx";
 
 export function NeedsScreen({ id }: { id?: string }) {
@@ -59,7 +60,7 @@ export function NeedsScreen({ id }: { id?: string }) {
                 <AgentAv a={a} />
                 <div className="mid">
                   <div className="t">
-                    <b>{ap.detail?.tool ?? ap.detail?.title ?? ap.title}</b>
+                    <b>{(ap.detail?.skill ? `Skill: ${ap.detail.skill.title}` : ap.detail?.tool) ?? ap.detail?.title ?? ap.title}</b>
                     <time>{shortWhen(ap.createdAt)}</time>
                   </div>
                   <div className="b">
@@ -128,6 +129,12 @@ function Detail({ ap }: { ap: Approval }) {
           </div>
         </div>
       </div>
+      {d.skill ? (
+        <div style={{ marginTop: 22 }}>
+          <SkillCard ap={ap} open />
+        </div>
+      ) : (
+        <>
       <div className="group" style={{ marginTop: 22, padding: "12px 14px" }}>
         <div className="small muted" style={{ marginBottom: 6 }}>
           Exact action
@@ -220,6 +227,8 @@ function Detail({ ap }: { ap: Approval }) {
             {decisionText(ap, (id) => user(id)?.name ?? "someone")}
           </span>
         </div>
+      )}
+        </>
       )}
     </div>
   );

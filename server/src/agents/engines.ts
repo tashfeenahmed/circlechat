@@ -36,6 +36,8 @@ export interface EngineContext {
   sandbox: "docker" | "local";
   /** agent-wide CircleChat MCP endpoint, for engines that can't take MCP servers per session */
   agentMcpUrl?: string;
+  /** CircleChat's web_search works here, so an engine's own weaker search is switched off */
+  webSearch?: boolean;
 }
 
 export interface EngineDef {
@@ -161,6 +163,7 @@ export const ENGINES: EngineDef[] = [
           `  cwd: ${JSON.stringify(workFor(ctx))}`,
           "approvals:",
           "  mode: manual",
+          ctx.webSearch ? "agent:\n  disabled_toolsets: [web, search]" : "",
           "",
         ]
           .filter(Boolean)

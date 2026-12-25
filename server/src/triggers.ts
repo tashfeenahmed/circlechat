@@ -24,6 +24,8 @@ import {
   type WatchState,
 } from "./watch.ts";
 
+import { eventPrompt, eventSummary, type EventConfig } from "./events.ts";
+
 export type PausedReason = "" | "failures" | "ended" | "user";
 export const MAX_FAIL_STREAK = 5;
 export const MAX_AGENT_SCHEDULES_PER_CHAT = 20;
@@ -89,7 +91,22 @@ export interface Trigger {
   watchUrl: string;
   watchConfig: WatchConfig | null;
   watchState: WatchState;
+  /** Post only when there is something to say. */
+  quiet: boolean;
+  /** "checkin" for an agent's own check-ins, else "" */
+  purpose: string;
+  /** Set when something in a connected app starts this one (events.ts). */
+  event: EventConfig | null;
+  eventRemote: string;
   createdAt: number;
+}
+
+export const QUIET_MARK = "NOTHING_TO_REPORT";
+const QUIET_RULE = `If there is nothing useful to tell the people here and nothing for you to do, answer with only ${QUIET_MARK} and nothing is posted. Otherwise do the work, then say in a few words what happened and what you did.`;
+/** True when the agent said it has nothing to report. */
+export function isQuietReply(reply: string): boolean {
+  if (!/NOTHING[_ ]TO[_ ]REPORT/.test(reply)) return false;
+  return reply.replace(/[*_`#."']*NOTHING[_ ]TO[_ ]REPORT[*_`#."']*/g, "").trim().length < 200;
 }
 function row(r: any): Trigger {
   const watchUrl = String(r.watch_url ?? "");
@@ -124,6 +141,10 @@ function row(r: any): Trigger {
     watchUrl,
     watchConfig,
     watchState: watchUrl ? json<WatchState>(r.watch_state, {}) : {},
+    quiet: !!r.quiet,
+    purpose: r.purpose ?? "",
+    event: r.event_config ? json<EventConfig | null>(r.event_config, null) : null,
+    eventRemote: r.event_remote ?? "",
     createdAt: r.created_at,
   };
 }
@@ -154,6 +175,8 @@ export class Triggers {
   private db: DB;
   private svc: Services;
   watchDeps: WatchDeps;
+  /** events.ts: tell the app side when an event is paused, resumed or removed. */
+  onEventChange?: (t: Trigger, what: "on" | "off" | "removed") => void;
   constructor(db: DB, svc: Services, watchDeps: WatchDeps = {}) {
     this.db = db;
     this.svc = svc;
@@ -171,7 +194,7 @@ export class Triggers {
 
   private emitTrigger(t: Trigger | undefined): void {
     if (!t) return;
-    const { secret, watchUrl: _wu, watchConfig: _wc, watchState: _ws, ...safe } = t;
+    const { secret, watchUrl: _wu, watchConfig: _wc, watchState: _ws, eventRemote: _er, ...safe } = t;
     this.svc.bus.emitEvent({
       type: "trigger",
       chatId: t.chatId,
@@ -203,8 +226,12 @@ export class Triggers {
   create(
     t: Omit<
       Trigger,
-      "id" | "createdAt" | "enabled" | "tz" | "untilTs" | "pausedReason" | "failStreak" | "runAt" | "createdByType" | "createdById" | "requestedBy" | "watchUrl" | "watchConfig" | "watchState"
+      "id" | "createdAt" | "enabled" | "tz" | "untilTs" | "pausedReason" | "failStreak" | "runAt" | "createdByType" | "createdById" | "requestedBy" | "watchUrl" | "watchConfig" | "watchState" | "quiet" | "purpose" | "event" | "eventRemote"
     > & {
+      quiet?: boolean;
+      purpose?: string;
+      event?: EventConfig;
+      eventRemote?: string;
       enabled?: boolean;
       tz?: string;
       untilTs?: number;
@@ -255,7 +282,7 @@ export class Triggers {
     const tid = id("trg_");
     this.db
       .prepare(
-        "INSERT INTO triggers(id, kind, name, secret, schedule, tz, filter, chat_id, agent_id, prompt, enabled, until_ts, paused_reason, fail_streak, run_at, created_by_type, created_by_id, requested_by, watch_url, watch_config, watch_state, created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,0,?,?,?,?,?,?,?,?)",
+        "INSERT INTO triggers(id, kind, name, secret, schedule, tz, filter, chat_id, agent_id, prompt, enabled, until_ts, paused_reason, fail_streak, run_at, created_by_type, created_by_id, requested_by, watch_url, watch_config, watch_state, quiet, purpose, event_config, event_remote, created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,0,?,?,?,?,?,?,?,?,?,?,?,?)",
       )
       .run(
         tid,
@@ -278,6 +305,10 @@ export class Triggers {
         watchUrl,
         watchConfig ? JSON.stringify(watchConfig) : "{}",
         "{}",
+        t.quiet ? 1 : 0,
+        t.purpose ?? "",
+        t.event ? JSON.stringify(t.event) : "",
+        t.eventRemote ?? "",
         now(),
       );
     const created = this.get(tid)!;
@@ -384,7 +415,7 @@ export class Triggers {
     const clearLast = patch.schedule !== undefined || patch.tz !== undefined || patch.runAt !== undefined || patch.watch !== undefined;
     this.db
       .prepare(
-        `UPDATE triggers SET name = ?, secret = ?, schedule = ?, tz = ?, filter = ?, chat_id = ?, agent_id = ?, prompt = ?, enabled = ?, until_ts = ?, paused_reason = ?, fail_streak = ?, run_at = ?, watch_url = ?, watch_config = ?, watch_state = ?${clearLast ? ", last_run_minute = ''" : ""} WHERE id = ?`,
+        `UPDATE triggers SET name = ?, secret = ?, schedule = ?, tz = ?, filter = ?, chat_id = ?, agent_id = ?, prompt = ?, enabled = ?, until_ts = ?, paused_reason = ?, fail_streak = ?, run_at = ?, watch_url = ?, watch_config = ?, watch_state = ?, quiet = ?${clearLast ? ", last_run_minute = ''" : ""} WHERE id = ?`,
       )
       .run(
         n.name,
@@ -403,9 +434,11 @@ export class Triggers {
         n.watchUrl,
         n.watchConfig ? JSON.stringify(n.watchConfig) : "{}",
         JSON.stringify(n.watchState ?? {}),
+        n.quiet ? 1 : 0,
         tid,
       );
     const updated = this.get(tid)!;
+    if (updated.event && t.enabled !== updated.enabled) this.onEventChange?.(updated, updated.enabled ? "on" : "off");
     if (!t.enabled && updated.enabled) this.markPauseNoticesResumed(updated.id, updated.chatId);
     this.refreshScheduleCards(updated.id);
     this.emitTrigger(updated);
@@ -416,6 +449,7 @@ export class Triggers {
     this.db.prepare("DELETE FROM triggers WHERE id = ?").run(tid);
     if (t) {
       this.markScheduleCardsDeleted(tid, t.chatId);
+      if (t.event) this.onEventChange?.(t, "removed");
       this.svc.bus.emitEvent({ type: "trigger_deleted", chatId: t.chatId, triggerId: tid });
     }
   }
@@ -449,6 +483,7 @@ export class Triggers {
     watch?: WatchInput;
     tz?: string;
     until?: string;
+    quiet?: boolean;
   }): Trigger {
     if (!input.chatId) throw new Error("schedules can only be created inside a chat");
     const name = String(input.name ?? "").trim();
@@ -525,6 +560,7 @@ export class Triggers {
       createdById: input.agentId,
       requestedBy: input.requestedBy,
       watch: hasWatch ? input.watch : undefined,
+      quiet: !!input.quiet,
     });
     this.svc.insertMessage({
       chatId: t.chatId,
@@ -541,13 +577,17 @@ export class Triggers {
     agentId: string,
     chatId: string,
     tid: string,
-    input: { name?: string; prompt?: string; cron?: string; at?: string; watch?: WatchPatch; tz?: string; until?: string; enabled?: boolean },
+    input: { name?: string; prompt?: string; cron?: string; at?: string; watch?: WatchPatch; tz?: string; until?: string; enabled?: boolean; quiet?: boolean },
   ): Trigger {
     const t = this.get(tid);
     if (!t || t.chatId !== chatId || t.createdByType !== "agent" || t.createdById !== agentId) {
       throw new Error("You can only change schedules you created in this chat. Call schedule_list to see valid schedule ids.");
     }
+    if (t.event && (input.cron || input.at || input.watch || input.until)) {
+      throw new Error("An app event has no time. Change its name, prompt, quiet or enabled, or delete it and make a new one.");
+    }
     const patch: Partial<Trigger> & { watch?: WatchPatch } = {};
+    if (input.quiet !== undefined) patch.quiet = !!input.quiet;
     const tz = input.tz !== undefined ? normalizeAgentTimeZone(String(input.tz)) : t.tz;
     if (input.tz !== undefined) {
       patch.tz = tz;
@@ -646,6 +686,8 @@ export class Triggers {
       createdByType: t.createdByType,
       createdById: t.createdById,
       watch: watchSummary(t),
+      quiet: t.quiet,
+      event: t.event ? { appName: t.event.appName, slug: t.event.slug, source: t.event.source, label: t.event.label, settings: t.event.settings } : null,
       scheduleText: describeTriggerSchedule(t),
       nextRunAt: nextTriggerRunAt(t),
       lastRunAt: lastRun?.ts ?? 0,
@@ -684,7 +726,7 @@ export class Triggers {
   /** Verify + filter + fire. Returns an HTTP-ish status. */
   handleWebhook(tid: string, rawBody: string, headers: Record<string, string | undefined>): { status: number; body: string } {
     const t = this.get(tid);
-    if (!t || t.kind !== "webhook") return { status: 404, body: "not found" };
+    if (!t || t.kind !== "webhook" || t.event) return { status: 404, body: "not found" };
     if (!t.enabled) return { status: 409, body: "trigger is off" };
     if (t.secret) {
       const sig = headers["x-hub-signature-256"] ?? headers["x-circlechat-signature"] ?? "";
@@ -715,12 +757,63 @@ export class Triggers {
     if (!r) throw new Error("no such run");
     const t = this.get(r.trigger_id);
     if (!t) throw new Error("trigger is gone");
-    this.fire(t, json(r.payload, {}), true);
+    const payload = json<any>(r.payload, {});
+    if (t.event) this.fire(t, payload, true, false, eventPrompt(t, payload), eventSummary(payload));
+    else this.fire(t, payload, true);
+  }
+
+  // ---------------------------------------------------------------- quiet runs
+  // A quiet trigger leaves no line in the chat until the agent has something to say.
+  private runOf(deliveryId: string): { run: any; t: Trigger } | null {
+    const run = this.db.prepare("SELECT * FROM trigger_runs WHERE delivery_id = ? AND delivery_id != ''").get(deliveryId) as any;
+    const t = run ? this.get(run.trigger_id) : undefined;
+    return run && t ? { run, t } : null;
+  }
+  isQuiet(deliveryId: string): boolean {
+    return !!this.runOf(deliveryId)?.t.quiet;
+  }
+  /** Say what started the agent, just before its first message. */
+  reveal(deliveryId: string): void {
+    const r = this.runOf(deliveryId);
+    if (!r?.t.quiet || this.revealed.has(deliveryId)) return;
+    if (this.revealed.size > 500) this.revealed.clear();
+    this.revealed.add(deliveryId);
+    this.insertLine(r.t, r.run.summary, false, false);
+  }
+  /** The agent looked and had nothing to say. */
+  settledQuiet(deliveryId: string): void {
+    this.db.prepare("UPDATE trigger_runs SET status = 'quiet' WHERE delivery_id = ?").run(deliveryId);
+  }
+  private revealed = new Set<string>();
+  private insertLine(t: Trigger, summary: string, replay: boolean, isFinal: boolean): void {
+    this.svc.insertMessage({
+      chatId: t.chatId,
+      authorType: "system",
+      authorId: "",
+      kind: "trigger",
+      body: `${t.name}${summary ? ": " + summary : ""}`,
+      meta: { triggerId: t.id, replay, final: isFinal || undefined, watch: t.watchUrl ? true : undefined, ...(t.event ? { event: t.event.slug, source: t.event.source } : {}) },
+    });
+  }
+  /** Is the agent still busy with an earlier run of this trigger? */
+  isRunning(tid: string): boolean {
+    return !!this.db
+      .prepare("SELECT 1 FROM trigger_runs r JOIN deliveries d ON d.id = r.delivery_id WHERE r.trigger_id = ? AND d.state IN ('queued','injected') LIMIT 1")
+      .get(tid);
+  }
+  noteSkipped(tid: string, why: string): void {
+    this.record(tid, "skipped", why, null);
+  }
+  reportFailure(tid: string, error: string): void {
+    this.onRunOutcome(this.record(tid, "failed", error, null, "", error), tid, false, error);
+  }
+  setEvent(tid: string, event: EventConfig, remote: string): void {
+    this.db.prepare("UPDATE triggers SET event_config = ?, event_remote = ? WHERE id = ?").run(JSON.stringify(event), remote, tid);
   }
 
   fire(t: Trigger, payload: any, replay = false, isFinal = false, overrideText?: string, overrideSummary?: string): boolean {
     const baseText = overrideText !== undefined ? overrideText : render(t.prompt, payload);
-    const text = isFinal ? `${baseText}\n\nNote: This is the final scheduled run for "${t.name}".` : baseText;
+    const text = [baseText, isFinal ? `Note: This is the final scheduled run for "${t.name}".` : "", t.quiet ? QUIET_RULE : ""].filter(Boolean).join("\n\n");
     const summary = overrideSummary !== undefined ? overrideSummary : summarize(payload);
     // Check target chat and agent before queueing so broken targets fail cleanly with a reason.
     const preErr = !this.svc.chat(t.chatId)
@@ -735,14 +828,7 @@ export class Triggers {
       this.onRunOutcome(rid, t.id, false, preErr);
       return false;
     }
-    this.svc.insertMessage({
-      chatId: t.chatId,
-      authorType: "system",
-      authorId: "",
-      kind: "trigger",
-      body: `${t.name}${summary ? ": " + summary : ""}`,
-      meta: { triggerId: t.id, replay, final: isFinal || undefined, watch: t.watchUrl ? true : undefined },
-    });
+    if (!t.quiet) this.insertLine(t, summary, replay, isFinal);
     const d = this.svc.deliver({ agentId: t.agentId, chatId: t.chatId, fromType: "trigger", fromId: t.name, text, hop: 0, goalId: id("goal_") });
     if (!d) {
       const rid = this.record(t.id, "failed", summary || text.slice(0, 120), payload, "", "delivery failed");
@@ -857,7 +943,7 @@ export class Triggers {
     const rid = id("run_");
     this.db
       .prepare("INSERT INTO trigger_runs(id, trigger_id, status, summary, payload, delivery_id, error, ts) VALUES(?,?,?,?,?,?,?,?)")
-      .run(rid, tid, status, summary.slice(0, 300), JSON.stringify(payload ?? null).slice(0, 20000), deliveryId, error.slice(0, 200), now());
+      .run(rid, tid, status, summary.slice(0, 300), cutPayload(payload), deliveryId, error.slice(0, 200), now());
     return rid;
   }
 
@@ -968,6 +1054,19 @@ export class Triggers {
 }
 
 // ---------------------------------------------------------------- helpers
+/** What a run keeps. A list of app events is cut by whole events, so it can be delivered again. */
+function cutPayload(payload: any): string {
+  const all = JSON.stringify(payload ?? null);
+  if (all.length <= 20_000 || !Array.isArray(payload?.events)) return all.slice(0, 20_000);
+  const events: any[] = [];
+  let size = 0;
+  for (const e of payload.events) {
+    size += JSON.stringify(e).length + 1;
+    if (size > 19_000) break;
+    events.push(e);
+  }
+  return JSON.stringify({ events, more: (payload.more ?? 0) + payload.events.length - events.length });
+}
 export function get(obj: any, path: string): any {
   return path.split(".").reduce((o, k) => (o == null ? undefined : o[k]), obj);
 }
@@ -1449,7 +1548,8 @@ export function minIntervalMinutes(c: Cron): number {
   return best;
 }
 
-export function describeTriggerSchedule(t: Pick<Trigger, "kind" | "schedule" | "tz" | "runAt"> & { watchUrl?: string; watchConfig?: WatchConfig | null }): string {
+export function describeTriggerSchedule(t: Pick<Trigger, "kind" | "schedule" | "tz" | "runAt"> & { watchUrl?: string; watchConfig?: WatchConfig | null; event?: EventConfig | null }): string {
+  if (t.event) return t.event.label.toLowerCase().includes(t.event.appName.toLowerCase()) ? t.event.label : `${t.event.label} in ${t.event.appName}`;
   if (t.kind !== "schedule") return "";
   if (t.watchUrl) return WATCH_CHECK_LABEL[t.watchConfig?.every ?? "1h"];
   if (t.runAt > 0) return `Once, ${formatInZone(t.runAt, t.tz)}${t.tz ? `, ${t.tz}` : ", server time"}`;

@@ -95,7 +95,7 @@ export interface Message {
   chatId: string;
   authorType: "user" | "agent" | "system";
   authorId: string;
-  kind: "text" | "plan" | "approval" | "handoff" | "memory" | "system" | "error" | "trigger" | "schedule" | "page" | "email" | "email_sent" | "browser_help" | "auto_action";
+  kind: "text" | "plan" | "approval" | "handoff" | "memory" | "system" | "error" | "trigger" | "schedule" | "page" | "email" | "email_sent" | "browser_help" | "auto_action" | "connect" | "agent_setup";
   body: string;
   meta: Record<string, any>;
   ts: number;
@@ -1404,7 +1404,7 @@ export function plainExcerpt(text: string, max = 140): string {
 }
 
 export function looksSecret(text: string): boolean {
-  return /(gh[pousr]_[A-Za-z0-9]{20,}|sk-[A-Za-z0-9_-]{16,}|xox[abpr]-|AKIA[0-9A-Z]{16}|\b\d{6,12}:[A-Za-z0-9_-]{30,}\b|-----BEGIN [A-Z ]*PRIVATE KEY-----|\bpassword\s*[:=]\s*\S{4,})/i.test(
+  return /(gh[pousr]_[A-Za-z0-9]{20,}|(?<![A-Za-z0-9])sk-[A-Za-z0-9_-]{16,}|xox[abpr]-|AKIA[0-9A-Z]{16}|\b\d{6,12}:[A-Za-z0-9_-]{30,}\b|-----BEGIN [A-Z ]*PRIVATE KEY-----|\bpassword\s*[:=]\s*\S{4,})/i.test(
     text,
   );
 }

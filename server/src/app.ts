@@ -19,11 +19,16 @@ import { hosting, hostingFetch } from "./hosting.ts";
 import { MailboxManager, type MailClientFactory } from "./bridges/mailbox.ts";
 import { maxUploadBytes } from "./files.ts";
 import { PageStore } from "./pages.ts";
+import { SkillStore } from "./skills.ts";
 import { JwksCache } from "./oauth.ts";
 import { BrowserManager } from "./browser/manager.ts";
 import type { BrowserBackend } from "./browser/types.ts";
 import { LoginVault } from "./logins.ts";
 import { ComposioService } from "./composio.ts";
+import { AppEvents } from "./events.ts";
+import { WebSearch, type BuiltinSearch, type SearchProviderId } from "./websearch.ts";
+import type { WatchDeps } from "./watch.ts";
+import { SetupCards } from "./setupCards.ts";
 
 const execFileP = promisify(execFile);
 
@@ -76,8 +81,19 @@ export interface AppConfig {
   composioMetaRefreshIntervalMs?: number;
   composioLogoHost?: string;
   composioFetch?: typeof fetch;
+  /** fetch seam for skill imports from GitHub (tests) */
+  skillsFetch?: typeof fetch;
   composioRetryBaseMs?: number;
   composioEnvKey?: () => string;
+  /** Test seams for web search. */
+  searchBuiltin?: BuiltinSearch | null;
+  searchProviderBase?: Partial<Record<SearchProviderId, string>>;
+  searchAllowLoopback?: boolean;
+  searchWatchDeps?: WatchDeps;
+  /** Test seams for app events. */
+  eventBatchMs?: number;
+  eventPollMs?: number;
+  eventTickMs?: number;
 }
 
 export interface StoredProvider {
@@ -95,6 +111,7 @@ export class App {
   vault: Vault;
   svc: Services;
   pages: PageStore;
+  skills: SkillStore;
   gateway: Gateway;
   runtime: AgentRuntime;
   triggers: Triggers;
@@ -102,6 +119,9 @@ export class App {
   browser: BrowserManager;
   logins: LoginVault;
   composio: ComposioService;
+  web: WebSearch;
+  events: AppEvents;
+  setup: SetupCards;
   bridges = new Map<string, SlackBridge>();
   telegram: TelegramManager;
   chatApps: ChatApps;
@@ -110,6 +130,7 @@ export class App {
   jwksCache = new JwksCache();
   oauthFetch: typeof fetch;
   private orphanTimer?: NodeJS.Timeout;
+  private searchTimer?: NodeJS.Timeout;
   private bootPromise?: Promise<void>;
   private stopped = false;
 
@@ -126,12 +147,14 @@ export class App {
     this.vault = new Vault(cfg.masterKey);
     this.svc = new Services(this.db, this.bus);
     this.pages = new PageStore(this.db, this.svc, this.bus);
+    this.skills = new SkillStore(this.db, this.svc, this.bus);
     this.gateway = new Gateway(this.db, this.svc, this.vault, {
       approvalTimeoutMs: cfg.approvalTtlMs,
       dataDir: cfg.dataDir,
       maxUploadBytes: maxUploadBytes(cfg.maxUploadMb),
     });
     this.gateway.pages = this.pages;
+    this.gateway.skills = this.skills;
     this.runtime = new AgentRuntime(this.db, this.svc, this.gateway, this.bus, {
       dataDir: cfg.dataDir,
       idleSleepMs: cfg.idleSleepMs ?? 15 * 60_000,
@@ -202,6 +225,33 @@ export class App {
       getEnvKey: cfg.composioEnvKey,
     });
     this.gateway.composio = this.composio;
+    this.web = new WebSearch(this.db, {
+      isHosted,
+      getSecret: (sid) => this.gateway.getSecret(sid),
+      putSecret: (name, value) => this.gateway.putSecret(name, value),
+      deleteSecret: (sid) => this.gateway.deleteSecret(sid),
+      scope: cfg.dataDir,
+      ...(cfg.egressMode ? { egress: () => ({ mode: cfg.egressMode!, allow: cfg.egressAllow ?? [] }) } : {}),
+      watchDeps: () => cfg.searchWatchDeps ?? {},
+      builtin: cfg.searchBuiltin,
+      providerBase: cfg.searchProviderBase,
+      allowLoopback: cfg.searchAllowLoopback,
+    });
+    this.gateway.web = this.web;
+    this.events = new AppEvents({
+      db: this.db,
+      svc: this.svc,
+      triggers: this.triggers,
+      gateway: this.gateway,
+      composio: this.composio,
+      isHosted,
+      publicBaseUrl: () => defaultPublicBaseUrl(this.db, this.gateway.publicUrl),
+      batchMs: cfg.eventBatchMs,
+      pollMs: cfg.eventPollMs,
+    });
+    this.gateway.events = this.events;
+    this.setup = new SetupCards(this.db, this.svc, this.gateway, this.composio);
+    this.gateway.setup = this.setup;
   }
 
   start(): void {
@@ -219,6 +269,7 @@ export class App {
       })
       .catch(() => {});
     this.triggers.start();
+    this.events.start(this.cfg.eventTickMs);
     this.push.start();
     const bootBridges = this.startBridges().catch(() => {});
     this.bootPromise = Promise.all([bootSweep, bootBridges]).then(() => undefined);
@@ -232,12 +283,20 @@ export class App {
       if (!this.stopped) this.svc.cleanupOrphanFiles(this.cfg.dataDir);
     }, 3600_000);
     this.orphanTimer.unref();
+    // Hosted: fetch CircleChat's own search ahead of the first question, a while after start-up.
+    if (this.cfg.warmOnBoot && this.web.builtin && hosting(this)) {
+      this.searchTimer = setTimeout(() => {
+        if (!this.stopped && this.web.canSearch()) void this.web.builtin?.prepare().catch(() => {});
+      }, 3 * 60_000);
+      this.searchTimer.unref();
+    }
   }
   async stop(): Promise<void> {
     // 1. Stop accepting new work and clear periodic timers first.
     this.stopped = true;
     clearInterval(this.orphanTimer);
     this.orphanTimer = undefined;
+    clearTimeout(this.searchTimer);
     this.runtime.beginShutdown();
     this.push.beginStop();
     this.triggers.stop();
@@ -255,6 +314,8 @@ export class App {
       this.chatApps.stop(),
       this.mailboxes.stopAll(),
       this.composio.stop(),
+      this.web.stop(),
+      this.events.stop(),
       this.bootPromise?.catch(() => {}),
     ]);
 

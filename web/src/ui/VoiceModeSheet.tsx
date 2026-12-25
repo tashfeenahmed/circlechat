@@ -204,7 +204,7 @@ export function VoiceModeSheet({
     const session = sessionRef.current;
     if (!session) return;
     if (e.type === "message" && e.chatId === chatId && e.message.ts > lastSentTsRef.current) {
-      if (e.message.kind === "approval" || e.message.kind === "plan" || e.message.kind === "schedule" || e.message.kind === "browser_help") {
+      if (e.message.kind === "approval" || e.message.kind === "plan" || e.message.kind === "schedule" || e.message.kind === "browser_help" || e.message.kind === "connect" || e.message.kind === "agent_setup") {
         session.onAgentNeedsApproval();
         return;
       }

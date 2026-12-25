@@ -13,7 +13,7 @@ import { getAlwaysAskRules, getAutoApprovalsEnabled, resetAlwaysAskRules, saveAl
 import { ENGINES, agentDirs } from "./agents/engines.ts";
 import { inspectAgentFolder, copySkills, readAgentSkills, writeAgentSkills, validateSkillPath, stripSecretLines, MAX_IMPORT_FILE_BYTES, MAX_IMPORT_MEMORIES, MAX_SKILL_FILES, MAX_SKILL_FILE_BYTES } from "./importer.ts";
 import { slug } from "./gateway.ts";
-import { MENTION_ALL, looksSecret, isValidPriority, REACTION_SET, toMessageFileMeta } from "./services.ts";
+import { MENTION_ALL, looksSecret, isValidPriority, REACTION_SET, toMessageFileMeta, type Agent } from "./services.ts";
 import {
   FILE_TYPE_BUCKETS,
   INLINE_IMAGE_MIMES,
@@ -44,7 +44,15 @@ import { ChatAppError, SLACK_API, isChatAppId, listSlackChannels, slackApi } fro
 import { MailboxAccountMismatchError, MAX_MAILBOXES_PER_WORKSPACE, isValidEmailAddress } from "./bridges/mailbox.ts";
 import { getOAuthMailboxSpecByOAuthProvider, isOAuthMailboxAuthKind, parseScopeList } from "./bridges/mailboxOAuth.ts";
 import { extractPageFileIds, type Page } from "./pages.ts";
+import { eventRoutes, eventWebhookRoute } from "./eventRoutes.ts";
 import { deliverSetupMessages, startFirstTask } from "./firstTask.ts";
+import { builtinApp, connectWay } from "./connectWay.ts";
+import { cardScope, setupRoutes } from "./setupRoutes.ts";
+import type { CardRef } from "./setupCards.ts";
+import { skillRoutes } from "./skillsApi.ts";
+import { saveDraft } from "./skillsTools.ts";
+import { exportLibrary, importLibrary } from "./skillsAgentFile.ts";
+import { SkillError } from "./skills.ts";
 import {
   OAUTH_STATE_TTL_MS,
   buildAuthorizationUrl,
@@ -62,7 +70,7 @@ import {
   type OAuthProviderId,
 } from "./oauth.ts";
 import { safeEqual } from "./crypto.ts";
-import { CATALOG_STATE_TTL_MS, ComposioError, MAX_CATALOG_TOOLS_PER_AGENT, pickDefaultEnabledTools, type CatalogToolDef } from "./composio.ts";
+import { BUILTIN_CATALOG_SLUGS, CATALOG_STATE_TTL_MS, ComposioError, MAX_CATALOG_TOOLS_PER_AGENT, pickDefaultEnabledTools, type CatalogToolDef } from "./composio.ts";
 
 export type Role = "owner" | "admin" | "builder" | "member";
 interface User {
@@ -540,11 +548,35 @@ export function buildApi(app: App): Hono<Env> {
     return c.redirect(url, 302);
   });
 
+  // ---- a sign-in that a card in a chat started goes back to that card (setupCards.ts)
+  /** The card a person may use to connect this app, or an error. Kept in the state row as an id, never as a URL. */
+  const cardForConnect = (u: User, raw: unknown, fits: (step: ReturnType<typeof app.setup.connectStep>) => boolean): CardRef | undefined => {
+    if (raw === undefined || raw === null) return undefined;
+    const b = raw as { id?: unknown; scope?: unknown };
+    const card = app.setup.card(typeof b.id === "string" ? b.id : "");
+    if (!card || !svc.isMember(card.chatId, "user", u.id)) throw new HttpError(404, "no such card");
+    if (!app.setup.isOpen(card.id)) throw new HttpError(409, "This card is not open any more.");
+    if (!app.setup.appOf(card.id) || !fits(app.setup.connectStep(card.id))) throw bad("This card is for another app.");
+    return { id: card.id, scope: cardScope(b.scope) };
+  };
+  /** Only the person who pressed Connect, still signed in and still allowed to, can finish it. */
+  const cardUser = (c: Context, ref: CardRef, userId: unknown): User | undefined => {
+    const u = authUser(c)?.user;
+    const card = app.setup.card(ref.id);
+    return u && card && u.id === userId && RANK[u.role] >= RANK.builder && svc.isMember(card.chatId, "user", u.id) ? u : undefined;
+  };
+  /** Back to the chat after a sign-in that failed. Null when no card started it. */
+  const cardReturn = (c: Context, ref: CardRef | undefined, userId: unknown, code: string): string | null => {
+    if (!ref || typeof ref.id !== "string") return null;
+    if (cardUser(c, ref, userId)) app.setup.failed(ref.id, code);
+    return app.setup.returnPath(ref.id);
+  };
+
   const oauthErrorRedirect = (c: Context, purpose: string | undefined, meta: any, code: string) => {
     if (purpose === "connect" && meta?.kind === "mailbox" && typeof meta?.agentId === "string" && meta.agentId) {
       return `/agents/${encodeURIComponent(meta.agentId)}?mailbox_oauth_error=${encodeURIComponent(code)}`;
     }
-    if (purpose === "connect") return `/settings/apps?oauth_error=${encodeURIComponent(code)}`;
+    if (purpose === "connect") return cardReturn(c, meta?.card, meta?.userId, code) ?? `/settings/apps?oauth_error=${encodeURIComponent(code)}`;
     if (purpose === "invite" && meta?.inviteToken) return `/invite/${encodeURIComponent(String(meta.inviteToken))}?oauth_error=${encodeURIComponent(code)}`;
     if (!purpose && authUser(c)) return `/settings/apps?oauth_error=${encodeURIComponent(code)}`;
     return `/?oauth_error=${encodeURIComponent(code)}`;
@@ -681,11 +713,14 @@ export function buildApi(app: App): Hono<Env> {
       }
       const p = meta?.app ? preset(String(meta.app)) : undefined;
       if (!p || !isOAuthAppPreset(p) || p.provider !== pid) {
-        return c.redirect("/settings/apps?oauth_error=failed", 302);
+        return c.redirect(oauthErrorRedirect(c, purpose, meta, "failed"), 302);
       }
       if (!tok.refreshToken) {
-        return c.redirect("/settings/apps?oauth_error=no_refresh_token", 302);
+        return c.redirect(oauthErrorRedirect(c, purpose, meta, "no_refresh_token"), 302);
       }
+      const card = meta.card as CardRef | undefined;
+      const cardBy = card ? cardUser(c, card, meta.userId) : undefined;
+      if (card && !cardBy) return c.redirect(oauthErrorRedirect(c, purpose, meta, "unauthorized"), 302);
       let accountEmail = "";
       if (tok.idToken) {
         try {
@@ -748,8 +783,14 @@ export function buildApi(app: App): Hono<Env> {
         const oldSid = existing.secret_id;
         db.prepare("UPDATE connections SET secret_id = ?, config = ?, status = 'ok' WHERE id = ?").run(newSid, JSON.stringify(cfg), existing.id);
         if (oldSid && oldSid !== newSid) gateway.deleteSecret(oldSid);
+        if (card) {
+          app.setup.finishApp(card.id, cardBy!, existing.id, card.scope, false);
+          return c.redirect(app.setup.returnPath(card.id) ?? "/chats", 302);
+        }
         return c.redirect(`/settings/apps?connected=${encodeURIComponent(existing.id)}&reconnected=1`, 302);
       }
+      // two tabs, two sign-ins: the first one connected the app, this one adds nothing
+      if (card && !app.setup.isOpen(card.id)) return c.redirect(app.setup.returnPath(card.id) ?? "/chats", 302);
       const cid = id("conn_");
       const secretId = gateway.putSecret(`connection:${cid}`, secretPayload);
       const identity = meta.identity === "user" ? "user" : "agent";
@@ -764,6 +805,10 @@ export function buildApi(app: App): Hono<Env> {
         JSON.stringify(cfg),
         ts,
       );
+      if (card) {
+        app.setup.finishApp(card.id, cardBy!, cid, card.scope, true);
+        return c.redirect(app.setup.returnPath(card.id) ?? "/chats", 302);
+      }
       if (identity === "user") gateway.setGrants("connection", cid, [{ type: "workspace" }]);
       return c.redirect(`/settings/apps?connected=${encodeURIComponent(cid)}`, 302);
     }
@@ -1111,6 +1156,7 @@ export function buildApi(app: App): Hono<Env> {
       connectedAccountId?: string;
       reconnectId?: string;
       alias?: string;
+      card?: CardRef;
     },
   ) => {
     const t = now();
@@ -1118,8 +1164,8 @@ export function buildApi(app: App): Hono<Env> {
     const state = token(32);
     const bindRaw = token(24);
     db.prepare(
-      `INSERT INTO catalog_states(state, slug, user_id, identity, composio_user_id, connected_account_id, reconnect_id, alias, browser_hash, expires_at)
-       VALUES(?,?,?,?,?,?,?,?,?,?)`,
+      `INSERT INTO catalog_states(state, slug, user_id, identity, composio_user_id, connected_account_id, reconnect_id, alias, browser_hash, expires_at, card)
+       VALUES(?,?,?,?,?,?,?,?,?,?,?)`,
     ).run(
       state,
       opts.slug,
@@ -1131,6 +1177,7 @@ export function buildApi(app: App): Hono<Env> {
       opts.alias ?? "",
       sha256(bindRaw),
       t + CATALOG_STATE_TTL_MS,
+      opts.card ? JSON.stringify(opts.card) : "",
     );
     setCatalogBind(c, bindRaw);
     return state;
@@ -1165,6 +1212,7 @@ export function buildApi(app: App): Hono<Env> {
       connected_account_id: string;
       reconnect_id: string;
       alias: string;
+      card: string;
     };
   };
 
@@ -1186,17 +1234,22 @@ export function buildApi(app: App): Hono<Env> {
     const rawState = c.req.query("state") ?? "";
     const errParam = c.req.query("error") ?? "";
     const statusParam = (c.req.query("status") ?? "").toLowerCase();
+    // read before it is used up: a sign-in that took too long still goes back to its chat
+    const started = rawState && rawState.length <= 200 ? (db.prepare("SELECT card, user_id FROM catalog_states WHERE state = ?").get(rawState) as { card: string; user_id: string } | undefined) : undefined;
+    const card = started?.card ? json<CardRef | undefined>(started.card, undefined) : undefined;
+    const failTo = (code: string) => c.redirect(cardReturn(c, card, started?.user_id, code) ?? `/settings/apps?catalog_error=${code}`, 302);
     const row = consumeCatalogState(c, rawState);
     if (!row) {
-      return c.redirect("/settings/apps?catalog_error=state_invalid", 302);
+      return failTo("state_invalid");
     }
+    if (card && !cardUser(c, card, row.user_id)) return failTo("unauthorized");
     if (errParam || statusParam === "failed" || statusParam === "cancelled" || statusParam === "error") {
       const code = errParam === "access_denied" || statusParam === "cancelled" ? "cancelled" : "failed";
-      return c.redirect(`/settings/apps?catalog_error=${code}`, 302);
+      return failTo(code);
     }
     const caId = row.connected_account_id || (c.req.query("connectedAccountId") ?? c.req.query("connected_account_id") ?? "").trim();
     if (!caId) {
-      return c.redirect("/settings/apps?catalog_error=failed", 302);
+      return failTo("failed");
     }
 
     let ca: { id: string; status: string; accountLabel: string; toolkitSlug: string };
@@ -1208,10 +1261,10 @@ export function buildApi(app: App): Hono<Env> {
         ca = await app.composio.getConnectedAccount(caId);
       }
     } catch {
-      return c.redirect("/settings/apps?catalog_error=failed", 302);
+      return failTo("failed");
     }
     if (ca.status !== "ACTIVE") {
-      return c.redirect("/settings/apps?catalog_error=not_active", 302);
+      return failTo("not_active");
     }
 
     let tools: CatalogToolDef[] = [];
@@ -1246,10 +1299,21 @@ export function buildApi(app: App): Hono<Env> {
           lastError: "",
         };
         db.prepare("UPDATE connections SET config = ?, status = 'ok' WHERE id = ?").run(JSON.stringify(nextCfg), existing.id);
+        const by = card && cardUser(c, card, row.user_id);
+        if (card && by) {
+          app.setup.finishApp(card.id, by, existing.id, card.scope, false);
+          return c.redirect(app.setup.returnPath(card.id) ?? "/chats", 302);
+        }
         return c.redirect(`/settings/apps?catalog_connected=${encodeURIComponent(existing.id)}&reconnected=1`, 302);
       }
     }
 
+    // the calls above took time: is the card still open, and may this person still use it?
+    const cardBy = card ? cardUser(c, card, row.user_id) : undefined;
+    if (card && (!cardBy || !app.setup.isOpen(card.id))) {
+      await app.composio.deleteConnectedAccount(ca.id).catch(() => {}); // a second sign-in for the same card is not kept
+      return c.redirect(app.setup.returnPath(card.id) ?? "/chats", 302);
+    }
     const cid = id("conn_");
     const enabledTools = pickDefaultEnabledTools(tools);
     const cfg = {
@@ -1276,6 +1340,10 @@ export function buildApi(app: App): Hono<Env> {
       "ok",
       ts,
     );
+    if (card && cardBy) {
+      app.setup.finishApp(card.id, cardBy, cid, card.scope, true);
+      return c.redirect(app.setup.returnPath(card.id) ?? "/chats", 302);
+    }
     if (row.identity === "user") gateway.setGrants("connection", cid, [{ type: "workspace" }]);
     return c.redirect(`/settings/apps?catalog_connected=${encodeURIComponent(cid)}`, 302);
   });
@@ -1286,7 +1354,9 @@ export function buildApi(app: App): Hono<Env> {
     if (Number(c.req.header("content-length") ?? Infinity) > 256 * 1024) throw new HttpError(413, "too large");
     const raw = await c.req.text();
     if (!app.chatApps.verify(c.req.header("x-circlechat-timestamp") ?? "", c.req.header("x-circlechat-signature") ?? "", raw)) throw new HttpError(401, "Not allowed");
-    await app.chatApps.onEvent(json<unknown>(raw, null));
+    const ev = json<any>(raw, null);
+    if (ev?.app === "catalog") app.events.receiveCatalog(ev);
+    else await app.chatApps.onEvent(ev);
     return c.json({ ok: true });
   });
   // The browser comes back from Slack here. The ticket only works for the admin who started.
@@ -1301,6 +1371,8 @@ export function buildApi(app: App): Hono<Env> {
       return back("failed");
     }
   });
+
+  eventWebhookRoute(api, app, (status, message) => new HttpError(status, message));
 
   // everything below needs a session or personal API key
   api.use("/api/*", async (c, next) => {
@@ -1677,10 +1749,8 @@ export function buildApi(app: App): Hono<Env> {
     }
     return out;
   };
-  api.post("/api/agents", async (c) => {
-    const u = c.get("user");
-    requireRole(u, "builder");
-    const b = await c.req.json();
+  // also used by the "new agent" and "change agent" cards in a chat (setupRoutes.ts)
+  const createAgent = (u: { id: string }, b: any): Agent => {
     const f = validAgentFields(b, false);
     if (svc.agent(f.handle)) throw bad(`@${f.handle} is taken`);
     const aid = id("a_");
@@ -1709,14 +1779,15 @@ export function buildApi(app: App): Hono<Env> {
     );
     agentDirs(app.cfg.dataDir, aid);
     for (const cid of b.chats ?? []) if (svc.chat(cid)) svc.addMember(cid, "agent", aid);
-    return c.json({ agent: agentOut(svc.agent(aid)) });
-  });
-  api.patch("/api/agents/:id", async (c) => {
+    return svc.agent(aid)!;
+  };
+  api.post("/api/agents", async (c) => {
     const u = c.get("user");
     requireRole(u, "builder");
-    const a = svc.agent(c.req.param("id"));
-    if (!a) throw new HttpError(404, "no such agent");
-    const f = validAgentFields(await c.req.json(), true);
+    return c.json({ agent: agentOut(createAgent(u, await c.req.json())) });
+  });
+  const updateAgent = async (u: { id: string; name: string }, a: Agent, b: any): Promise<Agent> => {
+    const f = validAgentFields(b, true);
     if (f.handle && f.handle !== a.handle && svc.agent(f.handle)) throw bad(`@${f.handle} is taken`);
     if (f.instructions !== undefined && f.instructions !== a.instructions) {
       svc.saveInstructionVersion(a.id, a.instructions, u.id);
@@ -1740,7 +1811,14 @@ export function buildApi(app: App): Hono<Env> {
     }
     // engine, model or sandbox changes need a fresh process
     if (f.engine || f.model !== undefined || f.sandbox) await app.runtime.worker(a.id).stop();
-    return c.json({ agent: agentOut(svc.agent(a.id)) });
+    return svc.agent(a.id)!;
+  };
+  api.patch("/api/agents/:id", async (c) => {
+    const u = c.get("user");
+    requireRole(u, "builder");
+    const a = svc.agent(c.req.param("id"));
+    if (!a) throw new HttpError(404, "no such agent");
+    return c.json({ agent: agentOut(await updateAgent(u, a, await c.req.json())) });
   });
   api.get("/api/agents/:id/instructions/history", (c) => {
     requireRole(c.get("user"), "builder");
@@ -2060,6 +2138,7 @@ export function buildApi(app: App): Hono<Env> {
       },
       memories,
       skills: sk.skills,
+      librarySkills: exportLibrary(app.skills, a.id),
     };
     return new Response(JSON.stringify(payload, null, 2), {
       headers: {
@@ -2197,9 +2276,12 @@ export function buildApi(app: App): Hono<Env> {
       }
     }
 
+    const library = importLibrary(app.skills, b.librarySkills, aid, u.id);
+    warnings.push(...library.warnings);
+
     return c.json({
       agent: agentOut(svc.agent(aid)),
-      summary: { memories: memsAdded, skills: skillsWritten, skipped, warnings },
+      summary: { memories: memsAdded, skills: skillsWritten + library.added, skipped, warnings },
     });
   });
 
@@ -2210,6 +2292,17 @@ export function buildApi(app: App): Hono<Env> {
     if (chat.kind === "agents" || svc.isMember(cid, "user", u.id)) return chat;
     throw new HttpError(403, "You're not in that chat");
   };
+  setupRoutes(api, app, {
+    decider: (c, chatId) => {
+      const u = c.get("user") as User;
+      canSee(u, chatId);
+      requireRole(u, "builder");
+      return u;
+    },
+    createAgent,
+    updateAgent,
+    fail: (status, message) => new HttpError(status, message),
+  });
   const kickFirstTask = (uid: string) => {
     try {
       startFirstTask(db, svc, uid);
@@ -2503,6 +2596,8 @@ export function buildApi(app: App): Hono<Env> {
       meta.replyTo = replyMeta;
     }
     if (attachedFiles.length) meta.files = attachedFiles.map(toMessageFileMeta);
+    const skill = app.skills.slashMeta(body); // "/refund-replies …"
+    if (skill) meta.skill = skill;
     const m = svc.post({
       chatId: chat.id,
       authorType: "user",
@@ -2591,6 +2686,22 @@ export function buildApi(app: App): Hono<Env> {
     const b = await c.req.json();
     const decision = String(b.decision);
     if (!["allow_once", "allow_always", "deny"].includes(decision)) throw bad("decision must be allow_once, allow_always or deny");
+    if (ap.source === "gateway" && ap.detail?.skill && decision !== "deny") {
+      // a skill changes how every agent works: only a builder may save it, one by one
+      requireRole(u, "builder");
+      if (decision !== "allow_once") throw bad("a skill is saved one at a time");
+      const live = svc.approval(ap.id); // the body took a moment to arrive
+      if (live.state !== "pending") throw new HttpError(409, `already ${live.state}`);
+      if (live.expiresAt < now()) {
+        svc.decideApproval(ap.id, "expired", "", "system");
+        throw new HttpError(409, "This card is too old. Ask the agent again.");
+      }
+      try {
+        saveDraft(db, app.skills, live, b.skill, { type: "user", id: u.id, name: u.name });
+      } catch (e) {
+        throw e instanceof SkillError ? new HttpError(e.status, e.message) : e;
+      }
+    }
     const out = svc.decideApproval(ap.id, decision === "deny" ? "denied" : "approved", decision, u.id, String(b.reason ?? "").slice(0, 500));
     // reflect the answer on the approval card in chat
     const card = db.prepare("SELECT id FROM messages WHERE kind = 'approval' AND json_extract(meta, '$.approvalId') = ?").get(ap.id) as any;
@@ -2912,6 +3023,62 @@ export function buildApi(app: App): Hono<Env> {
   };
 
   // ---------------------------------------------------------------- Composio app catalog
+  // ---------------------------------------------------------------- web search
+  const searchCall = async <T>(run: () => T | Promise<T>): Promise<T> => {
+    try {
+      return await run();
+    } catch (e) {
+      throw bad((e as Error).message.replace(/^./, (x) => x.toUpperCase()));
+    }
+  };
+  api.get("/api/web-search", async (c) => {
+    requireRole(c.get("user"), "admin");
+    return c.json(await app.web.status());
+  });
+  api.patch("/api/web-search", async (c) => {
+    requireRole(c.get("user"), "admin");
+    const b = await c.req.json();
+    app.web.setEnabled({
+      ...(typeof b.enabled === "boolean" ? { enabled: b.enabled } : {}),
+      ...(typeof b.builtin === "boolean" ? { builtin: b.builtin } : {}),
+    });
+    return c.json(await app.web.status());
+  });
+  api.put("/api/web-search/providers/:id", async (c) => {
+    requireRole(c.get("user"), "admin");
+    const b = await c.req.json();
+    await searchCall(() =>
+      app.web.saveProvider({
+        id: c.req.param("id"),
+        ...(typeof b.url === "string" ? { url: b.url } : {}),
+        ...(typeof b.key === "string" ? { key: b.key } : {}),
+        ...(typeof b.header === "string" ? { header: b.header } : {}),
+      }),
+    );
+    return c.json(await app.web.status());
+  });
+  api.patch("/api/web-search/providers/:id", async (c) => {
+    requireRole(c.get("user"), "admin");
+    const b = await c.req.json();
+    await searchCall(() => {
+      if (typeof b.enabled === "boolean") app.web.toggleProvider(c.req.param("id"), b.enabled);
+      if (b.first === true) app.web.makeFirst(c.req.param("id"));
+    });
+    return c.json(await app.web.status());
+  });
+  api.delete("/api/web-search/providers/:id", async (c) => {
+    requireRole(c.get("user"), "admin");
+    app.web.removeProvider(c.req.param("id"));
+    return c.json(await app.web.status());
+  });
+  /** A real search, so an admin sees that it works. */
+  api.post("/api/web-search/try", async (c) => {
+    requireRole(c.get("user"), "admin");
+    const b = await c.req.json();
+    const out = await searchCall(() => app.web.search({ query: String(b.query ?? ""), limit: 5 }));
+    return c.json({ via: out.via, results: out.results, status: await app.web.status() });
+  });
+
   api.get("/api/catalog/status", async (c) => {
     const u = c.get("user");
     await app.composio.ensureMeta();
@@ -3089,6 +3256,7 @@ export function buildApi(app: App): Hono<Env> {
 
     // Case 2: OAuth / Connect Link flow
     if (detail.authMode === "oauth") {
+      const card = cardForConnect(u, b.card, (s) => s.slug === rawSlug && s.reconnectId === reconnectId);
       const state = createCatalogState(c, {
         slug: rawSlug,
         userId: u.id,
@@ -3096,6 +3264,7 @@ export function buildApi(app: App): Hono<Env> {
         composioUserId,
         reconnectId,
         alias,
+        card,
       });
       const callbackUrl = `${oauthOrigin(c)}/api/catalog/callback?state=${encodeURIComponent(state)}`;
       try {
@@ -3203,8 +3372,11 @@ export function buildApi(app: App): Hono<Env> {
       if (p?.clientId && p.hasSecret) configuredProviders.add(pid);
     }
     return c.json({
+      github: { connect: connectWay({ db, composio: app.composio }, builtinApp("github")!), catalogSlugs: BUILTIN_CATALOG_SLUGS.github },
       apps: APP_CATALOG.map((p) => ({
         id: p.id,
+        connect: connectWay({ db, composio: app.composio }, builtinApp(p.id)!),
+        catalogSlugs: BUILTIN_CATALOG_SLUGS[p.id] ?? [],
         name: p.name,
         category: p.category,
         blurb: p.blurb,
@@ -3244,11 +3416,12 @@ export function buildApi(app: App): Hono<Env> {
       if (!existing || json<any>(existing.config, {}).preset !== p.id) throw new HttpError(404, "connection not found");
     }
     const identity = b.identity === "user" ? "user" : "agent";
+    const card = cardForConnect(u, b.card, (s) => s.app.id === p.id && s.way === "builtin_oauth" && (!reconnectId || s.reconnectId === reconnectId));
     const { state, verifier, nonce } = createOAuthState(c, {
       provider: p.provider,
       purpose: "connect",
       withNonce: true,
-      meta: { app: p.id, userId: u.id, identity, reconnectId },
+      meta: { app: p.id, userId: u.id, identity, reconnectId, ...(card ? { card } : {}) },
     });
     const redirectUri = `${oauthOrigin(c)}/api/oauth/${p.provider}/callback`;
     const scopes = ["openid", "email", ...(p.scopes ?? [])];
@@ -3410,6 +3583,8 @@ export function buildApi(app: App): Hono<Env> {
     db.prepare("DELETE FROM grants WHERE resource_type = 'connection' AND resource_id = ?").run(r.id);
     db.prepare("DELETE FROM policies WHERE resource_type = 'connection' AND resource_id = ?").run(r.id);
     db.prepare("DELETE FROM connections WHERE id = ?").run(r.id);
+    app.events.connectionRemoved(r.id);
+    app.setup.connectionRemoved(r.id);
     return c.json({ ok: true });
   });
   api.patch("/api/connections/:id", async (c) => {
@@ -3656,6 +3831,7 @@ export function buildApi(app: App): Hono<Env> {
     watchUrl: undefined,
     watchConfig: undefined,
     watchState: undefined,
+    eventRemote: undefined,
     hasSecret: !!t.secret,
     url: `/hooks/${t.id}`,
     watch: watchSummary(t),
@@ -3680,7 +3856,7 @@ export function buildApi(app: App): Hono<Env> {
     return c.json({
       schedules: app.triggers
         .listByChat(cid)
-        .filter((t) => t.kind === "schedule")
+        .filter((t) => t.kind === "schedule" || t.event)
         .map(trgOut),
     });
   });
@@ -3699,6 +3875,7 @@ export function buildApi(app: App): Hono<Env> {
     if (b.untilTs !== undefined) patch.untilTs = b.untilTs === null || b.untilTs === "" ? 0 : Number(b.untilTs);
     if (b.runAt !== undefined) patch.runAt = b.runAt === null || b.runAt === "" ? 0 : Number(b.runAt);
     if (b.enabled !== undefined) patch.enabled = !!b.enabled;
+    if (b.quiet !== undefined) patch.quiet = !!b.quiet;
     try {
       return c.json({ schedule: trgOut(app.triggers.update(tid, patch)) });
     } catch (e) {
@@ -3713,6 +3890,13 @@ export function buildApi(app: App): Hono<Env> {
     canManageSchedule(u, cid, existing);
     app.triggers.remove(tid);
     return c.json({ ok: true });
+  });
+  eventRoutes(api, app, {
+    user: (c) => c.get("user"),
+    requireBuilder: (u) => requireRole(u, "builder"),
+    seesChat: (u, cid) => seesChat(u, cid),
+    trgOut,
+    fail: (status, message) => new HttpError(status, message),
   });
   api.get("/api/triggers", (c) => {
     const u = c.get("user");
@@ -3739,6 +3923,7 @@ export function buildApi(app: App): Hono<Env> {
         untilTs,
         runAt,
         filter: b.filter ?? {},
+        quiet: b.quiet === true,
         chatId,
         agentId: svc.agent(need(b.agentId, "agentId"))?.id ?? b.agentId,
         prompt: String(need(b.prompt, "prompt")).slice(0, 4000),
@@ -3772,6 +3957,7 @@ export function buildApi(app: App): Hono<Env> {
     if (b.agentId !== undefined) patch.agentId = svc.agent(String(b.agentId))?.id ?? String(b.agentId);
     if (b.prompt !== undefined) patch.prompt = String(need(b.prompt, "prompt")).slice(0, 4000);
     if (b.enabled !== undefined) patch.enabled = !!b.enabled;
+    if (b.quiet !== undefined) patch.quiet = !!b.quiet;
     if (b.watch !== undefined && b.watch !== null) patch.watch = b.watch;
     try {
       return c.json({ trigger: trgOut(app.triggers.update(existing.id, patch)) });
@@ -4565,6 +4751,17 @@ export function buildApi(app: App): Hono<Env> {
       tasks: svc.tasks().filter((t) => visible.has(t.chatId) && t.title.toLowerCase().includes(q.toLowerCase())),
     });
   });
+
+  skillRoutes(
+    api,
+    app,
+    (c) => {
+      const u = c.get("user") as User;
+      requireRole(u, "builder");
+      return u;
+    },
+    (status, message) => new HttpError(status, message),
+  );
 
   return api;
 }

@@ -1,0 +1,321 @@
+[
+ {
+  "name": "copywriting",
+  "title": "Copywriting",
+  "short": "Write or improve the text of a web page: headline, offer, call to action.",
+  "by": "Corey Haines",
+  "installs": "300K",
+  "license": "MIT",
+  "licenseFile": "licenses/coreyhaines31-marketingskills.txt",
+  "url": "https://github.com/coreyhaines31/marketingskills/tree/52e78c716af775e50b80f72025413872aa0b09b5/skills/copywriting",
+  "first": true,
+  "files": [
+   "references/ai-tells.md",
+   "references/copy-frameworks.md",
+   "references/natural-transitions.md"
+  ]
+ },
+ {
+  "name": "seo-audit",
+  "title": "SEO check",
+  "short": "Find out why a website does not rank, and what to fix first.",
+  "by": "Corey Haines",
+  "installs": "296K",
+  "license": "MIT",
+  "licenseFile": "licenses/coreyhaines31-marketingskills.txt",
+  "url": "https://github.com/coreyhaines31/marketingskills/tree/52e78c716af775e50b80f72025413872aa0b09b5/skills/seo-audit",
+  "first": true,
+  "files": [
+   "references/ai-writing-detection.md",
+   "references/international-seo.md",
+   "references/local-seo-pages-and-measurement.md",
+   "references/local-seo-profile-and-citations.md",
+   "references/local-seo.md",
+   "references/on-page-and-content.md",
+   "references/rankings-push.md",
+   "references/technical-seo.md",
+   "references/title-tags.md"
+  ]
+ },
+ {
+  "name": "content-strategy",
+  "title": "Content plan",
+  "short": "Decide what to write about, for whom, and in which order.",
+  "by": "Corey Haines",
+  "installs": "211K",
+  "license": "MIT",
+  "licenseFile": "licenses/coreyhaines31-marketingskills.txt",
+  "url": "https://github.com/coreyhaines31/marketingskills/tree/52e78c716af775e50b80f72025413872aa0b09b5/skills/content-strategy",
+  "files": [
+   "references/content-distribution.md",
+   "references/headless-cms.md"
+  ]
+ },
+ {
+  "name": "marketing-psychology",
+  "title": "Marketing psychology",
+  "short": "Use what is known about how people decide, in offers and pages.",
+  "by": "Corey Haines",
+  "installs": "209K",
+  "license": "MIT",
+  "licenseFile": "licenses/coreyhaines31-marketingskills.txt",
+  "url": "https://github.com/coreyhaines31/marketingskills/tree/52e78c716af775e50b80f72025413872aa0b09b5/skills/marketing-psychology",
+  "files": []
+ },
+ {
+  "name": "ai-seo",
+  "title": "Be found by AI search",
+  "short": "Get your company named in answers from ChatGPT, Claude and Google AI.",
+  "by": "Corey Haines",
+  "installs": "199K",
+  "license": "MIT",
+  "licenseFile": "licenses/coreyhaines31-marketingskills.txt",
+  "url": "https://github.com/coreyhaines31/marketingskills/tree/52e78c716af775e50b80f72025413872aa0b09b5/skills/ai-seo",
+  "files": [
+   "references/agent-defaults.md",
+   "references/agent-readiness.md",
+   "references/ai-attribution.md",
+   "references/answer-accuracy.md",
+   "references/citations-vs-recommendations.md",
+   "references/content-patterns.md",
+   "references/content-types.md",
+   "references/fact-consistency.md",
+   "references/format-volatility.md",
+   "references/how-ai-search-works.md",
+   "references/linkedin-ai-citations.md",
+   "references/multilingual-and-commerce.md",
+   "references/okf.md",
+   "references/platform-ranking-factors.md",
+   "references/positioning-and-consensus.md",
+   "references/prompt-portfolio.md",
+   "references/youtube-ai-citations.md"
+  ]
+ },
+ {
+  "name": "copy-editing",
+  "title": "Edit a text",
+  "short": "Make a text shorter, clearer and stronger, and keep its voice.",
+  "by": "Corey Haines",
+  "installs": "192K",
+  "license": "MIT",
+  "licenseFile": "licenses/coreyhaines31-marketingskills.txt",
+  "url": "https://github.com/coreyhaines31/marketingskills/tree/52e78c716af775e50b80f72025413872aa0b09b5/skills/copy-editing",
+  "files": [
+   "references/checklist.md",
+   "references/content-refresh.md",
+   "references/plain-english-alternatives.md"
+  ]
+ },
+ {
+  "name": "marketing-ideas",
+  "title": "Marketing ideas",
+  "short": "Get ideas to find customers that fit your size and budget.",
+  "by": "Corey Haines",
+  "installs": "183K",
+  "license": "MIT",
+  "licenseFile": "licenses/coreyhaines31-marketingskills.txt",
+  "url": "https://github.com/coreyhaines31/marketingskills/tree/52e78c716af775e50b80f72025413872aa0b09b5/skills/marketing-ideas",
+  "files": [
+   "references/guerrilla-marketing.md",
+   "references/ideas-by-category.md"
+  ]
+ },
+ {
+  "name": "cold-email",
+  "title": "Cold email",
+  "short": "Write first emails and follow-ups to companies that do not know you.",
+  "by": "Corey Haines",
+  "installs": "165K",
+  "license": "MIT",
+  "licenseFile": "licenses/coreyhaines31-marketingskills.txt",
+  "url": "https://github.com/coreyhaines31/marketingskills/tree/52e78c716af775e50b80f72025413872aa0b09b5/skills/cold-email",
+  "files": [
+   "references/benchmarks.md",
+   "references/deliverability.md",
+   "references/experiment-design.md",
+   "references/follow-up-sequences.md",
+   "references/frameworks.md",
+   "references/linkedin-outreach.md",
+   "references/multichannel-cadence.md",
+   "references/outbound-plays.md",
+   "references/personalization.md",
+   "references/readout-and-sample-size.md",
+   "references/reply-handling.md",
+   "references/sending-ops.md",
+   "references/subject-lines.md"
+  ]
+ },
+ {
+  "name": "sales-enablement",
+  "title": "Sales material",
+  "short": "Make one-pagers, pitch decks, answers to objections and demo scripts.",
+  "by": "Corey Haines",
+  "installs": "155K",
+  "license": "MIT",
+  "licenseFile": "licenses/coreyhaines31-marketingskills.txt",
+  "url": "https://github.com/coreyhaines31/marketingskills/tree/52e78c716af775e50b80f72025413872aa0b09b5/skills/sales-enablement",
+  "files": [
+   "references/cold-call-scripts.md",
+   "references/deck-frameworks.md",
+   "references/demo-scripts.md",
+   "references/objection-library.md",
+   "references/one-pager-templates.md",
+   "references/win-loss-analysis.md"
+  ]
+ },
+ {
+  "name": "customer-research",
+  "title": "Customer research",
+  "short": "Learn what customers want from interviews, reviews and support mail.",
+  "by": "Corey Haines",
+  "installs": "153K",
+  "license": "MIT",
+  "licenseFile": "licenses/coreyhaines31-marketingskills.txt",
+  "url": "https://github.com/coreyhaines31/marketingskills/tree/52e78c716af775e50b80f72025413872aa0b09b5/skills/customer-research",
+  "files": [
+   "references/interviews-and-surveys.md",
+   "references/source-guides.md"
+  ]
+ },
+ {
+  "name": "competitor-profiling",
+  "title": "Competitor profile",
+  "short": "Study a competitor from its website: offer, prices, strong and weak points.",
+  "by": "Corey Haines",
+  "installs": "131K",
+  "license": "MIT",
+  "licenseFile": "licenses/coreyhaines31-marketingskills.txt",
+  "url": "https://github.com/coreyhaines31/marketingskills/tree/52e78c716af775e50b80f72025413872aa0b09b5/skills/competitor-profiling",
+  "files": [
+   "references/templates.md",
+   "references/tool-reference.md"
+  ]
+ },
+ {
+  "name": "social",
+  "title": "Social media posts",
+  "short": "Plan and write posts for LinkedIn, X, Instagram and others.",
+  "by": "Corey Haines",
+  "installs": "131K",
+  "license": "MIT",
+  "licenseFile": "licenses/coreyhaines31-marketingskills.txt",
+  "url": "https://github.com/coreyhaines31/marketingskills/tree/52e78c716af775e50b80f72025413872aa0b09b5/skills/social",
+  "files": [
+   "references/carousel-frameworks.md",
+   "references/chinese-platforms.md",
+   "references/listening-sources-template.md",
+   "references/listening.md",
+   "references/platform-limits.md",
+   "references/platforms.md",
+   "references/post-templates.md",
+   "references/reverse-engineering.md",
+   "references/ship-post.md",
+   "references/short-form-video.md",
+   "references/x-algorithm.md"
+  ]
+ },
+ {
+  "name": "pricing",
+  "title": "Pricing",
+  "short": "Choose prices and plans, and plan a price change.",
+  "by": "Corey Haines",
+  "installs": "120K",
+  "license": "MIT",
+  "licenseFile": "licenses/coreyhaines31-marketingskills.txt",
+  "url": "https://github.com/coreyhaines31/marketingskills/tree/52e78c716af775e50b80f72025413872aa0b09b5/skills/pricing",
+  "files": [
+   "references/pricing-models.md",
+   "references/pricing-page-teardown.md",
+   "references/research-methods.md",
+   "references/tier-structure.md"
+  ]
+ },
+ {
+  "name": "emails",
+  "title": "Email series",
+  "short": "Write a welcome, trial or win-back series of emails.",
+  "by": "Corey Haines",
+  "installs": "114K",
+  "license": "MIT",
+  "licenseFile": "licenses/coreyhaines31-marketingskills.txt",
+  "url": "https://github.com/coreyhaines31/marketingskills/tree/52e78c716af775e50b80f72025413872aa0b09b5/skills/emails",
+  "files": [
+   "references/copy-guidelines.md",
+   "references/email-types.md",
+   "references/price-change-sequence.md",
+   "references/sequence-templates.md"
+  ]
+ },
+ {
+  "name": "grilling",
+  "title": "Test my plan",
+  "short": "Get hard questions about a plan or a decision before you start.",
+  "by": "Matt Pocock",
+  "installs": "1.3M",
+  "license": "MIT",
+  "licenseFile": "licenses/mattpocock-skills.txt",
+  "url": "https://github.com/mattpocock/skills/tree/688f28b1fffc493a91d0d92f4a41ec1a8a853194/skills/productivity/grilling",
+  "files": []
+ },
+ {
+  "name": "to-questionnaire",
+  "title": "Make a questionnaire",
+  "short": "Turn an open decision into questions that another person can answer.",
+  "by": "Matt Pocock",
+  "installs": "705K",
+  "license": "MIT",
+  "licenseFile": "licenses/mattpocock-skills.txt",
+  "url": "https://github.com/mattpocock/skills/tree/688f28b1fffc493a91d0d92f4a41ec1a8a853194/skills/productivity/to-questionnaire",
+  "files": []
+ },
+ {
+  "name": "internal-comms",
+  "title": "Team updates",
+  "short": "Write status updates, newsletters and answers to common questions for your team.",
+  "by": "Anthropic",
+  "installs": "98K",
+  "license": "Apache-2.0",
+  "licenseFile": "licenses/anthropics-skills.txt",
+  "url": "https://github.com/anthropics/skills/tree/719bc4d770751e89b8937629f83a2f87bcdef070/skills/internal-comms",
+  "files": [
+   "examples/3p-updates.md",
+   "examples/company-newsletter.md",
+   "examples/faq-answers.md",
+   "examples/general-comms.md"
+  ]
+ },
+ {
+  "name": "draft-response",
+  "title": "Reply to a customer",
+  "short": "Answer a question, a complaint or a billing problem in the right tone.",
+  "by": "Anthropic",
+  "installs": "3.2K",
+  "license": "Apache-2.0",
+  "licenseFile": "licenses/anthropics-knowledge-work-plugins.txt",
+  "url": "https://github.com/anthropics/knowledge-work-plugins/tree/cda82fc853026cda5cfac488ea6d931cf5c89859/customer-support/skills/draft-response",
+  "first": true,
+  "files": []
+ },
+ {
+  "name": "ticket-triage",
+  "title": "Sort support requests",
+  "short": "Give each request a type and a priority, and find duplicates.",
+  "by": "Anthropic",
+  "installs": "3.4K",
+  "license": "Apache-2.0",
+  "licenseFile": "licenses/anthropics-knowledge-work-plugins.txt",
+  "url": "https://github.com/anthropics/knowledge-work-plugins/tree/cda82fc853026cda5cfac488ea6d931cf5c89859/customer-support/skills/ticket-triage",
+  "files": []
+ },
+ {
+  "name": "status-report",
+  "title": "Status report",
+  "short": "Write a weekly or monthly report with numbers, risks and next steps.",
+  "by": "Anthropic",
+  "installs": "3.6K",
+  "license": "Apache-2.0",
+  "licenseFile": "licenses/anthropics-knowledge-work-plugins.txt",
+  "url": "https://github.com/anthropics/knowledge-work-plugins/tree/cda82fc853026cda5cfac488ea6d931cf5c89859/operations/skills/status-report",
+  "files": []
+ }
+]

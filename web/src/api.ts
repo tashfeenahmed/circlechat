@@ -169,6 +169,12 @@ export interface PushDevice {
   lastOkAt: number | null;
 }
 export type AgentState = "stopped" | "starting" | "idle" | "working" | "waiting_approval" | "crashed" | "sleeping" | "budget";
+/** What an agent does on the web right now. */
+export interface Doing {
+  kind: "search" | "read" | "write";
+  text: string;
+  site?: string;
+}
 export interface AgentStatus {
   state: AgentState;
   detail: string;
@@ -393,7 +399,16 @@ export interface Member {
   type: "user" | "agent";
   id: string;
 }
-export type MsgKind = "text" | "plan" | "approval" | "handoff" | "memory" | "system" | "error" | "trigger" | "schedule" | "page" | "email" | "email_sent" | "browser_help" | "auto_action";
+export type MsgKind = "text" | "plan" | "approval" | "handoff" | "memory" | "system" | "error" | "trigger" | "schedule" | "page" | "email" | "email_sent" | "browser_help" | "auto_action" | "connect" | "agent_setup";
+/** The best way to connect an app here, worked out by the server (server/src/connectWay.ts). */
+export interface ConnectWay {
+  way: "builtin_oauth" | "catalog" | "catalog_key" | "token" | "needs_admin";
+  slug?: string;
+  tokenToo?: boolean;
+  text?: string;
+  setupProvider?: "google" | "microsoft";
+  retry?: boolean;
+}
 export interface MessageFile {
   id: string;
   name: string;
@@ -539,6 +554,7 @@ export interface ActivityEntry {
   status?: string;
   toolCallId?: string;
   toolKind?: string;
+  skill?: { id: string; title: string };
 }
 export interface Delivery {
   id: string;
@@ -568,6 +584,14 @@ export interface WatchSummary {
   lastError: string;
   hasBaseline: boolean;
 }
+/** Something in a connected app that starts an agent. */
+export interface AppEvent {
+  appName: string;
+  slug: string;
+  source: "catalog" | "gmail" | "outlook";
+  label: string;
+  settings: Record<string, unknown>;
+}
 export interface Schedule {
   id: string;
   kind: "webhook" | "schedule";
@@ -586,6 +610,7 @@ export interface Schedule {
   createdById: string;
   requestedBy: string;
   watch?: WatchSummary | null;
+  event?: AppEvent | null;
   scheduleText: string;
   nextRunAt: number | null;
 }
@@ -756,7 +781,7 @@ export type BusEvent =
   | { type: "browser_status"; agentId: string; chatId?: string; status: BrowserStatus }
   | { type: "browser_action"; agentId: string; chatId?: string; action: BrowserActionEvent }
   | { type: "browser_image"; image: BrowserImageStatus }
-  | { type: "typing"; chatId: string; agentId: string; on: boolean }
+  | { type: "typing"; chatId: string; agentId: string; on: boolean; doing?: Doing }
   | { type: "approval"; approval: Approval }
   | { type: "task"; chatId: string; task: Task }
   | { type: "task_comment"; chatId: string; taskId: string; comment?: TaskComment; commentId?: string; deleted?: boolean }
@@ -769,4 +794,5 @@ export type BusEvent =
   | { type: "page_comment"; chatId: string; scope: PageScope; pageId: string; comment?: PageComment; commentId?: string; deleted?: boolean }
   | { type: "telegram_link"; chatId: string; botId: string; code?: string; link?: TelegramLink; removedBridgeId?: string }
   | { type: "chat_app"; app: "slack" | "teams" }
+  | { type: "skill"; skillId: string; deleted?: boolean }
   | { type: "mailbox"; chatId: string; agentId: string; mailbox: Mailbox | null };

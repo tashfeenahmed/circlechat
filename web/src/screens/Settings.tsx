@@ -23,6 +23,7 @@ import {
 } from "../ui/voice.ts";
 import { Apps, ChatApps, McpServers, ToolLog, Triggers } from "./Integrations.tsx";
 import { Logins } from "./Logins.tsx";
+import { SearchSettings } from "./SearchSettings.tsx";
 
 export function SettingsScreen({ section, id }: { section: string; id?: string }) {
   const { go, hosted, isAdmin } = useStore();
@@ -60,6 +61,7 @@ export function SettingsScreen({ section, id }: { section: string; id?: string }
           <div className="label" style={{ padding: "18px 24px 6px" }}>Integrations</div>
           {it("chat-apps", "chat", "Chat apps", "Slack, Teams and Telegram")}
           {it("apps", "plug", "Apps", "Slack, Notion, GitHub and more")}
+          {isAdmin && it("search", "search", "Web search", "Search tools for agents")}
           {it("logins", "lock", "Website logins", "Passwords and 2FA for agents")}
           {it("mcp", "server", "MCP servers", "Bring any MCP tool")}
           {it("triggers", "zap", "Triggers", "Webhooks, schedules and watches")}
@@ -80,6 +82,7 @@ export function SettingsScreen({ section, id }: { section: string; id?: string }
         {activeSection === "models" && <Models />}
         {activeSection === "chat-apps" && <ChatApps />}
         {activeSection === "apps" && <Apps />}
+        {activeSection === "search" && isAdmin && <SearchSettings />}
         {activeSection === "logins" && <Logins />}
         {activeSection === "mcp" && <McpServers id={id} />}
         {activeSection === "triggers" && <Triggers id={id} />}

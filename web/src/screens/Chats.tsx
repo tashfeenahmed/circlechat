@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Chat list, conversation, composer with @mentions, group info drawer, new chat.
+import { EventLogo, eventSettingsText } from "./Events.tsx";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ClipboardEvent as RCE, type CSSProperties, type DragEvent as RDE, type KeyboardEvent as RKE, type MutableRefObject, type ReactNode, type TouchEvent as RTE } from "react";
-import { api, loadTemplates, uploadChatFile, type Agent, type AgentTemplate, type Approval, type Chat, type Member, type Message, type MessageFile, type ReactionSummary, type Schedule, type Task } from "../api.ts";
+import { api, loadTemplates, uploadChatFile, type Agent, type AgentTemplate, type AppEvent, type Approval, type Chat, type Doing, type Member, type Message, type MessageFile, type ReactionSummary, type Schedule, type Task } from "../api.ts";
 import { clampDraft, MAX_DRAFT_LEN } from "../drafts.ts";
 import { isOwnWords, pickInitialChat, startersToShow, type StarterTask } from "../starters.ts";
 import { useBus, useStore, isPhone, usePhone } from "../store.tsx";
@@ -10,6 +11,7 @@ import { Markdown, extractLocalMdImages } from "../ui/Markdown.tsx";
 import { VoiceModeSheet } from "../ui/VoiceModeSheet.tsx";
 import { WaveformCanvas } from "../ui/Waveform.tsx";
 import { BrowserPanel, BrowserThumbnailCard } from "./Browser.tsx";
+import { AgentSetupCard, ConnectCard } from "./SetupCards.tsx";
 import {
   THUMB_IDLE_HIDE_MS,
   chatUrlWithBrowser,
@@ -59,6 +61,8 @@ import {
   WorkingMark,
   withMentions,
 } from "../ui/ui.tsx";
+import { WebSteps, WebUsed } from "../ui/webSteps.tsx";
+import { SkillCard, SkillLabel, UsedSkills, useSkillPicker, withoutCommand } from "../ui/skillParts.tsx";
 
 // ================================================================ list column
 type ChatFilter = "all" | "groups" | "agents" | "people" | "outside";
@@ -538,7 +542,7 @@ function Conversation({ chatId, info, msgId, browserAgentId }: { chatId: string;
   const [starterBusy, setStarterBusy] = useState(false);
   const [more, setMore] = useState(false);
   const [approvals, setApprovals] = useState<Record<string, Approval>>({});
-  const [typing, setTyping] = useState<Set<string>>(new Set());
+  const [typing, setTyping] = useState<Map<string, Doing[]>>(new Map());
   const [err, setErr] = useState("");
   const [replyTo, setReplyTo] = useState<ReplyTarget | null>(null);
   const [flashId, setFlashId] = useState("");
@@ -839,7 +843,7 @@ function Conversation({ chatId, info, msgId, browserAgentId }: { chatId: string;
       setMsgs((l) => (l.some((x) => x.id === e.message.id) ? l : [...l, e.message]));
       if (e.message.authorType === "agent") {
         setTyping((t) => {
-          const n = new Set(t);
+          const n = new Map(t);
           n.delete(e.message.authorId);
           return n;
         });
@@ -865,8 +869,8 @@ function Conversation({ chatId, info, msgId, browserAgentId }: { chatId: string;
       );
     if (e.type === "typing" && e.chatId === chatId)
       setTyping((t) => {
-        const n = new Set(t);
-        if (e.on) n.add(e.agentId);
+        const n = new Map(t);
+        if (e.on) n.set(e.agentId, e.doing ? [...(t.get(e.agentId) ?? []), e.doing] : []);
         else n.delete(e.agentId);
         return n;
       });
@@ -1235,17 +1239,21 @@ function Conversation({ chatId, info, msgId, browserAgentId }: { chatId: string;
               }
               return null;
             })()}
-            {[...typing].map((id) => {
+            {[...typing].map(([id, steps]) => {
               const a = agent(id);
               return (
                 <div key={id} className="m gap" style={tintVars(a)}>
                   <AgentAv a={a} size={40} dot={false} />
                   <div className="stackm">
-                    <div className="typing-b" aria-label={`${a?.name ?? "Agent"} is typing`}>
-                      <i />
-                      <i />
-                      <i />
-                    </div>
+                    {steps.length ? (
+                      <WebSteps steps={steps} />
+                    ) : (
+                      <div className="typing-b" aria-label={`${a?.name ?? "Agent"} is typing`}>
+                        <i />
+                        <i />
+                        <i />
+                      </div>
+                    )}
                   </div>
                 </div>
               );
@@ -1703,12 +1711,15 @@ function Bubble({
   const hasBody = !!m.body.trim();
   let content: ReactNode;
   if (m.kind === "plan") content = <PlanCard m={m} />;
+  else if (m.kind === "approval" && ap?.detail?.skill) content = <SkillCard ap={ap} />;
   else if (m.kind === "approval") content = <ApprovalCard m={m} ap={ap} />;
   else if (m.kind === "schedule") content = <ScheduleCard m={m} dm={dm} />;
   else if (m.kind === "page") content = <PageCard m={m} />;
   else if (m.kind === "email") content = <EmailCard m={m} onOpenLightbox={onOpenLightbox} />;
   else if (m.kind === "email_sent") content = <EmailSentCard m={m} />;
   else if (m.kind === "browser_help") content = <BrowserHelpCard m={m} onOpenBrowser={onOpenBrowser} />;
+  else if (m.kind === "connect") content = <ConnectCard m={m} />;
+  else if (m.kind === "agent_setup") content = <AgentSetupCard m={m} />;
   else
     content = (
       <div className="bub-wrap" onTouchStart={startPress} onTouchEnd={endPress} onTouchMove={endPress} onTouchCancel={endPress}>
@@ -1720,7 +1731,8 @@ function Bubble({
                 <span className="rq-text">{rt.excerpt}</span>
               </button>
             )}
-            {hasBody && (renderMd ? <Markdown text={m.body} onOpenImage={openMdImage} /> : withMentions(m.body))}
+            {hasBody && !a && m.meta?.skill && <SkillLabel skill={m.meta.skill} />}
+            {hasBody && !a && m.meta?.skill ? withMentions(withoutCommand(m.body)) : hasBody && (renderMd ? <Markdown text={m.body} onOpenImage={openMdImage} /> : withMentions(m.body))}
             {images.length > 0 && (
               <div className={"att-imgs" + (images.length === 1 ? " single" : " grid") + (hasBody || rt ? " after" : "")}>
                 {images.map((f, idx) => (
@@ -1942,6 +1954,8 @@ function Bubble({
           </span>
         )}
         {content}
+        {a && m.meta?.web && <WebUsed web={m.meta.web} />}
+        {a && Array.isArray(m.meta?.skills) && <UsedSkills skills={m.meta.skills} />}
         {reactions.length > 0 && (
           <div className="rx-row">
             {reactions.map((r) => (
@@ -2005,7 +2019,7 @@ function CentredNote({ m }: { m: Message }) {
   if (m.kind === "trigger")
     return (
       <div className="pill-c note">
-        <Icon n={m.meta?.watch ? "globe" : "zap"} size="sm" className="ic-sm" />
+        {m.meta?.event ? <EventLogo slug={m.meta.event} source={m.meta.source} size={18} /> : <Icon n={m.meta?.watch ? "globe" : "zap"} size="sm" className="ic-sm" />}
         {m.meta.replay ? "Replayed: " : ""}
         {m.body}
       </div>
@@ -2279,6 +2293,7 @@ function ScheduleCard({ m, dm }: { m: Message; dm: boolean }) {
   const nextRunAt = meta.nextRunAt ? Number(meta.nextRunAt) : null;
   const requestedBy = String(meta.requestedBy ?? "");
   const watch = meta.watch as { url?: string; host?: string; every?: WatchInterval; lastCheckedAt?: number; lastChangedAt?: number; lastError?: string } | null | undefined;
+  const event = meta.event as AppEvent | null | undefined;
   const canManage = !deleted && !!triggerId && (isBuilder || (!!requestedBy && requestedBy === me.id));
   const st = scheduleStatus({ enabled, pausedReason, deleted });
   const canResume = !enabled && !deleted && pausedReason !== "ended";
@@ -2298,7 +2313,7 @@ function ScheduleCard({ m, dm }: { m: Message; dm: boolean }) {
     setBusy(true);
     try {
       await api.del(`/api/chats/${m.chatId}/schedules/${triggerId}`);
-      toast(watch ? "Watch deleted" : "Schedule deleted");
+      toast(watch ? "Watch deleted" : event ? "Event deleted" : "Schedule deleted");
     } catch (e) {
       fail(e);
     } finally {
@@ -2309,7 +2324,11 @@ function ScheduleCard({ m, dm }: { m: Message; dm: boolean }) {
   return (
     <div className={"card sched-card" + (deleted ? " dim" : "")}>
       <div className="card-h sched-head">
-        <Icon n={watch ? "globe" : runAt > 0 ? "clock" : "calendar"} size="sm" style={{ color: "var(--ink-2)" }} />
+        {event ? (
+          <EventLogo slug={event.slug} source={event.source} size={26} label={event.appName} />
+        ) : (
+          <Icon n={watch ? "globe" : runAt > 0 ? "clock" : "calendar"} size="sm" style={{ color: "var(--ink-2)" }} />
+        )}
         <span className="grow ellip">{meta.name || m.body || (watch ? "Page watch" : "Schedule")}</span>
         {!dm && ownerAgent && (
           <span className="sched-agent">
@@ -2333,6 +2352,7 @@ function ScheduleCard({ m, dm }: { m: Message; dm: boolean }) {
         ) : (
           <div className="sched-meta">
             <div>{meta.scheduleText || meta.schedule || "Schedule"}</div>
+            {event && eventSettingsText(event) && <div className="small muted" style={{ overflowWrap: "anywhere" }}>{eventSettingsText(event)}</div>}
             {enabled && !runAt && nextRunAt && <div className="small muted">Next run: {formatInZone(nextRunAt, tz)}</div>}
             {!runAt && untilTs > 0 && pausedReason !== "ended" && <div className="small muted">Ends {formatDateInZone(untilTs, tz)}</div>}
           </div>
@@ -3163,7 +3183,10 @@ function Composer({
 
   const matches = useMemo(() => (mention ? filterMentionAgents(agents, mention.q, chat.kind === "group") : []), [mention, agents, chat.kind]);
 
+  const slash = useSkillPicker({ agents, text, setText: updateText, ta });
+
   const detect = (value: string, caret: number) => {
+    slash.detect(value, caret);
     const m = detectMentionQuery(value, caret);
     setMention(m);
     if (m) setSel(0);
@@ -3256,6 +3279,15 @@ function Composer({
         insertMentionAtCursor();
       },
     },
+    {
+      id: "skill",
+      icon: "book",
+      label: "Use a skill",
+      onSelect: () => {
+        setPlusOpen(false);
+        slash.open();
+      },
+    },
   ];
 
   const uploading = attachments.some((a) => a.status === "uploading");
@@ -3275,6 +3307,7 @@ function Composer({
       clearDraft(chat.id);
       setText("");
       setMention(null);
+      slash.close();
       setTypingDraftChatId("");
       for (const a of attachmentsRef.current) if (a.previewUrl) URL.revokeObjectURL(a.previewUrl);
       setAttachments([]);
@@ -3287,6 +3320,7 @@ function Composer({
     }
   };
   const onKey = (e: RKE<HTMLTextAreaElement>) => {
+    if (slash.onKey(e)) return;
     if (mention && (matches.length > 0 || e.key === "Escape")) {
       if (e.key === "ArrowDown") {
         e.preventDefault();
@@ -3326,6 +3360,7 @@ function Composer({
 
   return (
     <div style={{ position: "relative" }}>
+      {slash.popover}
       {mention && (
         <MentionPopover
           agents={agents}
@@ -3542,6 +3577,7 @@ function Composer({
               maxLength={MAX_DRAFT_LEN}
               placeholder={placeholder}
               aria-label="Message"
+              {...slash.aria}
               onChange={(e) => {
                 selRef.current = { start: e.target.selectionStart, end: e.target.selectionEnd };
                 updateText(e.target.value);
@@ -3560,6 +3596,7 @@ function Composer({
                 recordSelection();
                 setTypingDraftChatId("");
                 setTimeout(() => setMention(null), 150);
+                slash.close();
               }}
             />
             {canDictate && (
@@ -3624,7 +3661,7 @@ function GroupInfo({ chat, onClose }: { chat: Chat; onClose: () => void }) {
   const deleteSchedule = async (s: Schedule) => {
     try {
       await api.del(`/api/chats/${chat.id}/schedules/${s.id}`);
-      toast("Schedule deleted");
+      toast(s.event ? "Event deleted" : "Schedule deleted");
       loadSchedules();
     } catch (e) {
       fail(e);
@@ -3744,9 +3781,9 @@ function GroupInfo({ chat, onClose }: { chat: Chat; onClose: () => void }) {
             </div>
           )}
         </div>
-        <div className="sect">Schedules</div>
+        <div className="sect">Schedules and events</div>
         <div className="sched-panel-list">
-          {schedules.length === 0 && <div className="sched-panel-empty small muted">No schedules in this chat.</div>}
+          {schedules.length === 0 && <div className="sched-panel-empty small muted">No schedules or events in this chat.</div>}
           {schedules.map((s) => {
             const st = scheduleStatus(s);
             const canManage = isBuilder || (!!s.requestedBy && s.requestedBy === me.id);

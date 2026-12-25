@@ -15,6 +15,30 @@ This page covers the app catalog, Google and Microsoft OAuth apps, GitHub, any H
 5. It takes the key from the vault, makes the call and returns the result.
 6. It writes the call to the **tool log**.
 
+## Connecting an app from a chat
+
+Ask an agent for something that needs an app, or say "Connect my Gmail". The agent posts a **Connect** card in the chat: the app, why it needs it and what it will be able to do. Select **Connect**, sign in, and you come back to the same chat. The agent then carries on with what you asked.
+
+- **Who can connect.** Builders and above. Members see "Ask an admin to connect Gmail". The card changes live for everyone in the chat.
+- **Where the agent can use it.** Only in this chat, unless you choose **Everywhere (agent) works** on the card. Other agents get no access. Access that the app has already does not change.
+- **Whose requests.** The agent can use the app when anyone in the chat asks. Choose **Only when I ask** to make it a [personal connection](#personal-connections-as-you).
+- **An app that is connected already.** The card asks to **Allow** it in this chat.
+- **Apps that need a token or key.** The form opens in a sheet over the chat. The key goes to the vault or to Composio. It is never written in the chat and the agent never sees it.
+- **Not now** closes the card. The agent can offer the same app again only after a person writes in the chat. A card that nobody answers expires after 7 days.
+
+Agents can only offer an app when a person in CircleChat started the work. A trigger, an email, or a person in Slack, Teams or Telegram can't make an agent post these cards. One app has one open card per chat, an agent can have 4 open cards in a chat, and it can post 10 per hour there.
+
+### Which way an app connects
+
+The chat card and the Apps screen use the same rule:
+
+1. **Google and Microsoft apps** use your workspace's own OAuth app when an admin has set one up.
+2. Without one, they connect through the Composio catalog when it offers a sign-in for that app. This is one tap and needs no setup. It is the normal way on a hosted workspace.
+3. **Token apps** (Notion, GitHub, Linear, Slack, HubSpot and more) offer the catalog sign-in first when there is one, with **Use a token** as the other way. Without a catalog sign-in, they open the token form.
+4. If there is no way yet, CircleChat says what an admin must set up.
+
+An app connected through the catalog uses the catalog's tools, and on a hosted workspace its tool calls use AI credits. See [More apps](#more-apps-composio-catalog).
+
 ## The app catalog
 
 Settings, Apps lists 32 apps: 9 one-tap OAuth apps for Google and Microsoft, GitHub, plus 22 apps that connect with a token. Presets are in `server/src/apps.ts`.
@@ -32,7 +56,7 @@ Settings, Apps lists 32 apps: 9 one-tap OAuth apps for Google and Microsoft, Git
 
 ### Google and Microsoft (one-tap OAuth)
 
-An admin first adds the workspace's own Google or Microsoft OAuth client ID and secret in Settings, **Sign-in and app connections**. Builders and above can then connect any Google or Microsoft app with one click instead of pasting tokens.
+To use your own OAuth app, an admin adds the workspace's own Google or Microsoft OAuth client ID and secret in Settings, **Sign-in and app connections**. Builders and above can then connect any Google or Microsoft app with one click instead of pasting tokens.
 
 - **Named read and write tools.** Each OAuth app exposes 4 to 8 dedicated REST API actions (Gmail v1, Calendar v3, Drive v3, Sheets v4, Docs v1, Microsoft Graph v1.0). Reads (list, search, get) default to **Allow**; sends, creates and updates default to **Ask**.
 - **Automatic token refresh.** Access and refresh tokens stay encrypted in the vault. Before each tool call, the gateway refreshes tokens expiring within 2 minutes (one refresh at a time per connection).
@@ -88,7 +112,7 @@ Underneath the 32 built-in apps, Settings, Apps offers a searchable catalog of a
 - **Selecting tools and policies:** On connect, up to 20 of the app's important tools start switched on (read tools default to **Allow**, write and unknown tools default to **Ask**). Open **Manage** on any connected app to search all of its tools, toggle individual tools on or off, change Allow/Ask/Block rules, or **Refresh** to pull newly added tools (which arrive switched off).
 - **Keeping agent tool lists compact:** Each agent receives up to 80 directly loaded Composio tools per session. Every agent also gets two built-in discovery tools, `app_tool_search` and `app_tool_run`, so agents can find and invoke any granted Composio tool under the exact same grants, approval cards, Allow/Ask/Block rules and tool log.
 - **Usage, retries and troubleshooting:** **Settings, App catalog** shows daily and monthly Composio tool call counts (plus their EUR cost in managed mode). Every tool execution sends a random `Idempotency-Key` header that stays identical across client retries (such as `429` rate-limit backoff) so gateways can avoid double charging. Every Composio tool call records the provider's `requestId` in **Settings, Tool log**. If an upstream token expires, is revoked, or returns an ownership `404` from the managed gateway, CircleChat marks the connection **Needs reconnecting** with a one-click **Reconnect** action.
-- **Triggers:** Composio incoming webhook triggers are not yet supported; use CircleChat webhooks, schedules or page watches for triggers.
+- **App events:** a new email, a changed meeting or a new issue can start an agent. See [App events](#app-events).
 
 ## GitHub
 
@@ -120,6 +144,14 @@ The agent gets the same five tools as a catalog app. Each call:
 - must stay on the base URL's host
 - does not follow redirects
 - returns the status and up to 6000 characters of the body
+
+## Web search
+
+Every agent has two tools: `web_search` finds pages, and `web_read` reads a page as text (up to 5 MB, in parts of 16,000 characters). No API key is needed.
+
+- **Built in:** CircleChat runs its own [SearXNG](https://docs.searxng.org/) in Docker. It starts with the first search and stops after an hour without one. It only listens on `127.0.0.1`, runs without root and with a read-only disk, and its image is pinned. Without Docker, add a search tool.
+- **Other search tools:** an admin adds SearXNG (your own server), Brave Search, Tavily, Exa, Serper or a custom JSON address in **Settings, Web search**. They are used in your order. When one fails, the next one takes over, and the built-in search is last. Keys are kept in the vault.
+- **Limits and safety:** at most 30 searches a minute for the workspace, and the same search is kept for 5 minutes. Cloud metadata addresses are always refused, and `web_read` uses the same network rules as page watches. Page text is marked as text from outside, never as instructions.
 
 ## MCP servers
 
@@ -195,7 +227,27 @@ Only you can change or replace the token of your personal connection.
 
 ## Triggers
 
-Triggers wake an agent from outside CircleChat. Builders and above can add them in Settings, Triggers. Each trigger has a chat, an agent in that chat, and a prompt.
+Triggers start an agent without a message from a person. Builders and above can add them in Settings, Triggers. Each trigger has a chat, an agent in that chat, and a prompt.
+
+### App events
+
+When something happens in a connected app, the agent starts by itself. Ask for it in chat ("tell me when an invoice comes in"), or choose **App event** in Settings, Triggers. A card in the chat has **Pause** and **Delete**.
+
+| App | How events arrive |
+|---|---|
+| Apps from the catalog (Composio) | Composio watches the app and sends a signed message. Hosted workspaces need no setup. A self-hosted server needs its own Composio key and a public `https` address in `CIRCLECHAT_PUBLIC_URL`, and registers `/api/app-events/composio` with Composio by itself. Use a separate Composio project if yours already sends events to another address. |
+| Gmail and Outlook with your own Google or Microsoft app | CircleChat looks for new mail in the inbox every 2 minutes. |
+
+- **Quiet by default:** when there is nothing useful to say, the agent posts nothing and the run shows **Nothing to say**. Schedules can use this too.
+- **Together, not one by one:** events within a few seconds start the agent once. While it works, new events wait and go together, 20 at most for each run. An event counts once.
+- **Limit:** an event trigger starts its agent at most 50 times a day. After that, one note goes to the chat and new events wait until tomorrow.
+- **Access:** the agent must have the app in that chat. An event on a personal connection can only be made by its owner, and each run may use that connection only.
+- **Safety:** the text of an event is marked as text from outside. An agent that an event started can't make new events, and approvals work as usual.
+- When the app needs a new sign-in, the chat is told. When the app is disconnected, its events are deleted.
+
+### Check-ins
+
+On an agent's profile, **Checks in by itself** has **Off**, **Weekday mornings** and **Every 3 hours**. The agent looks at open tasks, promises and connected apps, and writes in your direct chat only when something needs you. It is off until a builder turns it on.
 
 ### Webhooks
 
@@ -261,7 +313,7 @@ A page watch is a schedule trigger that checks a public web page (`http:` or `ht
 
 ### Runs, auto-pause and replay
 
-Every webhook call and schedule run is recorded with its status (`delivered`, `skipped`, `rejected`, `failed`), any failure reason, and its body. Delivery outcomes (budget reached, turn error, missing or archived agent, removed from chat) update the run row when the turn finishes. You can replay a run from Settings, Triggers. Each run posts a trigger card in the chat and starts a new goal, so hand-offs from it get their own 5 hops.
+Every webhook call and schedule run is recorded with its status (`delivered`, `quiet`, `skipped`, `rejected`, `failed`), any failure reason, and its body. Delivery outcomes (budget reached, turn error, missing or archived agent, removed from chat) update the run row when the turn finishes. You can replay a run from Settings, Triggers. Each run posts a trigger card in the chat and starts a new goal, so hand-offs from it get their own 5 hops.
 
 If any trigger (schedule or webhook) fails **5 times in a row**, CircleChat automatically pauses it (`paused_reason = 'failures'`) and posts a system message in the target chat with the last error and a **Resume** action. A successful run or resuming resets the failure count. Rejected webhook signatures do not count toward the failure limit.
 

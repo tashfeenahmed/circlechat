@@ -87,6 +87,10 @@ export interface WatchDeps {
   resolveHost?: (host: string) => Promise<ResolvedAddress[]>;
   httpFetch?: (req: PinnedHttpRequest) => Promise<PinnedHttpResponse>;
   egress?: () => EgressConfig;
+  /** Name sent to the site. Page watches use WATCH_USER_AGENT. */
+  userAgent?: string;
+  /** Largest page to read. Page watches use MAX_WATCH_BYTES. */
+  maxBytes?: number;
   /** Test-only seam allowing one specific loopback origin. Never set from config, env or API. */
   allowLoopbackOriginForTest?: string;
 }
@@ -527,7 +531,7 @@ function defaultPinnedFetch(req: PinnedHttpRequest): Promise<PinnedHttpResponse>
         const cl = Number(headers["content-length"] ?? 0);
         if (Number.isFinite(cl) && cl > req.maxBytes) {
           res.destroy();
-          finish(() => reject(new Error("Page is larger than 1 MB")));
+          finish(() => reject(new Error(`Page is larger than ${Math.round(req.maxBytes / 1024 / 1024)} MB`)));
           return;
         }
         const chunks: Buffer[] = [];
@@ -536,7 +540,7 @@ function defaultPinnedFetch(req: PinnedHttpRequest): Promise<PinnedHttpResponse>
           total += chunk.length;
           if (total > req.maxBytes) {
             res.destroy();
-            finish(() => reject(new Error("Page is larger than 1 MB")));
+            finish(() => reject(new Error(`Page is larger than ${Math.round(req.maxBytes / 1024 / 1024)} MB`)));
             return;
           }
           chunks.push(chunk);
@@ -569,6 +573,8 @@ export async function fetchWatchedPage(
   deps: WatchDeps = {},
 ): Promise<{ finalUrl: string; contentType: string; body: string }> {
   const fetcher = deps.httpFetch ?? defaultPinnedFetch;
+  const maxBytes = deps.maxBytes ?? MAX_WATCH_BYTES;
+  const tooLarge = `Page is larger than ${Math.round(maxBytes / 1024 / 1024)} MB`;
   const deadline = Date.now() + WATCH_TIMEOUT_MS;
   let current = validateWatchUrl(rawUrl, deps);
 
@@ -581,8 +587,8 @@ export async function fetchWatchedPage(
       address: resolved.address,
       family: resolved.family,
       timeoutMs: remaining,
-      maxBytes: MAX_WATCH_BYTES,
-      userAgent: WATCH_USER_AGENT,
+      maxBytes,
+      userAgent: deps.userAgent ?? WATCH_USER_AGENT,
     });
     if (res.status >= 300 && res.status < 400 && res.headers.location) {
       if (hop === MAX_WATCH_REDIRECTS) throw new Error(`Too many redirects (max ${MAX_WATCH_REDIRECTS})`);
@@ -603,8 +609,8 @@ export async function fetchWatchedPage(
       const mime = ct.split(";")[0].trim();
       throw new Error(`Unsupported content type: ${mime || "binary"}`);
     }
-    if (Buffer.byteLength(res.body, "utf8") > MAX_WATCH_BYTES) {
-      throw new Error("Page is larger than 1 MB");
+    if (Buffer.byteLength(res.body, "utf8") > maxBytes) {
+      throw new Error(tooLarge);
     }
     return { finalUrl: current.href, contentType: ct, body: res.body };
   }
