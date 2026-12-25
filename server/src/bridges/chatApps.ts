@@ -1,7 +1,10 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-// One-click Slack and Microsoft Teams for hosted workspaces.
+// Slack and Microsoft Teams: agents answer mentions and direct messages there.
 //
-// The control plane owns the Slack app and the Teams bot. It checks where each
+// Self-hosted: the workspace has its own Slack app. Slack sends the events over a connection
+// that this server opens (slackSocket.ts), and nothing goes through CircleChat Cloud.
+//
+// Hosted: the control plane owns the Slack app and the Teams bot. It checks where each
 // event comes from and passes on the ones for this workspace, signed with the
 // secret the two servers share. Here:
 //
@@ -20,6 +23,7 @@ import { now, json, type DB } from "../db.ts";
 import type { Gateway } from "../gateway.ts";
 import type { Agent, Message, Services } from "../services.ts";
 import { hmac, safeEqual } from "../crypto.ts";
+import { SlackSocket, slackEvent } from "./slackSocket.ts";
 
 export type ChatAppId = "slack" | "teams";
 export const isChatAppId = (v: unknown): v is ChatAppId => v === "slack" || v === "teams";
@@ -44,6 +48,8 @@ interface LinkRow {
   external_id: string;
   name: string;
   secret_id: string;
+  /** your own Slack app: its app-level token. Empty for CircleChat's app. */
+  app_secret_id: string;
   bot_user_id: string;
   agent_id: string;
   channels: string;
@@ -67,6 +73,7 @@ export interface ChatAppsOptions {
   publicBaseUrl: () => string;
   /** Test seam. */
   slackApiUrl?: string;
+  slackReconnectMs?: number;
 }
 
 /** An error whose text is safe and useful to show to an admin. */
@@ -141,6 +148,8 @@ export class ChatApps {
   private queues = new Map<string, Promise<void>>();
   private notices = new Map<string, number>();
   private people = new Map<string, { name: string; guest: boolean; at: number }>();
+  private socket?: SlackSocket;
+  private recent = new Map<string, number[]>();
   private offer?: { value: { slack: boolean; teams: { appUrl: string; packageUrl: string } | false }; until: number };
 
   constructor(db: DB, svc: Services, bus: Bus, gateway: Gateway, opts: ChatAppsOptions) {
@@ -157,12 +166,15 @@ export class ChatApps {
     this.off = this.bus.onEvent((e) => {
       if (e.type === "message") this.onLocalMessage(e.message as Message);
     });
+    const l = this.link("slack");
+    if (l?.app_secret_id && l.state !== "revoked") void this.listen().catch(() => this.socket?.retry());
   }
 
   async stop(): Promise<void> {
     this.closed = true;
     this.off?.();
     this.off = undefined;
+    this.socket?.stop();
     await Promise.allSettled([...this.queues.values()]);
   }
 
@@ -208,7 +220,7 @@ export class ChatApps {
     const one = (app: ChatAppId) => {
       const l = this.link(app);
       if (!l) return null;
-      const base = { name: l.name, state: l.state, agentId: this.agentFor(l)?.id ?? "" };
+      const base = { name: l.name, state: l.state, agentId: this.agentFor(l)?.id ?? "", own: !!l.app_secret_id };
       return admin ? { ...base, dm: !!l.dm, channels: this.channelsOf(l), error: l.last_error } : base;
     };
     return {
@@ -257,20 +269,21 @@ export class ChatApps {
   }
 
   /** Insert or replace a link. The same team or tenant keeps its choices; a new one starts closed. */
-  private save(l: Pick<LinkRow, "app" | "external_id" | "name" | "secret_id" | "bot_user_id" | "created_by">): void {
+  private save(l: Pick<LinkRow, "app" | "external_id" | "name" | "secret_id" | "bot_user_id" | "created_by"> & { app_secret_id?: string }): void {
     const old = this.link(l.app);
     const same = old?.external_id === l.external_id ? old : undefined;
     // Slack answers nowhere until an admin has chosen. A Teams admin chose by sending the code.
     const state = l.app === "teams" || (same && (same.dm || this.channelsOf(same).length)) ? "on" : "setup";
     this.db
       .prepare(
-        "INSERT OR REPLACE INTO chat_app_links(app, external_id, name, secret_id, bot_user_id, agent_id, channels, dm, state, last_error, created_by, created_at) VALUES(?,?,?,?,?,?,?,?,?,'',?,?)",
+        "INSERT OR REPLACE INTO chat_app_links(app, external_id, name, secret_id, app_secret_id, bot_user_id, agent_id, channels, dm, state, last_error, created_by, created_at) VALUES(?,?,?,?,?,?,?,?,?,?,'',?,?)",
       )
       .run(
         l.app,
         l.external_id,
         l.name,
         l.secret_id,
+        l.app_secret_id ?? "",
         l.bot_user_id,
         old?.agent_id ?? "",
         same?.channels ?? "[]",
@@ -280,6 +293,86 @@ export class ChatApps {
         now(),
       );
     this.bus.emitEvent({ type: "chat_app", app: l.app });
+  }
+
+  /** Self-hosted: connect the workspace's own Slack app with its two tokens. */
+  async connectOwnSlack(botToken: string, appToken: string, userId: string): Promise<void> {
+    if (this.opts.hosting()) throw new ChatAppError("Choose Add to Slack. This workspace needs no Slack app of its own.");
+    if (!/^xoxb-\S{10,}$/.test(botToken)) throw new ChatAppError("The bot token starts with xoxb-. You find it in Slack under Install App.");
+    if (!/^xapp-\S{10,}$/.test(appToken)) throw new ChatAppError("The app token starts with xapp-. You make it in Slack under Basic Information.");
+    // Slack shares the events of one app between its connections, so each would miss some.
+    for (const b of this.db.prepare("SELECT secret_id FROM bridges WHERE kind = 'slack'").all() as { secret_id: string }[])
+      if (json<{ appToken?: string }>(this.gateway.getSecret(b.secret_id), {}).appToken === appToken)
+        throw new ChatAppError("This Slack app already mirrors a channel here. Make a new Slack app, or remove the mirror first.");
+    const base = this.opts.slackApiUrl ?? SLACK_API;
+    const away = () => {
+      throw new ChatAppError("Could not reach Slack. Try again in a minute.");
+    };
+    const auth = await slackApi(base, botToken, "auth.test", {}).catch(away);
+    if (!auth.ok || !auth.team_id) throw new ChatAppError(`Slack did not accept the bot token (${String(auth.error ?? "no team").slice(0, 60)})`);
+    if (auth.scopes && !/\bapp_mentions:read\b/.test(auth.scopes))
+      throw new ChatAppError("This Slack app can't see mentions. Make a new one with the button above, so all settings are right.");
+    const open = await slackApi(base, appToken, "apps.connections.open", {}).catch(away);
+    if (!open.ok) throw new ChatAppError(`Slack did not accept the app token (${String(open.error).slice(0, 60)}). It needs the scope connections:write.`);
+    const old = this.link("slack");
+    this.socket?.stop();
+    this.save({
+      app: "slack",
+      external_id: String(auth.team_id),
+      name: String(auth.team || "Slack"),
+      secret_id: this.gateway.putSecret("chat-app:slack", botToken),
+      app_secret_id: this.gateway.putSecret("chat-app:slack-app", appToken),
+      bot_user_id: String(auth.user_id ?? ""),
+      created_by: userId,
+    });
+    for (const s of [old?.secret_id, old?.app_secret_id]) if (s) this.gateway.deleteSecret(s);
+    await this.listen().catch(() => this.socket?.retry());
+  }
+
+  usesAppToken(appToken: string): boolean {
+    const sid = this.link("slack")?.app_secret_id;
+    return !!sid && this.gateway.getSecret(sid) === appToken;
+  }
+
+  /** Open the connection that Slack sends events over, and keep it open. */
+  private async listen(): Promise<void> {
+    this.socket?.stop();
+    const prefix = "No connection to Slack: ";
+    const socket: SlackSocket = new SlackSocket({
+      open: async () => {
+        const sid = this.link("slack")?.app_secret_id;
+        return sid ? slackApi(this.opts.slackApiUrl ?? SLACK_API, this.gateway.getSecret(sid), "apps.connections.open", {}) : { error: "not_connected" };
+      },
+      onEvent: async (p) => {
+        const e = slackEvent(p);
+        if (!e || this.closed || this.socket !== socket) return;
+        const l = this.link("slack");
+        // an old "removed" event must not end a newer connection
+        if (e.type === "revoked" && l && Number(e.at) < l.created_at - 1000) return;
+        if (e.type === "message" && this.tooFast(`${e.user}`)) return;
+        await this.onEvent(e);
+      },
+      onState: (status, error) => {
+        const l = this.link("slack");
+        if (this.closed || this.socket !== socket || !l || l.state === "revoked") return;
+        if (status === "error" && l.last_error !== prefix + error) this.update("slack", { last_error: prefix + error });
+        if (status === "connected" && l.last_error.startsWith(prefix)) this.update("slack", { last_error: "" });
+      },
+      reconnectBaseMs: this.opts.slackReconnectMs,
+    });
+    this.socket = socket;
+    await socket.start();
+  }
+
+  /** One person: 20 messages a minute, so nobody in Slack can use up the model budget at speed. */
+  private tooFast(user: string): boolean {
+    const t = now();
+    const times = (this.recent.get(user) ?? []).filter((x) => x > t - 60_000);
+    if (this.recent.size > 2000) this.recent.clear();
+    if (times.length < 20) times.push(t);
+    else return true;
+    this.recent.set(user, times);
+    return false;
   }
 
   async slackChannels(): Promise<SlackChannel[]> {
@@ -328,21 +421,29 @@ export class ChatApps {
     const l = this.link(app);
     if (!l) return;
     // First: the control plane must let go, or this Slack team could not be connected anywhere else.
-    if (l.state !== "revoked") {
+    if (l.state !== "revoked" && !l.app_secret_id) {
       const { status } = await this.cloud(`/${app}`, "DELETE");
       if (status !== 200) throw new ChatAppError("Could not disconnect now. Try again in a minute.");
     }
+    if (l.app_secret_id) this.closeOwn(l);
     if (l.secret_id) {
-      await this.slackCall(l, "auth.revoke", {}).catch(() => {});
+      // your own app stays installed in Slack: you may want to use its token again
+      if (!l.app_secret_id) await this.slackCall(l, "auth.revoke", {}).catch(() => {});
       this.gateway.deleteSecret(l.secret_id);
     }
     this.db.prepare("DELETE FROM chat_app_links WHERE app = ?").run(app);
     this.bus.emitEvent({ type: "chat_app", app });
   }
 
+  private closeOwn(l: LinkRow): void {
+    this.socket?.stop();
+    this.socket = undefined;
+    if (l.app_secret_id) this.gateway.deleteSecret(l.app_secret_id);
+  }
   private revoked(l: LinkRow, why: string): void {
+    this.closeOwn(l);
     if (l.secret_id) this.gateway.deleteSecret(l.secret_id);
-    this.update(l.app, { secret_id: "", state: "revoked", last_error: why });
+    this.update(l.app, { secret_id: "", app_secret_id: "", state: "revoked", last_error: why });
   }
 
   // ---------------------------------------------------------------- incoming
@@ -554,6 +655,7 @@ export async function slackApi(base: string, token: string, method: string, body
       continue;
     }
     const data = (await r.json().catch(() => null)) as any;
+    if (method === "auth.test" && data) data.scopes = r.headers.get("x-oauth-scopes") ?? "";
     return data && typeof data === "object" ? data : { ok: false, error: `http_${r.status}` };
   }
 }

@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Settings > Chat apps: the Slack and Microsoft Teams rows. A hosted workspace connects with
-// one click. A self-hosted one makes its own Slack app from a filled-in form (the manual bridge).
+// one click. A self-hosted one makes its own Slack app from a filled-in form and pastes two tokens;
+// after that both work the same. The mirror of one channel is the other way for self-hosted.
 import { useCallback, useEffect, useState, type ReactNode } from "react";
 import { api, type ChatAppsView, type SlackChannel } from "../api.ts";
-import { slackManifestUrl } from "../slackManifest.ts";
+import { SLACK_AGENT_MANIFEST, SLACK_MANIFEST, slackManifestUrl } from "../slackManifest.ts";
 import { useBus, useStore } from "../store.tsx";
 import { Icon, Modal } from "../ui/ui.tsx";
 import { chatTitle } from "./Chats.tsx";
@@ -70,20 +71,21 @@ export function SlackAndTeams() {
   const { isAdmin, agent, agents, chat, path, go, toast, fail } = useStore();
   const [view, setView] = useState<ChatAppsView | null>(null);
   const [bridges, setBridges] = useState<SlackBridgeItem[]>([]);
-  const [open, setOpen] = useState<"" | "channels" | "connected" | "bridge" | "teams">("");
+  const [open, setOpen] = useState<"" | "channels" | "connected" | "own" | "bridge" | "teams">("");
   const [busy, setBusy] = useState(false);
 
   const load = useCallback(() => {
-    api.get<ChatAppsView>("/api/chat-apps").then(setView).catch(fail);
+    const view = api.get<ChatAppsView>("/api/chat-apps").then(setView).catch(fail);
     if (isAdmin)
       api
         .get<{ bridges: SlackBridgeItem[] }>("/api/bridges")
         .then((r) => setBridges(r.bridges))
         .catch(fail);
+    return view;
   }, [fail, isAdmin]);
-  useEffect(load, [load]);
+  useEffect(() => void load(), [load]);
   useBus((e) => {
-    if (e.type === "chat_app") load();
+    if (e.type === "chat_app") void load();
   });
 
   // back from Slack: ?slack=connected or ?chat_app_error=...
@@ -130,10 +132,10 @@ export function SlackAndTeams() {
   const slack = view.slack.link;
   const teams = view.teams.link;
   const nameOf = (agentId?: string) => (agentId && agent(agentId)?.name) || agents[0]?.name || "your agent";
-  const oneClick = view.slack.available || !!slack;
+  const canAdd = view.slack.available || !view.hosted;
 
   const slackLine = () => {
-    if (!slack) return oneClick ? `Mention @CircleChat in any channel, and ${nameOf()} answers.` : "Join a Slack channel to a chat here.";
+    if (!slack) return `Mention @CircleChat in any channel, and ${nameOf()} answers.`;
     if (slack.state === "revoked") return "CircleChat was removed in Slack. Add it again to go on.";
     if (slack.state === "setup") return `${slack.name}. Choose where ${nameOf(slack.agentId)} can answer.`;
     const places = [...(slack.channels ?? []).map((c) => `#${c.name}`), ...(slack.dm ? ["direct messages"] : [])];
@@ -145,7 +147,7 @@ export function SlackAndTeams() {
     return `${slack.name}. ${nameOf(slack.agentId)} answers${isAdmin ? ` ${where}` : ""}.`;
   };
   const addSlack = (
-    <button className="btn primary sm" disabled={busy} onClick={() => (oneClick ? addToSlack() : setOpen("bridge"))}>
+    <button className="btn primary sm" disabled={busy} onClick={() => (view.slack.available ? addToSlack() : setOpen(view.hosted ? "bridge" : "own"))}>
       Add to Slack
     </button>
   );
@@ -163,7 +165,7 @@ export function SlackAndTeams() {
           ) : (
             <>
               {slack.state === "revoked" ? (
-                view.slack.available && addSlack
+                canAdd && addSlack
               ) : (
                 <button className={`btn sm${slack.state === "setup" ? " primary" : ""}`} onClick={() => setOpen("channels")}>
                   Choose channels
@@ -235,6 +237,16 @@ export function SlackAndTeams() {
           onSaved={() => {
             setOpen("");
             load();
+          }}
+        />
+      )}
+      {open === "own" && (
+        <OwnSlackModal
+          onClose={() => setOpen("")}
+          onMirror={() => setOpen("bridge")}
+          onAdded={async () => {
+            await load();
+            setOpen("connected");
           }}
         />
       )}
@@ -375,6 +387,82 @@ function SlackChannelsModal({
   );
 }
 
+function SlackAppSteps({ manifest }: { manifest: object }) {
+  return (
+    <div className="howto">
+      <a className="btn sm" href={slackManifestUrl(manifest)} target="_blank" rel="noreferrer">
+        Make your Slack app
+      </a>
+      <ol className="howto-steps">
+        <li>Slack opens with the settings filled in. Pick your Slack, then Next and Create.</li>
+        <li>Choose Install App and install it. Copy the Bot User OAuth Token.</li>
+        <li>In Basic Information, make an App-Level Token with the scope connections:write. Copy it.</li>
+      </ol>
+    </div>
+  );
+}
+
+function OwnSlackModal({ onClose, onMirror, onAdded }: { onClose: () => void; onMirror: () => void; onAdded: () => Promise<void> }) {
+  const [form, setForm] = useState({ botToken: "", appToken: "" });
+  const [error, setError] = useState("");
+  const [busy, setBusy] = useState(false);
+  const field = (k: keyof typeof form, id: string, label: string, placeholder: string) => (
+    <div>
+      <label className="label" htmlFor={id}>
+        {label}
+      </label>
+      <input
+        id={id}
+        className="input sm mono"
+        type="password"
+        value={form[k]}
+        onChange={(e) => {
+          setError("");
+          setForm((f) => ({ ...f, [k]: e.target.value.trim() }));
+        }}
+        placeholder={placeholder}
+        autoComplete="off"
+      />
+    </div>
+  );
+  const connect = async () => {
+    setBusy(true);
+    try {
+      await api.post("/api/chat-apps/slack/own", form);
+      await onAdded();
+    } catch (e) {
+      setError((e as Error).message);
+      setBusy(false);
+    }
+  };
+  return (
+    <Modal
+      title="Add to Slack"
+      sub="Mention @CircleChat in Slack, and your agent answers"
+      icon={<Logo app="slack" />}
+      onClose={onClose}
+      width={540}
+      footer={
+        <>
+          <button className="btn ghost" onClick={onMirror}>
+            Mirror one channel instead
+          </button>
+          <button className="btn primary" style={{ marginLeft: "auto" }} disabled={busy || !form.botToken || !form.appToken} onClick={connect}>
+            {busy ? "Connecting..." : "Connect"}
+          </button>
+        </>
+      }
+    >
+      <div className="form">
+        <SlackAppSteps manifest={SLACK_AGENT_MANIFEST} />
+        {field("botToken", "own-bot", "Bot token", "xoxb-...")}
+        {field("appToken", "own-app", "App token", "xapp-...")}
+        {error ? <div className="err-msg">{error}</div> : <div className="hint">Both tokens go into the vault on your server. Next, you choose the channels.</div>}
+      </div>
+    </Modal>
+  );
+}
+
 function SlackBridgeModal({ onClose, onAdded }: { onClose: () => void; onAdded: () => void }) {
   const { chats, agent, toast, fail } = useStore();
   const [form, setForm] = useState({ chatId: "", channel: "", botToken: "", appToken: "" });
@@ -416,8 +504,8 @@ function SlackBridgeModal({ onClose, onAdded }: { onClose: () => void; onAdded: 
 
   return (
     <Modal
-      title="Add to Slack"
-      sub="Join a Slack channel to a chat here"
+      title="Mirror a Slack channel"
+      sub="Every message in one channel also shows in one chat here"
       icon={<Logo app="slack" />}
       onClose={onClose}
       width={540}
@@ -433,16 +521,7 @@ function SlackBridgeModal({ onClose, onAdded }: { onClose: () => void; onAdded: 
       }
     >
       <div className="form">
-        <div className="howto">
-          <a className="btn sm" href={slackManifestUrl()} target="_blank" rel="noreferrer">
-            Make your Slack app
-          </a>
-          <ol className="howto-steps">
-            <li>Slack opens with the settings filled in. Pick your Slack, then Next and Create.</li>
-            <li>Choose Install App and install it. Copy the Bot User OAuth Token.</li>
-            <li>In Basic Information, make an App-Level Token with the scope connections:write. Copy it.</li>
-          </ol>
-        </div>
+        <SlackAppSteps manifest={SLACK_MANIFEST} />
         <div>
           <label className="label" htmlFor="sl-bot">
             Bot token

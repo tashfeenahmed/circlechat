@@ -670,6 +670,7 @@ export interface PageComment {
 }
 
 export interface ChatAppLink {
+  own?: boolean;
   name: string;
   state: "setup" | "on" | "revoked";
   agentId: string;
@@ -678,6 +679,7 @@ export interface ChatAppLink {
   channels?: { id: string; name: string }[];
   error?: string;
 }
+/** `own`: the workspace's own Slack app (self-hosted) */
 export interface ChatAppsView {
   hosted: boolean;
   slack: { available: boolean; link: ChatAppLink | null };

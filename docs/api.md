@@ -312,8 +312,9 @@ All admin only.
 | POST | `/api/bridges/slack/channels` | Admin | `{ botToken }` | The channels this token can see, for the setup form. The token is not stored. |
 | PATCH | `/api/bridges/:id` | Admin | `{ enabled }` | |
 | DELETE | `/api/bridges/:id` | Admin | | |
-| GET | `/api/chat-apps` | Any | | One-click Slack and Teams: `{ hosted, slack: { available, link }, teams: { available, link } }`. `available` is false when self-hosted or when CircleChat Cloud does not offer the app. Only admins get channels, errors and the Teams app links. |
+| GET | `/api/chat-apps` | Any | | Slack and Teams: `{ hosted, slack: { available, link }, teams: { available, link } }`. `available` is false when self-hosted or when CircleChat Cloud does not offer the app. `link.own` is true for your own Slack app. Only admins get channels, errors and the Teams app links. |
 | POST | `/api/chat-apps/slack/connect` | Admin (session) | | Returns the Slack page `{ url }` to open. |
+| POST | `/api/chat-apps/slack/own` | Admin (session) | `{ botToken, appToken }` | Self-hosted: connects your own Slack app over Socket Mode. Checks both tokens with Slack, puts them in the vault and returns the same as `GET /api/chat-apps`. |
 | GET | `/api/chat-apps/slack/finish` | Admin (session) | `?ticket=` | Slack sends the browser back here. The ticket works once, only for the admin who started. |
 | GET | `/api/chat-apps/slack/channels` | Admin | | Public channels, and private ones the bot is in. |
 | POST | `/api/chat-apps/teams/code` | Admin (session) | | A one-time `{ command, expiresAt }` to send to the bot in Teams. |

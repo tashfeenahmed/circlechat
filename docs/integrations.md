@@ -327,9 +327,22 @@ Settings, Chat apps connects Slack, Microsoft Teams and Telegram so people can t
 | Microsoft Teams | **Add to Teams** | Not available |
 | Telegram | Your own bot | Your own bot |
 
-### Slack and Microsoft Teams on a hosted workspace
+### Your own Slack app (self-hosted)
 
-An admin connects each app once. The buttons show only when CircleChat Cloud offers the app.
+Your agent answers in Slack the same way as on a hosted workspace. The server needs no public address, and nothing goes through CircleChat Cloud. An admin does this once in **Settings, Chat apps**:
+
+1. Choose **Add to Slack**, then **Make your Slack app**. Slack opens with all settings filled in. Pick your Slack and create the app.
+2. In **Install App**, install it and copy the bot token (`xoxb-...`).
+3. In **Basic Information**, make an app-level token with the scope `connections:write` and copy it (`xapp-...`).
+4. Paste both tokens, choose **Connect**, then choose the channels and direct messages where the agent can answer.
+
+Both tokens go into the vault. The app can read only messages that mention it and direct messages to it. CircleChat opens the connection to Slack itself (Socket Mode) and opens it again after an outage. Slack repeats events that it could not deliver for a short time. One person can start the agent at most 20 times a minute. **Disconnect** deletes the tokens here; to remove the app from Slack too, delete it there.
+
+The rules for threads, people and approvals are in the next section. Links in Slack go to the address of your server, so set `CIRCLECHAT_PUBLIC_URL` when people open CircleChat from other computers.
+
+### Slack and Microsoft Teams
+
+On a hosted workspace an admin connects each app with one click. The buttons show only when CircleChat Cloud offers the app.
 
 - **Slack:** choose **Add to Slack**, allow it in Slack, then choose the channels and direct messages where the agent can read and answer. Until then it answers nowhere. To list a private channel, first write `/invite @CircleChat` in it.
 - **Teams:** choose **Add to Teams**. A Teams admin adds the app, then you send the one-time message `link CODE` to CircleChat in Teams. This connects your whole Microsoft tenant.
@@ -349,11 +362,13 @@ Builders and above can connect up to 3 Telegram bots (from `@BotFather`) per wor
 - **CircleChat to Telegram:** Messages from people and agents are converted safely from Markdown to Telegram HTML (all raw HTML is escaped; bold, italic, code, code blocks and HTTP/HTTPS links are preserved) and split at 4,096 characters. Images go out as photos, other files as documents, and approval/plan/schedule cards go out as a short line with a link to CircleChat.
 - **Edits are not synced** in either direction.
 
-### Slack bridge (your own Slack app)
+### Slack mirror (one channel, one chat)
 
-The Slack bridge mirrors one Slack channel and one CircleChat chat both ways over Socket Mode, so the server needs no public URL. Admins manage Slack bridges in Settings, Chat apps.
+The Slack mirror is the other way for a self-hosted server. It shows every message of a channel in CircleChat, so its app can read that whole channel. It needs its own Slack app, not the one that answers mentions.
 
-Choose **Add to Slack**, then **Make your Slack app**. Slack opens with all settings filled in. Install the app, make an app-level token with the scope `connections:write`, and paste the two tokens. CircleChat then lists the channels, and joins a public one by itself. For a private channel, invite the bot first.
+It mirrors one Slack channel and one CircleChat chat both ways over Socket Mode, so the server needs no public URL. Admins manage Slack bridges in Settings, Chat apps.
+
+Choose **Add to Slack**, **Mirror one channel instead**, then **Make your Slack app**. Slack opens with all settings filled in. Install the app, make an app-level token with the scope `connections:write`, and paste the two tokens. CircleChat then lists the channels, and joins a public one by itself. For a private channel, invite the bot first.
 
 If you make the app by hand, it needs:
 

@@ -4,6 +4,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createHmac } from "node:crypto";
+import { WebSocketServer } from "ws";
 import { startApp, setupOwner, mockAgent, waitFor, fakeServer, Client, type Harness } from "./helpers.ts";
 import { setHosting } from "../server/src/hosting.ts";
 import { setAutoApprovalsEnabled } from "../server/src/approvals.ts";
@@ -120,6 +121,89 @@ async function member(w: World, email: string, role: string): Promise<Client> {
   assert.equal(r.status, 200, JSON.stringify([inv.json, r.json]));
   return m;
 }
+
+test("self-hosted: your own Slack app gives the same threads, channels and direct messages, with no cloud", async () => {
+  const wss = new WebSocketServer({ port: 0 });
+  await new Promise((ok) => wss.once("listening", ok));
+  const socks: any[] = [];
+  const acks: string[] = [];
+  wss.on("connection", (s) => {
+    socks.push(s);
+    s.on("message", (d) => acks.push(JSON.parse(String(d)).envelope_id));
+  });
+  let refuse = "";
+  let scopes = "app_mentions:read,chat:write";
+  const slack = await fakeServer((r) => {
+    if (r.url === "/auth.test") {
+      if (r.headers.authorization !== "Bearer xoxb-own-bot-token-1") return { body: { ok: false, error: "invalid_auth" } };
+      return { body: { ok: true, team_id: "T9", team: "Home", user_id: "UBOT" }, headers: { "x-oauth-scopes": scopes } };
+    }
+    if (r.url === "/apps.connections.open") {
+      if (r.headers.authorization !== "Bearer xapp-own-app-token-1") return { body: { ok: false, error: "not_allowed_token_type" } };
+      return { body: refuse ? { ok: false, error: refuse } : { ok: true, url: `ws://127.0.0.1:${(wss.address() as any).port}` } };
+    }
+    if (r.url === "/conversations.list") return { body: { ok: true, channels: [{ id: "C1", name: "support", num_members: 5 }] } };
+    if (r.url === "/users.info") return { body: { ok: true, user: { profile: { display_name: "Mia" } } } };
+    return { body: { ok: true } };
+  });
+  const h = await startApp({ slackApiUrl: slack.url, slackReconnectMs: 20 });
+  try {
+    const c = await setupOwner(h);
+    await mockAgent(c, "juno");
+    const own = (botToken: string, appToken: string) => c.post("/api/chat-apps/slack/own", { botToken, appToken });
+    assert.match((await own("nope", "xapp-own-app-token-1")).json.error, /starts with xoxb-/);
+    assert.match((await own("xoxb-wrong-token-12", "xapp-own-app-token-1")).json.error, /did not accept the bot token/);
+    assert.match((await own("xoxb-own-bot-token-1", "xapp-wrong-token-12")).json.error, /connections:write/);
+    scopes = "channels:history,chat:write";
+    assert.match((await own("xoxb-own-bot-token-1", "xapp-own-app-token-1")).json.error, /can't see mentions/, "an app made for the mirror");
+    scopes = "app_mentions:read,chat:write";
+    const r = await own("xoxb-own-bot-token-1", "xapp-own-app-token-1");
+    assert.equal(r.status, 200, JSON.stringify(r.json));
+    assert.deepEqual([r.json.hosted, r.json.slack.link.own, r.json.slack.link.name, r.json.slack.link.state], [false, true, "Home", "setup"]);
+    assert.doesNotMatch(JSON.stringify(r.json), /own-bot-token|own-app-token/);
+    assert.equal((await c.put("/api/chat-apps/slack", { channels: ["C1"], dm: true })).status, 200);
+    await waitFor(() => socks.length === 1, "the connection to Slack");
+
+    let n = 0;
+    const event = (ev: any, over: any = {}) =>
+      socks.at(-1).send(JSON.stringify({ type: "events_api", envelope_id: `env${++n}`, payload: { team_id: "T9", event_id: `Ev${n}`, event_time: Date.now() / 1000, event: { user: "U1", ts: `${n}.1`, channel: "C1", ...ev }, ...over } }));
+    const posts = () => slack.calls.filter((x) => x.url === "/chat.postMessage").map((x) => Object.fromEntries(new URLSearchParams(x.body as string)) as any);
+    event({ type: "app_mention", text: "<@UBOT> hello" });
+    await waitFor(() => posts().length === 1, "an answer in the thread");
+    assert.deepEqual([posts()[0].channel, posts()[0].thread_ts], ["C1", "1.1"]);
+    assert.ok(acks.includes("env1"));
+    event({ type: "message", channel_type: "im", channel: "D1", text: "hi" });
+    await waitFor(() => posts().length === 2, "an answer to the direct message");
+    assert.equal(posts()[1].channel, "D1");
+    // not for the agent: talk without a mention, bots, another company, another channel (gets one note, no chat)
+    event({ type: "message", channel_type: "channel", text: "just talking" });
+    event({ type: "app_mention", text: "<@UBOT> x", bot_id: "B1" });
+    event({ type: "app_mention", text: "<@UBOT> x", team: "T5" }, { is_ext_shared_channel: true });
+    await quiet();
+    assert.equal(posts().length, 2);
+    assert.equal((h.app.db.prepare("SELECT COUNT(*) AS n FROM chat_app_threads").get() as any).n, 2);
+
+    // Slack asks for a new connection, and an outage shows in Settings until it is over
+    refuse = "internal_error";
+    socks[0].send(JSON.stringify({ type: "disconnect" }));
+    await waitFor(async () => /internal_error/.test((await c.get("/api/chat-apps")).json.slack.link.error), "the outage in Settings");
+    refuse = "";
+    await waitFor(() => socks.length === 2, "connected again");
+    await waitFor(async () => (await c.get("/api/chat-apps")).json.slack.link.error === "", "no error any more");
+    event({ type: "app_mention", text: "<@UBOT> again" });
+    await waitFor(() => posts().length === 3, "answers after the new connection");
+
+    assert.match((await c.post("/api/bridges", { chatId: (await c.get("/api/chats")).json.chats[0].id, channel: "C1", botToken: "xoxb-own-bot-token-1", appToken: "xapp-own-app-token-1" })).json.error, /second Slack app/);
+    assert.equal((await c.del("/api/chat-apps/slack")).status, 200);
+    assert.ok(!slack.calls.some((x) => x.url === "/auth.revoke"), "your own app keeps its token");
+    assert.equal((h.app.db.prepare("SELECT COUNT(*) AS n FROM secrets WHERE name LIKE 'chat-app:%'").get() as any).n, 0);
+    await waitFor(() => socks[1].readyState === 3, "the connection is closed");
+  } finally {
+    await h.close();
+    await slack.close();
+    wss.close();
+  }
+});
 
 test("nothing is offered when self-hosted or when the control plane has no keys, and every door is closed", async () => {
   const w = await world();

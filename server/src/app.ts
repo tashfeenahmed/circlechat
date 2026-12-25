@@ -55,6 +55,8 @@ export interface AppConfig {
   telegramBackoffBaseMs?: number;
   /** Test seam: Slack Web API base for one-click Slack. */
   slackApiUrl?: string;
+  /** Test seam: first wait before Slack is connected again. */
+  slackReconnectMs?: number;
   /** Mailbox poll interval in ms (default 2 minutes) */
   mailPollIntervalMs?: number;
   /** Mailbox OAuth refresh lead time in ms (default 2 minutes; shorter in tests) */
@@ -185,6 +187,7 @@ export class App {
       call: (path, init) => hostingFetch(this, path, { ...init, timeoutMs: 20_000 }),
       publicBaseUrl: () => defaultPublicBaseUrl(this.db, this.gateway.publicUrl),
       slackApiUrl: cfg.slackApiUrl,
+      slackReconnectMs: cfg.slackReconnectMs,
     });
     this.mailboxes = new MailboxManager(this.db, this.svc, this.bus, this.vault, {
       dataDir: cfg.dataDir,

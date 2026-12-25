@@ -34,6 +34,7 @@ export async function startApp(
     telegramPollTimeoutSec?: number;
     telegramBackoffBaseMs?: number;
     slackApiUrl?: string;
+    slackReconnectMs?: number;
     mailPollIntervalMs?: number;
     mailOAuthRefreshWindowMs?: number;
     mailClientFactory?: MailClientFactory;
@@ -81,6 +82,7 @@ export async function startApp(
     telegramPollTimeoutSec: opts.telegramPollTimeoutSec ?? 1,
     telegramBackoffBaseMs: opts.telegramBackoffBaseMs ?? 50,
     slackApiUrl: opts.slackApiUrl,
+    slackReconnectMs: opts.slackReconnectMs,
     mailPollIntervalMs: opts.mailPollIntervalMs ?? 60_000,
     mailOAuthRefreshWindowMs: opts.mailOAuthRefreshWindowMs,
     mailClientFactory: opts.mailClientFactory,
@@ -178,7 +180,7 @@ export async function waitFor<T>(fn: () => T | Promise<T>, what: string, timeout
 }
 
 /** A tiny fake HTTP upstream that records requests and answers from a handler. */
-export async function fakeServer(handler: (req: { method: string; url: string; headers: any; body: any }) => { status?: number; body?: any }): Promise<{ url: string; calls: any[]; close(): Promise<void>; server: Server }> {
+export async function fakeServer(handler: (req: { method: string; url: string; headers: any; body: any }) => { status?: number; body?: any; headers?: Record<string, string> }): Promise<{ url: string; calls: any[]; close(): Promise<void>; server: Server }> {
   const calls: any[] = [];
   const server = createServer((req, res) => {
     let raw = "";
@@ -191,7 +193,7 @@ export async function fakeServer(handler: (req: { method: string; url: string; h
       const call = { method: req.method!, url: req.url!, headers: req.headers, body };
       calls.push(call);
       const out = handler(call);
-      res.writeHead(out.status ?? 200, { "content-type": "application/json" }).end(JSON.stringify(out.body ?? {}));
+      res.writeHead(out.status ?? 200, { "content-type": "application/json", ...out.headers }).end(JSON.stringify(out.body ?? {}));
     });
   });
   await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));

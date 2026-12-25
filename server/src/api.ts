@@ -4272,6 +4272,7 @@ export function buildApi(app: App): Hono<Env> {
     requireRole(c.get("user"), "admin");
     const b = await c.req.json();
     canSee(c.get("user"), String(need(b.chatId, "chatId")));
+    if (app.chatApps.usesAppToken(String(b.appToken ?? "").trim())) throw bad("This Slack app already answers mentions here. Make a second Slack app for the mirror.");
     // Slack sends a bot only the channels it is in. An app without this right is invited by hand, as before.
     await slackApi(b.apiBase || SLACK_API, String(need(b.botToken, "botToken")), "conversations.join", { channel: String(need(b.channel, "channel")) }).catch(() => {});
     const bid = id("br_");
@@ -4325,7 +4326,7 @@ export function buildApi(app: App): Hono<Env> {
     }
   });
 
-  // ---------------------------------------------------------------- one-click Slack and Microsoft Teams (hosted)
+  // ---------------------------------------------------------------- Slack and Microsoft Teams (one click when hosted, your own Slack app when not)
   const chatApp = async <T>(run: () => Promise<T>): Promise<T> => {
     try {
       return await run();
@@ -4339,6 +4340,14 @@ export function buildApi(app: App): Hono<Env> {
     const u = c.get("user");
     requireRole(u, "admin");
     return c.json({ url: await chatApp(() => app.chatApps.startSlack(u.id, oauthOrigin(c))) });
+  });
+  api.post("/api/chat-apps/slack/own", async (c) => {
+    requireSession(c);
+    const u = c.get("user");
+    requireRole(u, "admin");
+    const b = await c.req.json();
+    await chatApp(() => app.chatApps.connectOwnSlack(String(b.botToken ?? "").trim(), String(b.appToken ?? "").trim(), u.id));
+    return c.json(await app.chatApps.view(true));
   });
   api.get("/api/chat-apps/slack/channels", async (c) => {
     requireRole(c.get("user"), "admin");
