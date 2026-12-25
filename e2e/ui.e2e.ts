@@ -1128,13 +1128,13 @@ test("Watch for changes trigger: create in Settings, Check now, and chat watch c
   const prevDeps = h.app.triggers.watchDeps;
   h.app.triggers.watchDeps = { ...prevDeps, allowLoopbackOriginForTest: origin };
   try {
-    // 1. Create a watch from Settings > Triggers using "When a page changes"
+    // 1. Create a watch from Settings > Triggers using "Page change"
     await page.goto(`${h.url}/settings/triggers`, { waitUntil: "networkidle0" });
     const [newBtn] = await page.$$("xpath/.//button[contains(., 'New trigger')]");
     await newBtn.click();
     await page.waitForSelector(".modal");
-    const [watchSeg] = await page.$$("xpath/.//div[contains(@class,'modal')]//span[@role='radio' and contains(., 'When a page changes')]");
-    assert.ok(watchSeg, "When a page changes radio option");
+    const [watchSeg] = await page.$$("xpath/.//div[contains(@class,'modal')]//span[@role='radio' and contains(., 'Page change')]");
+    assert.ok(watchSeg, "Page change radio option");
     await watchSeg.click();
     await page.type('.modal input[placeholder="Pricing page"]', "Competitor pricing");
     for (const sel of await page.$$(".modal select")) {
