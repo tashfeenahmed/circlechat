@@ -60,3 +60,29 @@ export function startFirstTask(db: DB, svc: Services, uid: string): Message | nu
   if (svc.userHasSentInChat(p.chatId, uid)) return null;
   return svc.post({ chatId: p.chatId, authorType: "user", authorId: uid, body: p.body, meta: { firstTask: p.taskId } });
 }
+
+export const FIRST_MESSAGE_MAX = 2000;
+
+/**
+ * The owner wrote their first message on the control plane while the server was
+ * being set up. Post it as theirs in the chat with the first agent, so the work is
+ * under way when they open the workspace. Safe to call again with the same text: it
+ * posts once, and never after the owner typed something here.
+ */
+export function deliverFirstMessage(db: DB, svc: Services, text: string): Message | null {
+  const body = String(text ?? "").trim().slice(0, FIRST_MESSAGE_MAX);
+  const owner = db.prepare("SELECT id, name FROM users ORDER BY created_at, rowid LIMIT 1").get() as { id: string; name: string } | undefined;
+  const agent = db.prepare("SELECT id, name FROM agents ORDER BY created_at, rowid LIMIT 1").get() as { id: string; name: string } | undefined;
+  if (!body || !owner || !agent) return null;
+  const chatId = svc.dmWith(owner.id, agent.id);
+  if (svc.userHasSentInChat(chatId, owner.id)) return null;
+  const sent = db.prepare("SELECT body, json_extract(meta, '$.firstTask') AS kind FROM messages WHERE chat_id = ? AND author_type = 'user'").all(chatId) as { body: string; kind: string | null }[];
+  if (sent.some((m) => m.kind !== "own" || m.body === body)) return null;
+  db.prepare("DELETE FROM settings WHERE key = ?").run(FIRST_TASK_KEY);
+  const who = owner.name.trim().split(/\s+/)[0];
+  db.prepare("UPDATE messages SET body = ? WHERE chat_id = ? AND author_type = 'agent' AND json_extract(meta, '$.onboarding') = 1").run(
+    `Hi${who ? " " + who : ""}! I'm ${agent.name}, your first agent. I'm starting on your message now.`,
+    chatId,
+  );
+  return svc.post({ chatId, authorType: "user", authorId: owner.id, body, meta: { firstTask: "own" } });
+}
