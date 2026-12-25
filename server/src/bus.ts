@@ -25,7 +25,8 @@ export type BusEvent =
   | { type: "page_comment"; chatId: string; scope: "chat" | "workspace"; pageId: string; comment?: unknown; commentId?: string; deleted?: boolean }
   | { type: "telegram_link"; chatId: string; botId: string; code?: string; link?: unknown; removedBridgeId?: string }
   | { type: "chat_app"; app: "slack" | "teams" }
-  | { type: "mailbox"; chatId: string; agentId: string; mailbox: unknown };
+  | { type: "mailbox"; chatId: string; agentId: string; mailbox: unknown }
+  | { type: "skill"; skillId: string; deleted?: boolean };
 
 export type AgentState = "stopped" | "starting" | "idle" | "working" | "waiting_approval" | "crashed" | "sleeping" | "budget";
 export interface AgentStatus {
@@ -45,6 +46,8 @@ export interface ActivityEntry {
   status?: string;
   toolCallId?: string;
   toolKind?: string;
+  /** the skill this step used, so Watch can link to it */
+  skill?: { id: string; title: string };
 }
 
 export class Bus extends EventEmitter {

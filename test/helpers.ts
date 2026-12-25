@@ -51,6 +51,7 @@ export async function startApp(
     composioMetaRefreshIntervalMs?: number;
     composioLogoHost?: string;
     composioFetch?: typeof fetch;
+    skillsFetch?: typeof fetch;
     composioRetryBaseMs?: number;
     composioEnvKey?: () => string;
     webDistDir?: string;
@@ -90,6 +91,7 @@ export async function startApp(
     composioMetaRefreshIntervalMs: opts.composioMetaRefreshIntervalMs,
     composioLogoHost: opts.composioLogoHost,
     composioFetch: opts.composioFetch,
+    skillsFetch: opts.skillsFetch,
     composioRetryBaseMs: opts.composioRetryBaseMs ?? 20,
     composioEnvKey: opts.composioEnvKey ?? (() => ""),
   });
