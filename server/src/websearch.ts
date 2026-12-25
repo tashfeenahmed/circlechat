@@ -758,6 +758,8 @@ export function searxngSettings(secret: string): string {
 }
 
 const IDLE_MS = 60 * 60_000;
+/** No Docker at all. "Error response from daemon: No such image" is an answer, so Docker is there. */
+const noDocker = (e: unknown): boolean => /ENOENT|cannot connect to the docker daemon|is the docker daemon running|permission denied[^\n]*docker/i.test(String((e as Error)?.message));
 
 export class SearxngContainer implements BuiltinSearch {
   private name: string;
@@ -831,7 +833,7 @@ export class SearxngContainer implements BuiltinSearch {
       this.touch();
       return base;
     } catch (e) {
-      const why = /ENOENT|daemon|connect/i.test(String((e as Error).message)) ? "Docker is not available on this server" : "it could not start";
+      const why = noDocker(e) ? "Docker is not available on this server" : "it could not start";
       this.lastError = why;
       await this.remove();
       throw new SearchError(why);
@@ -840,7 +842,7 @@ export class SearxngContainer implements BuiltinSearch {
 
   async prepare(): Promise<void> {
     const have = await this.exec(["image", "inspect", IMAGE, "--format", "{{.Id}}"]).catch((e) => {
-      if (/ENOENT|daemon/i.test(String(e?.message))) throw e;
+      if (noDocker(e)) throw e;
       return "";
     });
     if (!have) await this.exec(["pull", "-q", IMAGE], 5 * 60_000);
