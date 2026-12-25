@@ -3,6 +3,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import {
   api,
+  type AppEvent,
   type CatalogStatus,
   type ComposioCatalogApp,
   type ComposioCatalogDetail,
@@ -15,6 +16,7 @@ import {
 import { useBus, usePhone, useStore } from "../store.tsx";
 import { AgentAv, Empty, Filters, Icon, Modal, Pagination, Seg, Toggle, Tri, shortWhen, hhmm, dollars, formatCallPrice, type Decision } from "../ui/ui.tsx";
 import { ChatAvatar, MemberChip, argsSummary, chatTitle } from "./Chats.tsx";
+import { EMPTY_EVENT, EventLogo, EventPicker, QuietToggle, eventSettingsText, type EventDraft } from "./Events.tsx";
 import { ChatAppRow, SlackAndTeams } from "./SlackTeams.tsx";
 import {
   DAY_OPTIONS,
@@ -2231,6 +2233,8 @@ interface Trigger {
   createdById: string;
   requestedBy: string;
   watch?: WatchSummary | null;
+  event?: AppEvent | null;
+  quiet?: boolean;
   scheduleText?: string;
   nextRunAt?: number | null;
   filter: Record<string, any>;
@@ -2347,6 +2351,7 @@ export function Triggers({ id }: { id?: string }) {
       parts.push(t.watch.lastChangedAt ? `Changed ${relativeTime(t.watch.lastChangedAt)}` : "Not changed yet");
       return parts.join(" · ");
     }
+    if (t.event) return [t.scheduleText, eventSettingsText(t.event)].filter(Boolean).join(" · ");
     const words = t.scheduleText || (t.schedule ? describeCron(t.schedule, t.tz) : "Schedule");
     const parts = [words];
     if (t.enabled && !t.runAt && t.nextRunAt) parts.push(`Next run: ${formatInZone(t.nextRunAt, t.tz)}`);
@@ -2356,12 +2361,13 @@ export function Triggers({ id }: { id?: string }) {
   const runStatusLabel = (status: string) => {
     if (status === "unchanged") return "No change";
     if (status === "baseline") return "Baseline";
+    if (status === "quiet") return "Nothing to say";
     return cap(status);
   };
   const runStatusCls = (status: string) => {
     if (status === "delivered") return "done";
     if (status === "skipped") return "sleeping";
-    if (status === "unchanged" || status === "baseline") return "off";
+    if (status === "unchanged" || status === "baseline" || status === "quiet") return "off";
     return "blocked";
   };
   return (
@@ -2376,7 +2382,7 @@ export function Triggers({ id }: { id?: string }) {
         )}
       </div>
       <p className="muted" style={{ marginTop: 4 }}>
-        Things outside CircleChat can wake an agent: webhooks, schedules and page watches.
+        Agents can start by themselves: when something happens in an app, at set times, or when a page changes.
       </p>
       <div className="col" style={{ gap: 10, marginTop: 20 }}>
         {list.length === 0 && (
@@ -2395,9 +2401,13 @@ export function Triggers({ id }: { id?: string }) {
               style={{ padding: "14px 16px", gap: 14, cursor: "pointer", boxShadow: sel?.id === t.id ? "inset 0 0 0 2px var(--accent)" : undefined }}
               onClick={() => go(`/settings/triggers/${t.id}`)}
             >
+              {t.event ? (
+                <EventLogo slug={t.event.slug} source={t.event.source} label={t.event.appName} />
+              ) : (
               <span className="ic" style={{ width: 40, height: 40, borderRadius: 12, background: failedPause ? "rgba(211,58,66,.12)" : "var(--bg)", color: failedPause ? "var(--blocked)" : undefined, display: "grid", placeItems: "center", flex: "none" }}>
                 <Icon n={isWatch ? "globe" : failedPause ? "alert" : t.kind === "schedule" ? "calendar" : "zap"} />
               </span>
+              )}
               <div className="grow" style={{ minWidth: 0 }}>
                 <div className="row" style={{ gap: 8, flexWrap: "wrap" }}>
                   <b>{t.name}</b>
@@ -2422,7 +2432,7 @@ export function Triggers({ id }: { id?: string }) {
                   </span>
                 </div>
                 <div className="small muted ellip trg-sub" style={{ marginTop: 2 }}>
-                  {t.kind === "schedule" ? scheduleLine(t) : `Webhook · "${t.prompt}"`}
+                  {t.kind === "schedule" || t.event ? scheduleLine(t) : `Webhook · "${t.prompt}"`}
                 </div>
                 {isWatch && t.watch?.lastError && (
                   <div className="err-msg ellip" style={{ marginTop: 2 }}>
@@ -2528,7 +2538,7 @@ export function Triggers({ id }: { id?: string }) {
               </div>
             </>
           )}
-          {sel.kind === "webhook" && (
+          {sel.kind === "webhook" && !sel.event && (
             <>
               <div className="sect">Webhook address for "{sel.name}"</div>
               <div className="group" style={{ padding: "12px 14px" }}>
@@ -2715,7 +2725,7 @@ function TriggerModal({ existing, onClose, onDone }: { existing: Trigger | null;
   const initialCron = existing?.schedule || "0 8 * * 1-5";
   const initialTz = existing ? existing.tz : browserTimeZone();
   const [f, setF] = useState({
-    kind: (isExistingWatch ? "watch" : existing?.kind ?? "webhook") as "webhook" | "schedule" | "watch",
+    kind: (existing?.event ? "event" : isExistingWatch ? "watch" : existing?.kind ?? "event") as "event" | "webhook" | "schedule" | "watch",
     name: existing?.name ?? "",
     chatId: existing?.chatId ?? "",
     agentId: existing?.agentId ?? "",
@@ -2730,7 +2740,9 @@ function TriggerModal({ existing, onClose, onDone }: { existing: Trigger | null;
     watchAfter: existing?.watch?.after ?? "",
     watchBefore: existing?.watch?.before ?? "",
     watchIgnoreNumbers: !!existing?.watch?.ignoreNumbers,
+    quiet: existing ? !!existing.quiet : true,
   });
+  const [ev, setEv] = useState<EventDraft>(EMPTY_EVENT);
   const [picker, setPicker] = useState<PickerState>(() => (isExistingOnce ? { ...cronToPicker("0 8 * * 1-5"), mode: "once" } : cronToPicker(initialCron)));
   const [busy, setBusy] = useState(false);
   const set = (p: Partial<typeof f>) => setF((x) => ({ ...x, ...p }));
@@ -2808,6 +2820,14 @@ function TriggerModal({ existing, onClose, onDone }: { existing: Trigger | null;
   const save = async () => {
     setBusy(true);
     try {
+      if (f.kind === "event") {
+        const common = { name: f.name, prompt: f.prompt, quiet: f.quiet };
+        const r = existing
+          ? await api.patch(`/api/triggers/${existing.id}`, common)
+          : await api.post("/api/events", { ...common, chatId: f.chatId, agentId: f.agentId, connectionId: ev.connectionId, type: ev.type, settings: ev.settings });
+        onDone(r.trigger.id);
+        return;
+      }
       const payload: any = {
         kind: f.kind === "watch" ? "schedule" : f.kind,
         name: f.name,
@@ -2825,6 +2845,7 @@ function TriggerModal({ existing, onClose, onDone }: { existing: Trigger | null;
           ignoreNumbers: f.watchIgnoreNumbers,
         };
       } else if (f.kind === "schedule") {
+        payload.quiet = f.quiet;
         payload.schedule = !isOnce ? cronExpr : "";
         payload.runAt = isOnce ? onceTs : 0;
         payload.tz = f.tz;
@@ -2848,6 +2869,7 @@ function TriggerModal({ existing, onClose, onDone }: { existing: Trigger | null;
     !!f.agentId &&
     !!f.prompt.trim() &&
     !filterErr &&
+    (f.kind !== "event" || !!existing || ev.ok) &&
     (f.kind !== "schedule" || schedulePreview.ok) &&
     (f.kind !== "watch" || (!!f.watchUrl.trim() && !watchUrlErr));
   return (
@@ -2870,11 +2892,12 @@ function TriggerModal({ existing, onClose, onDone }: { existing: Trigger | null;
           <Seg
             value={f.kind}
             options={[
-              ["webhook", "Webhook"],
+              ["event", "App event"],
               ["schedule", "Schedule"],
-              ["watch", "When a page changes"],
+              ["watch", "Page change"],
+              ["webhook", "Webhook"],
             ]}
-            onChange={(v) => set({ kind: v })}
+            onChange={(v) => set({ kind: v, quiet: v === "event" })}
           />
         )}
         {f.kind === "watch" ? (
@@ -2913,12 +2936,21 @@ function TriggerModal({ existing, onClose, onDone }: { existing: Trigger | null;
               className="input sm"
               value={f.name}
               onChange={(e) => set({ name: e.target.value })}
-              placeholder={f.kind === "webhook" ? "New GitHub issue" : "Morning brief"}
+              placeholder={f.kind === "event" ? "New invoices" : f.kind === "webhook" ? "New GitHub issue" : "Morning brief"}
               autoFocus
             />
           </div>
         )}
-        <div className="field-row">
+        {existing?.event && (
+          <div className="row" style={{ gap: 12 }}>
+            <EventLogo slug={existing.event.slug} source={existing.event.source} label={existing.event.appName} />
+            <div className="grow" style={{ minWidth: 0 }}>
+              <b>{existing.scheduleText}</b>
+              <div className="small muted" style={{ overflowWrap: "anywhere" }}>{eventSettingsText(existing.event) || "Every time it happens"}</div>
+            </div>
+          </div>
+        )}
+        <div className="field-row" hidden={!!existing?.event}>
           <div>
             <label className="label">Chat</label>
             <select className="input sm" value={f.chatId} onChange={(e) => set({ chatId: e.target.value, agentId: "" })}>
@@ -2944,7 +2976,9 @@ function TriggerModal({ existing, onClose, onDone }: { existing: Trigger | null;
             </select>
           </div>
         </div>
-        {f.kind === "watch" ? (
+        {f.kind === "event" ? (
+          !existing && <EventPicker chatId={f.chatId} agentId={f.agentId} value={ev} onChange={setEv} />
+        ) : f.kind === "watch" ? (
           <>
             <div>
               <label className="label" htmlFor="watch-url">Web address</label>
@@ -3158,7 +3192,9 @@ function TriggerModal({ existing, onClose, onDone }: { existing: Trigger | null;
             value={f.prompt}
             onChange={(e) => set({ prompt: e.target.value })}
             placeholder={
-              f.kind === "webhook"
+              f.kind === "event"
+                ? "Tell me who sent it, the amount and the due date. Skip newsletters."
+                : f.kind === "webhook"
                 ? "Look into {{issue.title}} ({{issue.html_url}}) and propose a fix"
                 : f.kind === "watch"
                   ? "Tell me what changed in one short message"
@@ -3167,6 +3203,7 @@ function TriggerModal({ existing, onClose, onDone }: { existing: Trigger | null;
           />
           {f.kind === "webhook" && <div className="hint">Use {"{{path.to.field}}"} to pull values from the webhook body.</div>}
         </div>
+        {(f.kind === "event" || f.kind === "schedule") && <QuietToggle on={f.quiet} onChange={(quiet) => set({ quiet })} name={agent(f.agentId)?.name ?? "The agent"} />}
       </div>
     </Modal>
   );

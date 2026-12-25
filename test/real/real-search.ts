@@ -20,13 +20,13 @@ let failed = false;
 try {
   const c = await setupOwner(h);
   let t = performance.now();
-  const cold = await c.post("/api/search/try", { query: "node.js LTS release schedule" });
+  const cold = await c.post("/api/web-search/try", { query: "node.js LTS release schedule" });
   assert.equal(cold.status, 200, JSON.stringify(cold.json));
   console.log(`first search, container start included: ${took(t)}, ${cold.json.results.length} results via ${cold.json.via}`);
   assert.ok(cold.json.results.some((r: any) => /nodejs\.org/.test(r.url)), "nodejs.org is in the first results");
   for (const q of ["weather in Dublin tomorrow", "EU VAT rate Ireland 2026", "how to write a payment reminder email"]) {
     t = performance.now();
-    const r = await c.post("/api/search/try", { query: q });
+    const r = await c.post("/api/web-search/try", { query: q });
     assert.ok(r.json.results?.length >= 3, `${q}: ${JSON.stringify(r.json)}`);
     console.log(`"${q}": ${took(t)}, first: ${r.json.results[0].url}`);
   }

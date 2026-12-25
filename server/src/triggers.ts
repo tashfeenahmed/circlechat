@@ -687,7 +687,7 @@ export class Triggers {
       createdById: t.createdById,
       watch: watchSummary(t),
       quiet: t.quiet,
-      event: t.event ? { appName: t.event.appName, slug: t.event.slug, label: t.event.label, settings: t.event.settings } : null,
+      event: t.event ? { appName: t.event.appName, slug: t.event.slug, source: t.event.source, label: t.event.label, settings: t.event.settings } : null,
       scheduleText: describeTriggerSchedule(t),
       nextRunAt: nextTriggerRunAt(t),
       lastRunAt: lastRun?.ts ?? 0,
@@ -792,7 +792,7 @@ export class Triggers {
       authorId: "",
       kind: "trigger",
       body: `${t.name}${summary ? ": " + summary : ""}`,
-      meta: { triggerId: t.id, replay, final: isFinal || undefined, watch: t.watchUrl ? true : undefined, ...(t.event ? { event: t.event.slug } : {}) },
+      meta: { triggerId: t.id, replay, final: isFinal || undefined, watch: t.watchUrl ? true : undefined, ...(t.event ? { event: t.event.slug, source: t.event.source } : {}) },
     });
   }
   /** Is the agent still busy with an earlier run of this trigger? */
@@ -1549,7 +1549,7 @@ export function minIntervalMinutes(c: Cron): number {
 }
 
 export function describeTriggerSchedule(t: Pick<Trigger, "kind" | "schedule" | "tz" | "runAt"> & { watchUrl?: string; watchConfig?: WatchConfig | null; event?: EventConfig | null }): string {
-  if (t.event) return `${t.event.label} in ${t.event.appName}`;
+  if (t.event) return t.event.label.toLowerCase().includes(t.event.appName.toLowerCase()) ? t.event.label : `${t.event.label} in ${t.event.appName}`;
   if (t.kind !== "schedule") return "";
   if (t.watchUrl) return WATCH_CHECK_LABEL[t.watchConfig?.every ?? "1h"];
   if (t.runAt > 0) return `Once, ${formatInZone(t.runAt, t.tz)}${t.tz ? `, ${t.tz}` : ", server time"}`;

@@ -230,8 +230,24 @@ Bodies for `POST /api/connections`:
 | PATCH | `/api/triggers/:id` | Builder | any of the fields | Re-enabling (`enabled: true`) clears `pausedReason` and `failStreak`. Extending `untilTs` on an ended schedule re-enables it. Updating watch `url`, markers or `ignoreNumbers` resets the stored baseline. |
 | POST | `/api/triggers/:id/check` | Builder | | Runs one page-watch check immediately (rate limited: 5 per minute per trigger, 20 per user). Returns `{ result: { status, checkedAt, changedAt?, error? }, trigger }`. 404 unless it is a watch in a chat you can see. |
 | DELETE | `/api/triggers/:id` | Builder | | |
+| GET | `/api/events/apps` | Builder | `?chatId=&agentId=` | Connected apps that can start this agent in this chat. |
+| GET | `/api/events/types` | Builder | `?chatId=&agentId=&connectionId=` | Events of one app, each with `type`, `name`, `description` and `settings`. |
+| POST | `/api/events` | Builder | `{ name, prompt, chatId, agentId, connectionId, type, settings?, quiet? }` | Makes an app event. It is a trigger with `event` set, so the other trigger routes work with it. `quiet` is `true` unless you send `false`. |
+| POST | `/api/app-events/composio` | None | Signed by Composio | Events for a self-hosted server. 404 until the first catalog event is made. |
+| GET, PUT | `/api/agents/:id/checkin` | Any, Builder | `{ mode: "off" \| "mornings" \| "often" }` | An agent's own check-ins. |
 | GET | `/api/triggers/:id/runs` | Builder | | The last 50 runs, each with `status`, `summary`, `error` and `ts`. |
 | POST | `/api/trigger-runs/:id/replay` | Builder | | Fires the trigger again with that run's body. |
+
+## Web search
+
+All admin only.
+
+| Method | Path | Body | Notes |
+|---|---|---|---|
+| GET | `/api/web-search` | | Search tools in order, with `hasKey` but never the key. |
+| PATCH | `/api/web-search` | `{ enabled?, builtin? }` | Turn web search, or only the built-in search, on or off. |
+| PUT, PATCH, DELETE | `/api/web-search/providers/:id` | | Add, change or remove a search tool. |
+| POST | `/api/web-search/try` | `{ query }` | Run one search now. |
 
 ## Tool log
 

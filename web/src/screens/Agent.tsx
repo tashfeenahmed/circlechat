@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Agent profile, the live session view ("Watch"), and adding or importing an agent.
+import { CheckinCard } from "./Events.tsx";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import {
   api,
@@ -551,6 +552,8 @@ export function ProfileScreen({ id, tab = "profile" }: { id: string; tab?: "prof
               }}
             />
           )}
+
+          <CheckinCard agentId={a.id} name={a.name} isBuilder={isBuilder} />
 
           <div className="sect">Engine and session</div>
           <div className="group">

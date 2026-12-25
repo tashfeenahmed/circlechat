@@ -123,7 +123,7 @@ test("an agent makes an event by asking, and starts by itself when mail comes in
     assert.equal(up.headers.authorization, "Bearer tok");
     const card = (await x.msgs()).find((m) => m.kind === "schedule");
     assert.equal(card.meta.event.appName, "Gmail");
-    assert.equal(card.meta.scheduleText, "New Gmail Message Received in Gmail");
+    assert.equal(card.meta.scheduleText, "New Gmail Message Received");
     const t = x.h.app.triggers.list()[0];
     assert.equal(t.eventRemote, "ti_1");
     assert.equal(t.requestedBy.length > 0, true);
@@ -145,7 +145,7 @@ test("an agent makes an event by asking, and starts by itself when mail comes in
     assert.equal((await fetch(`${x.h.url}/hooks/${t.id}`, { method: "POST", body: "{}" })).status, 404);
 
     // pause, resume, list, delete
-    assert.match(await x.say("!tool schedule_list {}"), /New invoices \| New Gmail Message Received in Gmail \| active/);
+    assert.match(await x.say("!tool schedule_list {}"), /New invoices \| New Gmail Message Received \| active/);
     assert.match(await x.say(`!tool schedule_update {"id":"${t.id}","cron":"0 9 * * *"}`), /has no time/);
     await x.say(`!tool schedule_update {"id":"${t.id}","enabled":false}`);
     assert.equal(x.h.app.events.receiveCatalog({ id: "e10", triggerId: "ti_1", data: mail(4) }), 0);

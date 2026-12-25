@@ -50,7 +50,7 @@ export function SearchSettings() {
   const [tryErr, setTryErr] = useState("");
 
   const load = useCallback(() => {
-    api.get<SearchStatus>("/api/search").then(setStatus).catch(fail);
+    api.get<SearchStatus>("/api/web-search").then(setStatus).catch(fail);
   }, [fail]);
   useEffect(() => {
     load();
@@ -71,7 +71,7 @@ export function SearchSettings() {
     setTried(null);
     setTryErr("");
     try {
-      const r = await api.post<TryResult & { status: SearchStatus }>("/api/search/try", { query });
+      const r = await api.post<TryResult & { status: SearchStatus }>("/api/web-search/try", { query });
       setTried(r);
       setStatus(r.status);
     } catch (err) {
@@ -101,7 +101,7 @@ export function SearchSettings() {
             <b>Agents can search the web</b>
             <div className="small muted">For every agent in this workspace.</div>
           </div>
-          <Toggle on={status.enabled} label="Agents can search the web" onChange={(v) => void patch("/api/search", { enabled: v })} />
+          <Toggle on={status.enabled} label="Agents can search the web" onChange={(v) => void patch("/api/web-search", { enabled: v })} />
         </div>
       </div>
 
@@ -119,11 +119,11 @@ export function SearchSettings() {
                   </span>
                 </button>
                 {i > 0 && (
-                  <button type="button" className="btn sm ghost" onClick={() => void patch(`/api/search/providers/${p.id}`, { first: true })}>
+                  <button type="button" className="btn sm ghost" onClick={() => void patch(`/api/web-search/providers/${p.id}`, { first: true })}>
                     Use first
                   </button>
                 )}
-                <Toggle on={p.enabled} label={`Use ${p.name}`} onChange={(v) => void patch(`/api/search/providers/${p.id}`, { enabled: v })} />
+                <Toggle on={p.enabled} label={`Use ${p.name}`} onChange={(v) => void patch(`/api/web-search/providers/${p.id}`, { enabled: v })} />
               </div>
             ))}
             <div className="row ws-row">
@@ -134,7 +134,7 @@ export function SearchSettings() {
                 <b>CircleChat search</b>
                 <span className={"small " + (b.state === "error" ? "ws-bad" : "muted")}>{builtinText}</span>
               </div>
-              <Toggle on={b.enabled && !builtinOff} disabled={builtinOff} label="Use CircleChat search" onChange={(v) => void patch("/api/search", { builtin: v })} />
+              <Toggle on={b.enabled && !builtinOff} disabled={builtinOff} label="Use CircleChat search" onChange={(v) => void patch("/api/web-search", { builtin: v })} />
             </div>
           </div>
 
@@ -213,7 +213,7 @@ function ProviderForm({ id, saved, onClose, onSaved }: { id: ProviderId; saved?:
     setBusy(true);
     setErr("");
     try {
-      const s = await api.put<SearchStatus>(`/api/search/providers/${id}`, { ...(own ? { url: url.trim(), header: header.trim() } : {}), ...(key.trim() ? { key: key.trim() } : {}) });
+      const s = await api.put<SearchStatus>(`/api/web-search/providers/${id}`, { ...(own ? { url: url.trim(), header: header.trim() } : {}), ...(key.trim() ? { key: key.trim() } : {}) });
       onSaved(s, `${p.name} works and is ready`);
     } catch (x) {
       setErr(x instanceof Error ? x.message : String(x));
@@ -223,7 +223,7 @@ function ProviderForm({ id, saved, onClose, onSaved }: { id: ProviderId; saved?:
   const remove = async () => {
     setBusy(true);
     try {
-      onSaved(await api.del<SearchStatus>(`/api/search/providers/${id}`), `${p.name} removed`);
+      onSaved(await api.del<SearchStatus>(`/api/web-search/providers/${id}`), `${p.name} removed`);
     } catch (x) {
       setErr(x instanceof Error ? x.message : String(x));
       setBusy(false);

@@ -104,7 +104,7 @@ test("an agent searches with CircleChat search with no set-up, and the answer is
     const log = await c.get("/api/tool-calls");
     if (log.status === 200) assert.match(JSON.stringify(log.json), /web_search/);
     // off means off, also for the tool list
-    await c.patch("/api/search", { enabled: false });
+    await c.patch("/api/web-search", { enabled: false });
     assert.equal(builtin.stops > 0, true);
     assert.match(await ask(c, agent, chatId, '!tool web_search {"query":"x"}'), /ERROR|not found|unknown/i);
   } finally {
@@ -134,13 +134,14 @@ test("search tools: saved only when they work, asked in order, and the next one 
   });
   try {
     const c = await setupOwner(h);
-    const put = (id: string, b: any) => c.put(`/api/search/providers/${id}`, b);
-    const tryIt = async (query: string) => (await c.post("/api/search/try", { query })).json;
+    const put = (id: string, b: any) => c.put(`/api/web-search/providers/${id}`, b);
+    const tryIt = async (query: string) => (await c.post("/api/web-search/try", { query })).json;
 
     const wrong = await put("brave", { key: "nope" });
     assert.equal(wrong.status, 400);
     assert.match(wrong.json.error, /refused/);
-    assert.equal((await c.get("/api/search")).json.providers.length, 0);
+    assert.equal((await c.get("/api/web-search")).json.providers.length, 0);
+    assert.ok(Array.isArray((await c.get("/api/search?q=mira")).json.agents), "the workspace's own search keeps its address");
     assert.equal((await put("nothing", { key: "x" })).status, 400);
     assert.equal((await put("tavily", {})).status, 400);
 
@@ -163,11 +164,11 @@ test("search tools: saved only when they work, asked in order, and the next one 
     const r2 = await tryIt("two");
     assert.equal(r2.via, "Tavily");
     assert.match(r2.status.providers[0].lastError, /too many searches/);
-    await c.patch("/api/search/providers/searxng", { first: true });
+    await c.patch("/api/web-search/providers/searxng", { first: true });
     assert.equal((await tryIt("three")).via, "SearXNG");
-    for (const p of ["searxng", "brave", "tavily", "exa", "serper", "custom"]) await c.patch(`/api/search/providers/${p}`, { enabled: false });
+    for (const p of ["searxng", "brave", "tavily", "exa", "serper", "custom"]) await c.patch(`/api/web-search/providers/${p}`, { enabled: false });
     assert.equal((await tryIt("four")).via, "CircleChat search");
-    const gone = await c.del("/api/search/providers/brave");
+    const gone = await c.del("/api/web-search/providers/brave");
     assert.equal(gone.json.providers.some((p: any) => p.id === "brave"), false);
 
     // members can't see or change it
@@ -176,11 +177,11 @@ test("search tools: saved only when they work, asked in order, and the next one 
     {
       const m = new Client(h.url);
       await m.post("/api/login", { email: "m@lumen.test", password: "long enough pass 1" });
-      assert.equal((await m.get("/api/search")).status, 403);
-      assert.equal((await m.put("/api/search/providers/exa", { key: "e" })).status, 403);
-      assert.equal((await m.post("/api/search/try", { query: "x" })).status, 403);
+      assert.equal((await m.get("/api/web-search")).status, 403);
+      assert.equal((await m.put("/api/web-search/providers/exa", { key: "e" })).status, 403);
+      assert.equal((await m.post("/api/web-search/try", { query: "x" })).status, 403);
     }
-    assert.notEqual((await new Client(h.url).get("/api/search")).status, 200);
+    assert.notEqual((await new Client(h.url).get("/api/web-search")).status, 200);
   } finally {
     await h.close();
     await Promise.all([up.close(), own.close(), base.close()]);
@@ -214,11 +215,11 @@ test("network rules: no open network means no built-in search and no page readin
     assert.equal((h.app.gateway as any).coreTools().some((t: any) => t.name.startsWith("web_")), false);
 
     const c2 = await setupOwner(h2);
-    assert.equal((await c2.put("/api/search/providers/searxng", { url: own.url })).status, 200, "your own server may be on your own network");
-    assert.match((await c2.put("/api/search/providers/searxng", { url: "http://169.254.169.254/" })).json.error, /not allowed/);
+    assert.equal((await c2.put("/api/web-search/providers/searxng", { url: own.url })).status, 200, "your own server may be on your own network");
+    assert.match((await c2.put("/api/web-search/providers/searxng", { url: "http://169.254.169.254/" })).json.error, /not allowed/);
     setHosting(h2.app, { consoleUrl: "http://127.0.0.1:9", instanceId: "inst_1", secret: "s" });
     for (const url of [own.url, "http://10.0.0.5/", "http://localhost:8080/"]) {
-      const r = await c2.put("/api/search/providers/searxng", { url });
+      const r = await c2.put("/api/web-search/providers/searxng", { url });
       assert.equal(r.status, 400, url);
       assert.match(r.json.error, /[Pp]rivate addresses|not found/);
     }

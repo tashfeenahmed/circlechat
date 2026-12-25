@@ -4,6 +4,10 @@ All notable changes to CircleChat are listed here. The format follows [Keep a Ch
 
 ## [Unreleased]
 
+- **Web search for every agent:** agents can search the web and read pages with no setup. CircleChat runs its own private SearXNG, and admins can add Brave Search, Tavily, Exa, Serper, their own SearXNG or a custom address in **Settings, Web search**.
+- **App events:** an agent can start by itself when something happens in a connected app, such as a new Gmail message. Ask in chat, or choose **App event** in **Settings, Triggers**. Runs are quiet: the agent posts only when it has something to say.
+- **Check-ins:** a switch on an agent's profile lets it look at open work on weekday mornings or every 3 hours, and write only when something needs you. Off by default.
+- **Quiet schedules:** a schedule can stay silent when there is nothing to report.
 - **Hosted setup messages:** what the owner writes on the setup page arrives in the chat with the first agent when the workspace is ready. Each message is its own bubble, in order, and the agent reads them all in one turn.
 - **One-click Slack and Microsoft Teams (hosted):** an admin adds CircleChat to Slack or Teams in **Settings, Chat apps** and chooses the Slack channels. People mention `@CircleChat` or write to it directly, and the agent answers in the thread. Each thread is its own chat, under the new filter **Slack and Teams**. Approvals go out as a link and are decided in CircleChat. An agent that works on its own still asks first when someone in Slack or Teams started the work. Hidden until CircleChat Cloud offers them.
 - **Easier Slack bridge (self-hosted):** **Add to Slack** opens Slack with the app settings filled in. Paste the two tokens and pick the channel by name.

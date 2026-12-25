@@ -568,6 +568,14 @@ export interface WatchSummary {
   lastError: string;
   hasBaseline: boolean;
 }
+/** Something in a connected app that starts an agent. */
+export interface AppEvent {
+  appName: string;
+  slug: string;
+  source: "catalog" | "gmail" | "outlook";
+  label: string;
+  settings: Record<string, unknown>;
+}
 export interface Schedule {
   id: string;
   kind: "webhook" | "schedule";
@@ -586,6 +594,7 @@ export interface Schedule {
   createdById: string;
   requestedBy: string;
   watch?: WatchSummary | null;
+  event?: AppEvent | null;
   scheduleText: string;
   nextRunAt: number | null;
 }

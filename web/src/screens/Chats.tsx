@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Chat list, conversation, composer with @mentions, group info drawer, new chat.
+import { EventLogo, eventSettingsText } from "./Events.tsx";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ClipboardEvent as RCE, type CSSProperties, type DragEvent as RDE, type KeyboardEvent as RKE, type MutableRefObject, type ReactNode, type TouchEvent as RTE } from "react";
-import { api, loadTemplates, uploadChatFile, type Agent, type AgentTemplate, type Approval, type Chat, type Member, type Message, type MessageFile, type ReactionSummary, type Schedule, type Task } from "../api.ts";
+import { api, loadTemplates, uploadChatFile, type Agent, type AgentTemplate, type AppEvent, type Approval, type Chat, type Member, type Message, type MessageFile, type ReactionSummary, type Schedule, type Task } from "../api.ts";
 import { clampDraft, MAX_DRAFT_LEN } from "../drafts.ts";
 import { isOwnWords, pickInitialChat, startersToShow, type StarterTask } from "../starters.ts";
 import { useBus, useStore, isPhone, usePhone } from "../store.tsx";
@@ -2005,7 +2006,7 @@ function CentredNote({ m }: { m: Message }) {
   if (m.kind === "trigger")
     return (
       <div className="pill-c note">
-        <Icon n={m.meta?.watch ? "globe" : "zap"} size="sm" className="ic-sm" />
+        {m.meta?.event ? <EventLogo slug={m.meta.event} source={m.meta.source} size={18} /> : <Icon n={m.meta?.watch ? "globe" : "zap"} size="sm" className="ic-sm" />}
         {m.meta.replay ? "Replayed: " : ""}
         {m.body}
       </div>
@@ -2279,6 +2280,7 @@ function ScheduleCard({ m, dm }: { m: Message; dm: boolean }) {
   const nextRunAt = meta.nextRunAt ? Number(meta.nextRunAt) : null;
   const requestedBy = String(meta.requestedBy ?? "");
   const watch = meta.watch as { url?: string; host?: string; every?: WatchInterval; lastCheckedAt?: number; lastChangedAt?: number; lastError?: string } | null | undefined;
+  const event = meta.event as AppEvent | null | undefined;
   const canManage = !deleted && !!triggerId && (isBuilder || (!!requestedBy && requestedBy === me.id));
   const st = scheduleStatus({ enabled, pausedReason, deleted });
   const canResume = !enabled && !deleted && pausedReason !== "ended";
@@ -2298,7 +2300,7 @@ function ScheduleCard({ m, dm }: { m: Message; dm: boolean }) {
     setBusy(true);
     try {
       await api.del(`/api/chats/${m.chatId}/schedules/${triggerId}`);
-      toast(watch ? "Watch deleted" : "Schedule deleted");
+      toast(watch ? "Watch deleted" : event ? "Event deleted" : "Schedule deleted");
     } catch (e) {
       fail(e);
     } finally {
@@ -2309,7 +2311,11 @@ function ScheduleCard({ m, dm }: { m: Message; dm: boolean }) {
   return (
     <div className={"card sched-card" + (deleted ? " dim" : "")}>
       <div className="card-h sched-head">
-        <Icon n={watch ? "globe" : runAt > 0 ? "clock" : "calendar"} size="sm" style={{ color: "var(--ink-2)" }} />
+        {event ? (
+          <EventLogo slug={event.slug} source={event.source} size={26} label={event.appName} />
+        ) : (
+          <Icon n={watch ? "globe" : runAt > 0 ? "clock" : "calendar"} size="sm" style={{ color: "var(--ink-2)" }} />
+        )}
         <span className="grow ellip">{meta.name || m.body || (watch ? "Page watch" : "Schedule")}</span>
         {!dm && ownerAgent && (
           <span className="sched-agent">
@@ -2333,6 +2339,7 @@ function ScheduleCard({ m, dm }: { m: Message; dm: boolean }) {
         ) : (
           <div className="sched-meta">
             <div>{meta.scheduleText || meta.schedule || "Schedule"}</div>
+            {event && eventSettingsText(event) && <div className="small muted" style={{ overflowWrap: "anywhere" }}>{eventSettingsText(event)}</div>}
             {enabled && !runAt && nextRunAt && <div className="small muted">Next run: {formatInZone(nextRunAt, tz)}</div>}
             {!runAt && untilTs > 0 && pausedReason !== "ended" && <div className="small muted">Ends {formatDateInZone(untilTs, tz)}</div>}
           </div>
@@ -3624,7 +3631,7 @@ function GroupInfo({ chat, onClose }: { chat: Chat; onClose: () => void }) {
   const deleteSchedule = async (s: Schedule) => {
     try {
       await api.del(`/api/chats/${chat.id}/schedules/${s.id}`);
-      toast("Schedule deleted");
+      toast(s.event ? "Event deleted" : "Schedule deleted");
       loadSchedules();
     } catch (e) {
       fail(e);
@@ -3744,9 +3751,9 @@ function GroupInfo({ chat, onClose }: { chat: Chat; onClose: () => void }) {
             </div>
           )}
         </div>
-        <div className="sect">Schedules</div>
+        <div className="sect">Schedules and events</div>
         <div className="sched-panel-list">
-          {schedules.length === 0 && <div className="sched-panel-empty small muted">No schedules in this chat.</div>}
+          {schedules.length === 0 && <div className="sched-panel-empty small muted">No schedules or events in this chat.</div>}
           {schedules.map((s) => {
             const st = scheduleStatus(s);
             const canManage = isBuilder || (!!s.requestedBy && s.requestedBy === me.id);

@@ -2925,11 +2925,11 @@ export function buildApi(app: App): Hono<Env> {
       throw bad((e as Error).message.replace(/^./, (x) => x.toUpperCase()));
     }
   };
-  api.get("/api/search", async (c) => {
+  api.get("/api/web-search", async (c) => {
     requireRole(c.get("user"), "admin");
     return c.json(await app.web.status());
   });
-  api.patch("/api/search", async (c) => {
+  api.patch("/api/web-search", async (c) => {
     requireRole(c.get("user"), "admin");
     const b = await c.req.json();
     app.web.setEnabled({
@@ -2938,7 +2938,7 @@ export function buildApi(app: App): Hono<Env> {
     });
     return c.json(await app.web.status());
   });
-  api.put("/api/search/providers/:id", async (c) => {
+  api.put("/api/web-search/providers/:id", async (c) => {
     requireRole(c.get("user"), "admin");
     const b = await c.req.json();
     await searchCall(() =>
@@ -2951,7 +2951,7 @@ export function buildApi(app: App): Hono<Env> {
     );
     return c.json(await app.web.status());
   });
-  api.patch("/api/search/providers/:id", async (c) => {
+  api.patch("/api/web-search/providers/:id", async (c) => {
     requireRole(c.get("user"), "admin");
     const b = await c.req.json();
     await searchCall(() => {
@@ -2960,13 +2960,13 @@ export function buildApi(app: App): Hono<Env> {
     });
     return c.json(await app.web.status());
   });
-  api.delete("/api/search/providers/:id", async (c) => {
+  api.delete("/api/web-search/providers/:id", async (c) => {
     requireRole(c.get("user"), "admin");
     app.web.removeProvider(c.req.param("id"));
     return c.json(await app.web.status());
   });
   /** A real search, so an admin sees that it works. */
-  api.post("/api/search/try", async (c) => {
+  api.post("/api/web-search/try", async (c) => {
     requireRole(c.get("user"), "admin");
     const b = await c.req.json();
     const out = await searchCall(() => app.web.search({ query: String(b.query ?? ""), limit: 5 }));
@@ -3810,6 +3810,7 @@ export function buildApi(app: App): Hono<Env> {
         untilTs,
         runAt,
         filter: b.filter ?? {},
+        quiet: b.quiet === true,
         chatId,
         agentId: svc.agent(need(b.agentId, "agentId"))?.id ?? b.agentId,
         prompt: String(need(b.prompt, "prompt")).slice(0, 4000),
