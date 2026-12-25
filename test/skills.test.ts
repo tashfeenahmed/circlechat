@@ -494,6 +494,24 @@ test("import: a file or a zip, and zips that attack", async () => {
     const add = await owner.post("/api/skills/import", { previewId: one.json.preview.id, picks: [0] });
     assert.deepEqual([add.json.skills[0].name, add.json.skills[0].source], ["triage", "imported"]);
     assert.equal((await owner.post("/api/skills/import", { previewId: one.json.preview.id, picks: [0] })).status, 409, "and works once");
+    // sample passwords in example commands are fine, real ones are not
+    for (const [line, ok] of [
+      ["qpdf --password=mypassword --decrypt a.pdf b.pdf", true],
+      ['open(f, password="your_password")', true],
+      ["password = os.environ['PW']", true],
+      ["password=$PW", true],
+      ["password: <the password>", true],
+      ["password=getpass()", true],
+      ["qpdf --password=secret123 --decrypt a.pdf b.pdf", true],
+      ["password: hunter2222", false],
+      ['password="Str0ng!pass"', false],
+      ["password: mypassword99x", false],
+      ["password=mypassword then password=hunter2222", false],
+      ["token ghp_abcdefghijklmnopqrstuvwxyz012345", false],
+    ] as const) {
+      const p = (await upload(owner, `${MD}\n${line}`, "x.md")).json.preview;
+      assert.equal(p.skills[0].problem === "", ok, line);
+    }
     // no "when to use it", or a secret: shown, but cannot be added
     for (const [md, re] of [["# Only a title\ntext", /when to use/], [MD + "\npassword: hunter2222", /password or key/]] as const) {
       const p = (await upload(owner, md, "x.md")).json.preview;
@@ -537,6 +555,8 @@ test("import: a file or a zip, and zips that attack", async () => {
     await attack(rawZip([{ path: "s/SKILL.md", data: zeros }]), /too large/);
     const bomb = (await upload(owner, rawZip([skill, { path: "s/big.txt", data: zeros }]), "a.zip")).json.preview;
     assert.deepEqual(bomb.skills[0].skipped, ["big.txt (too large)"]);
+    const mixed = (await upload(owner, rawZip([skill, { path: "huge/SKILL.md", data: zeros }]), "a.zip")).json.preview;
+    assert.deepEqual(mixed.skills.map((x: any) => [x.title, x.problem]), [["huge", "Its SKILL.md is too large."], [bomb.skills[0].title, ""]], "one skill that is too large does not stop the others");
     await attack(good.subarray(0, good.length - 30), /not a zip|damaged/);
     await attack(Buffer.concat([Buffer.from("PK\x03\x04"), Buffer.alloc(100)]), /not a zip/);
     await attack(rawZip([{ path: "README.md" }]), /no SKILL\.md/);

@@ -69,8 +69,15 @@ function skillsFrom(entries: ZipEntry[], under: string, rootName: string): { ski
   for (const dir of dirs.slice(0, MAX_SKILLS_PER_IMPORT)) {
     const mine = inside.filter((e) => ownerOf(e.path) === dir);
     const main = mine.find(isSkillMd)!;
-    const md = textOf(main.read(MAX_LIBRARY_FILE_BYTES));
-    if (md === null) throw new SkillError(`${main.path} is not a text file.`);
+    // with several skills, one that can't be read must not stop the others
+    const alone = dirs.length === 1;
+    const md = !alone && main.size > MAX_LIBRARY_FILE_BYTES ? null : textOf(main.read(MAX_LIBRARY_FILE_BYTES));
+    if (md === null) {
+      if (alone) throw new SkillError(`${main.path} is not a text file.`);
+      const problem = main.size > MAX_LIBRARY_FILE_BYTES ? "Its SKILL.md is too large." : "Its SKILL.md is not a text file.";
+      skills.push({ ...checked({ name: slugName(basename(dir)), title: basename(dir), description: "", body: "", files: [], skipped: [] }), problem });
+      continue;
+    }
     left -= main.size;
     const files: SkillTextFile[] = [];
     const skipped: string[] = [];

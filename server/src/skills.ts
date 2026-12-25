@@ -69,6 +69,11 @@ export class SkillError extends Error {
 
 const SECRET_TEXT = "This skill has text that looks like a password or key, so it was not saved. Take it out first. Keys belong in Settings, not in a skill.";
 
+// Skills often hold sample commands. "--password=mypassword", "password=$PW" or "password=None" is no secret.
+const SAMPLE_PASSWORD =
+  /\bpassword\s*[:=]\s*["'`]?(?:(?:your|my|user|owner|new|old|the|a|some)?[-_ ]?(?:password|passwd|secret)\d{0,3}\b|[$<{[*]|x{3,}|\.{3}|changeme\b|example\b|none\b|null\b|undefined\b|true\b|false\b|str\b|string\b|[a-z_]\w*(?:\.\w+)*[([]|(?:os|process|env|args|config|self|this)\.)/gi;
+const holdsSecret = (text: string): boolean => looksSecret(text.replace(SAMPLE_PASSWORD, " "));
+
 export function slugName(raw: string): string {
   return String(raw ?? "")
     .normalize("NFKD")
@@ -126,7 +131,7 @@ export function cleanContent(raw: { title?: unknown; description?: unknown; body
   if (!body) throw new SkillError("Write the steps.");
   if (body.length > MAX_SKILL_BODY) throw new SkillError(`The steps can have at most ${MAX_SKILL_BODY} characters.`);
   const files = cleanFiles(raw.files);
-  if ([title, description, body, ...files.flatMap((f) => [f.path, f.content])].some(looksSecret)) throw new SkillError(SECRET_TEXT);
+  if ([title, description, body, ...files.flatMap((f) => [f.path, f.content])].some(holdsSecret)) throw new SkillError(SECRET_TEXT);
   return { title, description, body, files };
 }
 
