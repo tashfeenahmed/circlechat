@@ -59,6 +59,7 @@ import {
   WorkingMark,
   withMentions,
 } from "../ui/ui.tsx";
+import { SkillCard, SkillLabel, UsedSkills, useSkillPicker, withoutCommand } from "../ui/skillParts.tsx";
 
 // ================================================================ list column
 type ChatFilter = "all" | "groups" | "agents" | "people" | "outside";
@@ -1703,6 +1704,7 @@ function Bubble({
   const hasBody = !!m.body.trim();
   let content: ReactNode;
   if (m.kind === "plan") content = <PlanCard m={m} />;
+  else if (m.kind === "approval" && ap?.detail?.skill) content = <SkillCard ap={ap} />;
   else if (m.kind === "approval") content = <ApprovalCard m={m} ap={ap} />;
   else if (m.kind === "schedule") content = <ScheduleCard m={m} dm={dm} />;
   else if (m.kind === "page") content = <PageCard m={m} />;
@@ -1720,7 +1722,8 @@ function Bubble({
                 <span className="rq-text">{rt.excerpt}</span>
               </button>
             )}
-            {hasBody && (renderMd ? <Markdown text={m.body} onOpenImage={openMdImage} /> : withMentions(m.body))}
+            {hasBody && !a && m.meta?.skill && <SkillLabel skill={m.meta.skill} />}
+            {hasBody && !a && m.meta?.skill ? withMentions(withoutCommand(m.body)) : hasBody && (renderMd ? <Markdown text={m.body} onOpenImage={openMdImage} /> : withMentions(m.body))}
             {images.length > 0 && (
               <div className={"att-imgs" + (images.length === 1 ? " single" : " grid") + (hasBody || rt ? " after" : "")}>
                 {images.map((f, idx) => (
@@ -1942,6 +1945,7 @@ function Bubble({
           </span>
         )}
         {content}
+        {a && Array.isArray(m.meta?.skills) && <UsedSkills skills={m.meta.skills} />}
         {reactions.length > 0 && (
           <div className="rx-row">
             {reactions.map((r) => (
@@ -3163,7 +3167,10 @@ function Composer({
 
   const matches = useMemo(() => (mention ? filterMentionAgents(agents, mention.q, chat.kind === "group") : []), [mention, agents, chat.kind]);
 
+  const slash = useSkillPicker({ agents, text, setText: updateText, ta });
+
   const detect = (value: string, caret: number) => {
+    slash.detect(value, caret);
     const m = detectMentionQuery(value, caret);
     setMention(m);
     if (m) setSel(0);
@@ -3256,6 +3263,15 @@ function Composer({
         insertMentionAtCursor();
       },
     },
+    {
+      id: "skill",
+      icon: "book",
+      label: "Use a skill",
+      onSelect: () => {
+        setPlusOpen(false);
+        slash.open();
+      },
+    },
   ];
 
   const uploading = attachments.some((a) => a.status === "uploading");
@@ -3275,6 +3291,7 @@ function Composer({
       clearDraft(chat.id);
       setText("");
       setMention(null);
+      slash.close();
       setTypingDraftChatId("");
       for (const a of attachmentsRef.current) if (a.previewUrl) URL.revokeObjectURL(a.previewUrl);
       setAttachments([]);
@@ -3287,6 +3304,7 @@ function Composer({
     }
   };
   const onKey = (e: RKE<HTMLTextAreaElement>) => {
+    if (slash.onKey(e)) return;
     if (mention && (matches.length > 0 || e.key === "Escape")) {
       if (e.key === "ArrowDown") {
         e.preventDefault();
@@ -3326,6 +3344,7 @@ function Composer({
 
   return (
     <div style={{ position: "relative" }}>
+      {slash.popover}
       {mention && (
         <MentionPopover
           agents={agents}
@@ -3542,6 +3561,7 @@ function Composer({
               maxLength={MAX_DRAFT_LEN}
               placeholder={placeholder}
               aria-label="Message"
+              {...slash.aria}
               onChange={(e) => {
                 selRef.current = { start: e.target.selectionStart, end: e.target.selectionEnd };
                 updateText(e.target.value);
@@ -3560,6 +3580,7 @@ function Composer({
                 recordSelection();
                 setTypingDraftChatId("");
                 setTimeout(() => setMention(null), 150);
+                slash.close();
               }}
             />
             {canDictate && (

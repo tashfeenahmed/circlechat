@@ -18,6 +18,7 @@ import {
 import { useBus, usePhone, useStore } from "../store.tsx";
 import { cropSquareAvatar } from "../ui/avatarCrop.ts";
 import { diffLines } from "../ui/diff.ts";
+import { UsedSkillLine } from "../ui/skillParts.tsx";
 import {
   APP_NAMES,
   AUTONOMY,
@@ -960,6 +961,7 @@ interface Line {
   text: string;
   detail?: string;
   status?: string;
+  skill?: ActivityEntry["skill"];
 }
 function toLines(entries: ActivityEntry[]): Line[] {
   const out: Line[] = [];
@@ -983,7 +985,7 @@ function toLines(entries: ActivityEntry[]): Line[] {
       return;
     }
     if (e.kind === "tool" && e.toolCallId) toolIdx.set(e.toolCallId, out.length);
-    out.push({ key: `${e.ts}-${i}`, kind: e.kind, ts: e.ts, text: e.text, detail: e.detail, status: e.status });
+    out.push({ key: `${e.ts}-${i}`, kind: e.kind, ts: e.ts, text: e.text, detail: e.detail, status: e.status, skill: e.skill });
   });
   return out;
 }
@@ -1004,6 +1006,10 @@ function TermLine({ l }: { l: Line }) {
       body = <span className="tdim">{l.text}</span>;
       break;
     case "tool": {
+      if (l.skill) {
+        body = <UsedSkillLine skill={l.skill} />;
+        break;
+      }
       const st = l.status ?? "";
       const cls = st === "completed" ? "tg" : st === "failed" ? "tr" : "ty";
       body = (
@@ -1951,7 +1957,7 @@ function ImportModal({ onClose }: { onClose: () => void }) {
         raw: data,
         agent: data.agent,
         memoriesCount: Array.isArray(data.memories) ? data.memories.length : 0,
-        skillsCount: Array.isArray(data.skills) ? data.skills.length : 0,
+        skillsCount: (Array.isArray(data.skills) ? data.skills.length : 0) + (Array.isArray(data.librarySkills) ? data.librarySkills.length : 0),
       });
     } catch {
       setFileErr("Could not read that file as JSON.");
