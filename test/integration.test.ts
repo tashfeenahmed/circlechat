@@ -629,7 +629,7 @@ test("end date: final run note, automatic switch-off, and extending", async () =
   assert.equal((await c.get(`/api/triggers/${s.id}/runs`)).json.runs.length, 2, "run history kept");
 
   // Extend the end date: re-enables and can fire again
-  const extendedUntil = new Date("2026-12-10T12:00:00Z").getTime();
+  const extendedUntil = new Date("2099-12-10T12:00:00Z").getTime();
   const ext = (await c.patch(`/api/triggers/${s.id}`, { untilTs: extendedUntil })).json.trigger;
   assert.equal(ext.enabled, true);
   assert.equal(ext.pausedReason, "");
