@@ -2912,6 +2912,62 @@ export function buildApi(app: App): Hono<Env> {
   };
 
   // ---------------------------------------------------------------- Composio app catalog
+  // ---------------------------------------------------------------- web search
+  const searchCall = async <T>(run: () => T | Promise<T>): Promise<T> => {
+    try {
+      return await run();
+    } catch (e) {
+      throw bad((e as Error).message.replace(/^./, (x) => x.toUpperCase()));
+    }
+  };
+  api.get("/api/search", async (c) => {
+    requireRole(c.get("user"), "admin");
+    return c.json(await app.web.status());
+  });
+  api.patch("/api/search", async (c) => {
+    requireRole(c.get("user"), "admin");
+    const b = await c.req.json();
+    app.web.setEnabled({
+      ...(typeof b.enabled === "boolean" ? { enabled: b.enabled } : {}),
+      ...(typeof b.builtin === "boolean" ? { builtin: b.builtin } : {}),
+    });
+    return c.json(await app.web.status());
+  });
+  api.put("/api/search/providers/:id", async (c) => {
+    requireRole(c.get("user"), "admin");
+    const b = await c.req.json();
+    await searchCall(() =>
+      app.web.saveProvider({
+        id: c.req.param("id"),
+        ...(typeof b.url === "string" ? { url: b.url } : {}),
+        ...(typeof b.key === "string" ? { key: b.key } : {}),
+        ...(typeof b.header === "string" ? { header: b.header } : {}),
+      }),
+    );
+    return c.json(await app.web.status());
+  });
+  api.patch("/api/search/providers/:id", async (c) => {
+    requireRole(c.get("user"), "admin");
+    const b = await c.req.json();
+    await searchCall(() => {
+      if (typeof b.enabled === "boolean") app.web.toggleProvider(c.req.param("id"), b.enabled);
+      if (b.first === true) app.web.makeFirst(c.req.param("id"));
+    });
+    return c.json(await app.web.status());
+  });
+  api.delete("/api/search/providers/:id", async (c) => {
+    requireRole(c.get("user"), "admin");
+    app.web.removeProvider(c.req.param("id"));
+    return c.json(await app.web.status());
+  });
+  /** A real search, so an admin sees that it works. */
+  api.post("/api/search/try", async (c) => {
+    requireRole(c.get("user"), "admin");
+    const b = await c.req.json();
+    const out = await searchCall(() => app.web.search({ query: String(b.query ?? ""), limit: 5 }));
+    return c.json({ via: out.via, results: out.results, status: await app.web.status() });
+  });
+
   api.get("/api/catalog/status", async (c) => {
     const u = c.get("user");
     await app.composio.ensureMeta();

@@ -9,6 +9,8 @@ import type { AddressInfo } from "node:net";
 import { App, newMasterKey } from "../server/src/app.ts";
 import type { MailClientFactory } from "../server/src/bridges/mailbox.ts";
 import { createHttpServer } from "../server/src/server.ts";
+import type { BuiltinSearch, SearchProviderId } from "../server/src/websearch.ts";
+import type { WatchDeps } from "../server/src/watch.ts";
 import type { BrowserBackend } from "../server/src/browser/types.ts";
 import type { EngineContext, LaunchSpec } from "../server/src/agents/engines.ts";
 
@@ -54,6 +56,10 @@ export async function startApp(
     composioRetryBaseMs?: number;
     composioEnvKey?: () => string;
     webDistDir?: string;
+    searchBuiltin?: BuiltinSearch | null;
+    searchProviderBase?: Partial<Record<SearchProviderId, string>>;
+    searchAllowLoopback?: boolean;
+    searchWatchDeps?: WatchDeps;
   } = {},
 ): Promise<Harness> {
   if (opts.baseDir) mkdirSync(opts.baseDir, { recursive: true });
@@ -92,6 +98,10 @@ export async function startApp(
     composioFetch: opts.composioFetch,
     composioRetryBaseMs: opts.composioRetryBaseMs ?? 20,
     composioEnvKey: opts.composioEnvKey ?? (() => ""),
+    searchBuiltin: opts.searchBuiltin ?? null, // never real Docker in tests
+    searchProviderBase: opts.searchProviderBase,
+    searchAllowLoopback: opts.searchAllowLoopback,
+    searchWatchDeps: opts.searchWatchDeps,
   });
   const server = createHttpServer(app, { webDistDir: opts.webDistDir });
   await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));

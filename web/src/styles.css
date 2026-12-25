@@ -2666,3 +2666,20 @@ mark { background: #FFF1B8; border-radius: 3px; color: inherit; }
   }
   .pub-footer { padding: 18px 0 0 !important; }
 }
+
+/* Settings, Web search */
+.ws-list { gap: 16px; }
+.ws-list b, .ws-results b { font-weight: 600; font-size: 15px; }
+.ws-logo { width: 40px; height: 40px; border-radius: 12px; background: var(--bg); display: grid; place-items: center; flex: none; color: var(--ink-2); }
+.ws-logo img { object-fit: contain; }
+.ws-main { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; text-align: left; background: none; border: 0; padding: 0; font: inherit; color: inherit; overflow-wrap: anywhere; }
+button.ws-main { cursor: pointer; }
+.ws-bad { color: var(--blocked); }
+.ws-results { display: flex; flex-direction: column; gap: 14px; }
+.ws-results a { display: flex; flex-direction: column; gap: 2px; min-width: 0; color: inherit; text-decoration: none; }
+.ws-results a:hover b { text-decoration: underline; text-underline-offset: 2px; }
+.ws-results a span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ws-form { display: flex; flex-direction: column; gap: 16px; }
+@media (max-width: 760px) {
+  .ws-list .btn, .ws-try .btn, .ws-form .btn { min-height: 42px; }
+}

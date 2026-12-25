@@ -24,6 +24,8 @@ import { BrowserManager } from "./browser/manager.ts";
 import type { BrowserBackend } from "./browser/types.ts";
 import { LoginVault } from "./logins.ts";
 import { ComposioService } from "./composio.ts";
+import { WebSearch, type BuiltinSearch, type SearchProviderId } from "./websearch.ts";
+import type { WatchDeps } from "./watch.ts";
 
 const execFileP = promisify(execFile);
 
@@ -78,6 +80,11 @@ export interface AppConfig {
   composioFetch?: typeof fetch;
   composioRetryBaseMs?: number;
   composioEnvKey?: () => string;
+  /** Test seams for web search. */
+  searchBuiltin?: BuiltinSearch | null;
+  searchProviderBase?: Partial<Record<SearchProviderId, string>>;
+  searchAllowLoopback?: boolean;
+  searchWatchDeps?: WatchDeps;
 }
 
 export interface StoredProvider {
@@ -102,6 +109,7 @@ export class App {
   browser: BrowserManager;
   logins: LoginVault;
   composio: ComposioService;
+  web: WebSearch;
   bridges = new Map<string, SlackBridge>();
   telegram: TelegramManager;
   chatApps: ChatApps;
@@ -110,6 +118,7 @@ export class App {
   jwksCache = new JwksCache();
   oauthFetch: typeof fetch;
   private orphanTimer?: NodeJS.Timeout;
+  private searchTimer?: NodeJS.Timeout;
   private bootPromise?: Promise<void>;
   private stopped = false;
 
@@ -202,6 +211,19 @@ export class App {
       getEnvKey: cfg.composioEnvKey,
     });
     this.gateway.composio = this.composio;
+    this.web = new WebSearch(this.db, {
+      isHosted,
+      getSecret: (sid) => this.gateway.getSecret(sid),
+      putSecret: (name, value) => this.gateway.putSecret(name, value),
+      deleteSecret: (sid) => this.gateway.deleteSecret(sid),
+      scope: cfg.dataDir,
+      ...(cfg.egressMode ? { egress: () => ({ mode: cfg.egressMode!, allow: cfg.egressAllow ?? [] }) } : {}),
+      watchDeps: () => cfg.searchWatchDeps ?? {},
+      builtin: cfg.searchBuiltin,
+      providerBase: cfg.searchProviderBase,
+      allowLoopback: cfg.searchAllowLoopback,
+    });
+    this.gateway.web = this.web;
   }
 
   start(): void {
@@ -232,12 +254,20 @@ export class App {
       if (!this.stopped) this.svc.cleanupOrphanFiles(this.cfg.dataDir);
     }, 3600_000);
     this.orphanTimer.unref();
+    // Hosted: fetch CircleChat's own search ahead of the first question, a while after start-up.
+    if (this.cfg.warmOnBoot && this.web.builtin && hosting(this)) {
+      this.searchTimer = setTimeout(() => {
+        if (!this.stopped && this.web.canSearch()) void this.web.builtin?.prepare().catch(() => {});
+      }, 3 * 60_000);
+      this.searchTimer.unref();
+    }
   }
   async stop(): Promise<void> {
     // 1. Stop accepting new work and clear periodic timers first.
     this.stopped = true;
     clearInterval(this.orphanTimer);
     this.orphanTimer = undefined;
+    clearTimeout(this.searchTimer);
     this.runtime.beginShutdown();
     this.push.beginStop();
     this.triggers.stop();
@@ -255,6 +285,7 @@ export class App {
       this.chatApps.stop(),
       this.mailboxes.stopAll(),
       this.composio.stop(),
+      this.web.stop(),
       this.bootPromise?.catch(() => {}),
     ]);
 
