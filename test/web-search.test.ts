@@ -300,3 +300,31 @@ test("the built-in search container runs with no rights, one start at a time, an
   assert.equal((await none.status()).state, "unavailable");
   await web.close();
 });
+
+test("Hermes uses CircleChat's search, and its own technical lines stay out of the chat", async () => {
+  const { ENGINES } = await import("../server/src/agents/engines.ts");
+  const { mkdtempSync, readFileSync } = await import("node:fs");
+  const { tmpdir } = await import("node:os");
+  const { join } = await import("node:path");
+  const home = mkdtempSync(join(tmpdir(), "cc-hermes-"));
+  const hermes = ENGINES.find((x) => x.id === "hermes")!;
+  const config = (webSearch: boolean) => {
+    hermes.launch({ agentId: "a", handle: "a", home, work: join(home, "work"), model: "m", sandbox: "docker", webSearch });
+    return readFileSync(join(home, ".hermes", "config.yaml"), "utf8");
+  };
+  assert.match(config(true), /\nagent:\n {2}disabled_toolsets: \[web, search\]/);
+  assert.doesNotMatch(config(false), /disabled_toolsets/, "with our search off, Hermes keeps its own");
+
+  const h = await startApp();
+  try {
+    const c = await setupOwner(h);
+    const agent = await mockAgent(c, "mira");
+    const chatId = (await c.post("/api/chats", { dmAgent: agent.id })).json.chat.id;
+    const at = Date.now() - 1;
+    await c.post(`/api/chats/${chatId}/messages`, { body: "!say Editor MCP tools changed (servers: circlechat); the new tool list applies from the next turn. Gmail is connected." });
+    const r = await agentReply(c, chatId, agent.id, at);
+    assert.equal(r.body.trim(), "Gmail is connected.");
+  } finally {
+    await h.close();
+  }
+});

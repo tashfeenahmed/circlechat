@@ -47,6 +47,9 @@ interface SessionInfo {
 const AUTO_KINDS = new Set(["read", "search", "think", "fetch", "switch_mode"]);
 const SANDBOX_KINDS = new Set(["edit", "execute", "move", "other"]);
 
+/** Hermes sends these technical lines as if the agent had said them. They are not for the chat. */
+const ENGINE_NOTICE = /(?:Editor MCP tools changed \(servers: [^)\n]*\); the new tool list applies from the next turn\.|Attached to the gateway's existing session policy; editor cwd is not applied\.)\n?/g;
+
 export class AgentWorker {
   status: AgentStatus = { state: "stopped", detail: "", since: now(), heartbeat: 0 };
   private proc?: ChildProcessWithoutNullStreams;
@@ -220,7 +223,7 @@ export class AgentWorker {
       engineProvider = w.provider;
       this.modelToken = w.token;
     }
-    const launchCtx: EngineContext = { agentId: a.id, handle: a.handle, home, work, model: modelName, provider: engineProvider, sandbox: a.sandbox, agentMcpUrl };
+    const launchCtx: EngineContext = { agentId: a.id, handle: a.handle, home, work, model: modelName, provider: engineProvider, sandbox: a.sandbox, agentMcpUrl, webSearch: this.rt.gateway.web?.canSearch() };
     const spec = this.rt.opts.engineLaunchOverride?.(a.engine, launchCtx) ?? engine.launch(launchCtx);
     let proc: ChildProcessWithoutNullStreams;
     if (a.sandbox === "docker" && engine.image) {
@@ -717,7 +720,7 @@ export class AgentWorker {
       });
       let r = await Promise.race([turn, timeout]);
       if (this.stopping || this.rt.isShuttingDown) return "done";
-      let reply = (this.replyBuf.get(session.sessionId) ?? "").trim();
+      let reply = this.replyText(session.sessionId);
       let textCall = false;
       let nothing = false;
       // A tool call written out as text: nothing ran. Ask once more in the same session.
@@ -728,7 +731,7 @@ export class AgentWorker {
         void retryTurn.catch(() => {});
         r = await Promise.race([retryTurn, timeout]);
         if (this.stopping || this.rt.isShuttingDown) return "done";
-        reply = (this.replyBuf.get(session.sessionId) ?? "").trim();
+        reply = this.replyText(session.sessionId);
         textCall = looksLikeTextToolCall(reply);
       }
       if (r.stopReason === "cancelled") {
@@ -945,13 +948,20 @@ export class AgentWorker {
   }
 
   // ---------------------------------------------------------------- engine events
+  /** What the agent said in this turn, without the engine's own technical lines. */
+  private replyText(sessionId: string): string {
+    return (this.replyBuf.get(sessionId) ?? "").replace(ENGINE_NOTICE, "").trim();
+  }
+
   private onUpdate(sessionId: string, u: any): void {
     if (!u) return;
     switch (u.sessionUpdate) {
       case "agent_message_chunk":
         if (u.content?.type === "text") {
-          this.replyBuf.set(sessionId, (this.replyBuf.get(sessionId) ?? "") + u.content.text);
-          this.chunk("message", u.content.text);
+          const text = String(u.content.text).replace(ENGINE_NOTICE, "");
+          if (!text) break;
+          this.replyBuf.set(sessionId, (this.replyBuf.get(sessionId) ?? "") + text);
+          this.chunk("message", text);
         }
         break;
       case "agent_thought_chunk":

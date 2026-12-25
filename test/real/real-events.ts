@@ -15,13 +15,15 @@ const cat = await fakeServer((r) => {
   if (p === "/toolkits") return { body: { items: [], total_items: 0 } };
   return { status: 404 };
 });
-const h = await startApp({ turnTimeoutMs: 180_000, composioManagedUrl: cat.url, composioManagedToken: "t", eventBatchMs: 300, eventTickMs: 1000 });
+const docker = process.env.SANDBOX === "docker" || ["hermes", "openclaw"].includes(engine);
+const h = await startApp({ baseDir: docker ? new URL("../../.test-data", import.meta.url).pathname : undefined, turnTimeoutMs: 180_000, composioManagedUrl: cat.url, composioManagedToken: "t", eventBatchMs: 300, eventTickMs: 1000 });
 let failed = false;
 try {
   const c = await setupOwner(h);
   await h.app.composio.ensureMeta();
+  h.app.gateway.agentReachableUrl = docker ? h.url.replace("127.0.0.1", "host.docker.internal") : h.app.gateway.agentReachableUrl;
   h.app.upsertProvider({ id: "local", kind: "openai-compatible", baseUrl: process.env.LOCAL_MODEL_URL!, apiKey: process.env.LOCAL_MODEL_KEY ?? "", models: [process.env.LOCAL_MODEL!], label: "Local model" });
-  const made = await c.post("/api/agents", { name: "Mira", handle: "mira", engine, sandbox: "local", model: process.env.LOCAL_MODEL, modelProvider: "local", provider: "local", roleTitle: "Assistant" });
+  const made = await c.post("/api/agents", { name: "Mira", handle: "mira", engine, sandbox: docker ? "docker" : "local", model: process.env.LOCAL_MODEL, modelProvider: "local", provider: "local", roleTitle: "Assistant" });
   assert.equal(made.status, 200, JSON.stringify(made.json));
   const agent = made.json.agent;
   const chatId = (await c.post("/api/chats", { dmAgent: agent.id })).json.chat.id;
