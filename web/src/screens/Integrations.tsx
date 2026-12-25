@@ -1623,7 +1623,7 @@ function OAuthSetupModal({ app, isAdmin, onGoSettings, onClose }: { app: Catalog
     >
       <div className="form">
         <div className="oauth-info-box">
-          Every CircleChat workspace uses its own {providerName} OAuth app so tokens stay under your team's control.
+          {app.name} connects through your workspace's own {providerName} OAuth app.
           {isAdmin
             ? ` Add your ${providerName} client ID and client secret in Settings, Sign-in and app connections, then come back here to connect ${app.name}.`
             : ` Ask a workspace admin to add your team's ${providerName} client ID and client secret in Settings, Sign-in and app connections.`}

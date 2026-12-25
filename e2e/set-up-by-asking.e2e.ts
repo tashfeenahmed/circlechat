@@ -41,6 +41,8 @@ const dm = async (agent: any) => (await api.post("/api/chats", { dmAgent: agent.
 const shot = async (name: string) => {
   if (!SHOTS) return;
   mkdirSync(SHOTS, { recursive: true });
+  // the mock agent repeats what it was told: put a real answer there for the pictures
+  if (h.app.db.prepare("UPDATE messages SET body = 'Thanks, I can use it now. I am working on it.' WHERE body LIKE 'pip got:%'").run().changes) await page.reload({ waitUntil: "networkidle0" });
   for (const [tag, width, height] of [["d", 1440, 900], ["p", 390, 844]] as const) {
     await page.setViewport({ width, height, deviceScaleFactor: 2 }); // no touch emulation: that would load the page again
     await page.evaluate(() => document.querySelector(".modal") || [...document.querySelectorAll(".setup-card")].pop()?.scrollIntoView({ block: "center" }));

@@ -2685,6 +2685,7 @@ mark { background: #FFF1B8; border-radius: 3px; color: inherit; }
 .setup-f { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
 .setup-link { font-size: 13px; color: var(--ink-3); padding: 6px 4px; border-radius: 6px; align-self: flex-start; }
 .setup-link:hover { color: var(--ink); }
+.setup-b .setup-link { margin-left: -4px; }
 .setup-f .setup-link { margin-left: auto; align-self: center; }
 .setup-text { white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.5; }
 .setup-text.short { max-height: 152px; overflow: hidden; -webkit-mask-image: linear-gradient(#000 70%, transparent); mask-image: linear-gradient(#000 70%, transparent); }
