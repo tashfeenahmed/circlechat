@@ -25,6 +25,8 @@ npm start         # http://localhost:3100
 
 On the first start the server creates a `data/` folder in the repo and a vault key at `data/master.key`. Back up that key: without it, the stored keys can't be read. See [Configuration](configuration.md#the-vault-key).
 
+On Linux with a firewall such as ufw, let agents reach the server: `sudo ufw allow in on docker0 to any port 3100 proto tcp`. See [Agents on Linux](deployment.md#agents-on-linux).
+
 The server listens on `127.0.0.1:3100` by default. To change this, see [Configuration](configuration.md).
 
 ## Create the owner account
