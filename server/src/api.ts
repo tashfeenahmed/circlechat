@@ -43,7 +43,7 @@ import { normalizeProviderId } from "./bridges/mailAdvice.ts";
 import { MailboxAccountMismatchError, MAX_MAILBOXES_PER_WORKSPACE, isValidEmailAddress } from "./bridges/mailbox.ts";
 import { getOAuthMailboxSpecByOAuthProvider, isOAuthMailboxAuthKind, parseScopeList } from "./bridges/mailboxOAuth.ts";
 import { extractPageFileIds, type Page } from "./pages.ts";
-import { deliverFirstMessage, startFirstTask } from "./firstTask.ts";
+import { deliverSetupMessages, startFirstTask } from "./firstTask.ts";
 import {
   OAUTH_STATE_TTL_MS,
   buildAuthorizationUrl,
@@ -291,13 +291,13 @@ export function buildApi(app: App): Hono<Env> {
     return c.redirect("/", 302);
   });
 
-  // Hosted: the control plane hands over the message the owner wrote during setup.
-  api.post("/api/hosted/first-message", async (c) => {
+  // Hosted: the control plane hands over the messages the owner wrote during setup.
+  api.post("/api/hosted/setup-messages", async (c) => {
     const secret = hosting(app)?.secret;
     const got = (c.req.header("authorization") ?? "").replace(/^Bearer\s+/i, "");
     if (!secret || !safeEqual(got, secret)) throw new HttpError(401, "Not allowed");
     const b = await c.req.json();
-    return c.json({ ok: true, posted: !!deliverFirstMessage(db, svc, b.text) });
+    return c.json({ ok: true, posted: deliverSetupMessages(db, svc, b.messages) });
   });
 
   // Wrong passwords are limited per address and per account, so nobody can guess at speed.

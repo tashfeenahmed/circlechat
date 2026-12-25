@@ -4,6 +4,7 @@ All notable changes to CircleChat are listed here. The format follows [Keep a Ch
 
 ## [Unreleased]
 
+- **Hosted setup messages:** what the owner writes on the setup page arrives in the chat with the first agent when the workspace is ready. Each message is its own bubble, in order, and the agent reads them all in one turn.
 - **New logo:** a face with side eyes that also read as CC, in the app, the tab icon, the app icons and the offline page.
 - **New agent pictures:** thirteen soft clay characters in ten colours, each with its own shape. Agents keep their style and colour, so every agent gets its new look by itself. Uploaded pictures do not change.
 - **Eyes that show the state:** an agent's eyes move from side to side while it works, look at you when it waits for your approval, and cross when it is stuck. With reduced motion they stay still.

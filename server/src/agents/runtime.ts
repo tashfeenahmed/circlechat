@@ -857,7 +857,7 @@ export class AgentWorker {
       // Show what happened in the chat since the agent last looked, so it isn't blind to others.
       const since = this.svc
         .messages(d.chatId, undefined, 30)
-        .filter((m) => m.ts > s.lastSeenTs && !(m.authorType === "agent" && m.authorId === a.id) && m.body !== d.text && !(d.text.includes("\n") && d.text.endsWith("\n" + m.body)));
+        .filter((m) => m.ts > s.lastSeenTs && !(m.authorType === "agent" && m.authorId === a.id) && m.meta?.firstTask !== "own" && m.body !== d.text && !(d.text.includes("\n") && d.text.endsWith("\n" + m.body)));
       if (since.length)
         parts.push(
           "Since your last turn:\n" +
