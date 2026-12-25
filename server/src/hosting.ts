@@ -57,7 +57,7 @@ export interface SeedFile {
   workspace?: string;
   owner: { email: string; name: string; passwordHash?: string; password?: string };
   providers?: { id: string; kind: "openai-compatible" | "anthropic" | "openai"; baseUrl: string; apiKey?: string; models: string[]; label?: string }[];
-  agents?: { name: string; handle?: string; engine?: string; model?: string; roleTitle?: string; instructions?: string; sandbox?: "docker" | "local" }[];
+  agents?: { name: string; handle?: string; engine?: string; model?: string; roleTitle?: string; instructions?: string; sandbox?: "docker" | "local"; style?: string; colour?: string }[];
   /** hosted installs: where the control plane is, this instance's id there, and the shared secret */
   hosting?: { consoleUrl: string; instanceId: string; secret: string };
   /** name of a group chat with the owner and every seeded agent; "" = none */
@@ -138,8 +138,9 @@ export function applySeed(app: App, seed: SeedFile): { ownerId: string; agentIds
       handle,
       String(a.name).slice(0, 40),
       String(a.roleTitle ?? "").slice(0, 60),
-      STYLES[(i + start) % STYLES.length],
-      COLOURS[(i * 3 + start) % COLOURS.length],
+      // the control plane picks the look, so its emails show the same face
+      STYLES.includes(a.style ?? "") ? a.style! : STYLES[(i + start) % STYLES.length],
+      COLOURS.includes(a.colour ?? "") ? a.colour! : COLOURS[(i * 3 + start) % COLOURS.length],
       engine,
       String(a.model ?? "").slice(0, 120),
       String(a.instructions ?? "").slice(0, 20000),
