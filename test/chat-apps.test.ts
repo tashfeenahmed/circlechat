@@ -6,6 +6,7 @@ import assert from "node:assert/strict";
 import { createHmac } from "node:crypto";
 import { startApp, setupOwner, mockAgent, waitFor, fakeServer, Client, type Harness } from "./helpers.ts";
 import { setHosting } from "../server/src/hosting.ts";
+import { setAutoApprovalsEnabled } from "../server/src/approvals.ts";
 import { slackToText, markdownToSlack, splitText } from "../server/src/bridges/chatApps.ts";
 
 const SECRET = "shared-hosting-secret";
@@ -513,4 +514,32 @@ test("text: Slack marks to plain text, Markdown to Slack marks, long text in par
   assert.equal(markdownToSlack("`**x**` and\n```js\na < b\n```"), "`**x**` and\n```\na &lt; b\n```");
   const parts = splitText("```\n" + "line\n".repeat(2000) + "```", 3800);
   assert.ok(parts.length > 2 && parts.every((p) => p.length <= 3800 && p.match(/```/g)!.length % 2 === 0));
+});
+
+test("an agent that works on its own still asks first when the work started in Slack, also after a hand-off", async () => {
+  const w = await world();
+  try {
+    await slackOn(w);
+    const pip = await mockAgent(w.c, "pip");
+    setAutoApprovalsEnabled(w.h.app.db, true);
+    for (const a of [w.agent, pip]) assert.equal((await w.c.patch(`/api/agents/${a.id}`, { autonomy: "auto" })).status, 200);
+    const plan = (name: string) => `!tool schedule_create ${JSON.stringify({ name, cron: "0 9 * * 1", prompt: "Say hi" })}`;
+    const count = (table: string) => (w.h.app.db.prepare(`SELECT COUNT(*) AS n FROM ${table}`).get() as any).n;
+
+    const dm = (await w.c.post("/api/chats", { dmAgent: w.agent.id })).json.chat;
+    await w.c.post(`/api/chats/${dm.id}/messages`, { body: plan("Owner") });
+    await waitFor(() => count("triggers") === 1, "the owner's schedule");
+    assert.equal(count("approvals"), 0, "for the owner it works on its own");
+
+    await w.say({ ts: "80.1", text: `<@UBOT> ${plan("Slack")}` });
+    await waitFor(() => count("approvals") === 1, "an approval for the person in Slack");
+    await w.c.post(`/api/approvals/${(w.h.app.db.prepare("SELECT id FROM approvals").get() as any).id}/decide`, { decision: "deny" });
+
+    await w.say({ ts: "81.1", text: `<@UBOT> !tool handoff ${JSON.stringify({ agent: "pip", message: plan("Passed on") })}` });
+    await waitFor(() => count("approvals") === 2, "an approval after the hand-off");
+    assert.equal((w.h.app.db.prepare("SELECT agent_id FROM approvals WHERE state = 'pending'").get() as any).agent_id, pip.id);
+    assert.equal(count("triggers"), 1, "nothing from Slack was scheduled");
+  } finally {
+    await w.close();
+  }
 });

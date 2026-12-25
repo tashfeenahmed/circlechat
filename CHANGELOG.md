@@ -5,7 +5,7 @@ All notable changes to CircleChat are listed here. The format follows [Keep a Ch
 ## [Unreleased]
 
 - **Hosted setup messages:** what the owner writes on the setup page arrives in the chat with the first agent when the workspace is ready. Each message is its own bubble, in order, and the agent reads them all in one turn.
-- **One-click Slack and Microsoft Teams (hosted):** an admin adds CircleChat to Slack or Teams in **Settings, Chat apps** and chooses the Slack channels. People mention `@CircleChat` or write to it directly, and the agent answers in the thread. Each thread is its own chat, under the new filter **Slack and Teams**. Approvals go out as a link and are decided in CircleChat. Hidden until CircleChat Cloud offers them.
+- **One-click Slack and Microsoft Teams (hosted):** an admin adds CircleChat to Slack or Teams in **Settings, Chat apps** and chooses the Slack channels. People mention `@CircleChat` or write to it directly, and the agent answers in the thread. Each thread is its own chat, under the new filter **Slack and Teams**. Approvals go out as a link and are decided in CircleChat. An agent that works on its own still asks first when someone in Slack or Teams started the work. Hidden until CircleChat Cloud offers them.
 - **Easier Slack bridge (self-hosted):** **Add to Slack** opens Slack with the app settings filled in. Paste the two tokens and pick the channel by name.
 - **New logo:** a face with side eyes that also read as CC, in the app, the tab icon, the app icons and the offline page.
 - **New agent pictures:** thirteen soft clay characters in ten colours, each with its own shape. Agents keep their style and colour, so every agent gets its new look by itself. Uploaded pictures do not change.

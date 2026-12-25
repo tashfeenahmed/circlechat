@@ -1912,6 +1912,13 @@ export class Gateway {
     const r = this.db.prepare("SELECT hop FROM deliveries WHERE agent_id = ? AND state = 'injected' ORDER BY updated_at DESC LIMIT 1").get(ctx.agent.id) as any;
     return r?.hop ?? 0;
   }
+  /** Did someone in Slack or Teams start this work, also when another agent passed it on? Then no agent works "on its own". */
+  startedOutside(ctx: CallContext): boolean {
+    const outside = (type: string, id: string) => type === "user" && /^(slack|teams):/.test(id);
+    if (outside(ctx.requester.type, ctx.requester.id)) return true;
+    const first = this.svc.message(this.currentGoal(ctx));
+    return !!first && outside(first.authorType, first.authorId);
+  }
   private currentGoal(ctx: CallContext): string {
     const r = this.db
       .prepare("SELECT goal_id FROM deliveries WHERE agent_id = ? AND state = 'injected' ORDER BY updated_at DESC LIMIT 1")
@@ -2328,6 +2335,7 @@ export class Gateway {
     // Because each agent runs one turn at a time, prefer the live turn's chat and requester.
     const live = this.resolveContext(info.agentId);
     const ctx: CallContext = { agent, chatId: live?.chatId ?? info.chatId, requester: live?.requester ?? info.requester };
+    if (this.startedOutside(ctx)) ctx.agent = { ...agent, autonomy: "ask" };
     const server = new Server({ name: "circlechat", version: "2.2.0" }, { capabilities: { tools: {} } });
     server.setRequestHandler(ListToolsRequestSchema, async () => ({
       tools: (await this.toolsFor(ctx)).map((t) => ({ name: t.name, description: t.description, inputSchema: t.inputSchema })),
