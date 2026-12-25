@@ -15,6 +15,7 @@ import {
 import { useBus, usePhone, useStore } from "../store.tsx";
 import { AgentAv, Empty, Filters, Icon, Modal, Pagination, Seg, Toggle, Tri, shortWhen, hhmm, dollars, formatCallPrice, type Decision } from "../ui/ui.tsx";
 import { ChatAvatar, MemberChip, argsSummary, chatTitle } from "./Chats.tsx";
+import { ChatAppRow, SlackAndTeams } from "./SlackTeams.tsx";
 import {
   DAY_OPTIONS,
   MAX_ONE_OFF_MS,
@@ -3339,17 +3340,7 @@ export function ToolLog() {
   );
 }
 
-// ================================================================ chat apps (Telegram + Slack)
-interface SlackBridgeItem {
-  id: string;
-  kind: string;
-  chatId: string;
-  channel: string;
-  enabled: number;
-  status: string;
-  error: string;
-}
-
+// ================================================================ chat apps (Slack and Teams are in SlackTeams.tsx)
 function telegramStatusMeta(status: TelegramBot["status"]): { cls: string; label: string } {
   if (status === "connected") return { cls: "done", label: "Connected" };
   if (status === "rejected") return { cls: "blocked", label: "Token rejected" };
@@ -3358,10 +3349,10 @@ function telegramStatusMeta(status: TelegramBot["status"]): { cls: string; label
   return { cls: "off", label: "Stopped" };
 }
 
-function TelegramBadge() {
+function TelegramBadge({ size = 40 }: { size?: number }) {
   return (
-    <span className="applogo" style={{ background: "#229ED9" }} aria-hidden="true">
-      <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="#fff" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+    <span className="applogo" style={{ background: "#229ED9", width: size, height: size }} aria-hidden="true">
+      <svg viewBox="0 0 24 24" width={size / 2} height={size / 2} fill="none" stroke="#fff" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
         <path d="M21 5 2 12.5l7 2.2L19 7l-7.2 9.4V21l3.6-3.2L19 20z" />
       </svg>
     </span>
@@ -3369,14 +3360,10 @@ function TelegramBadge() {
 }
 
 export function ChatApps() {
-  const { chats, agent, chat, isAdmin, isBuilder, fail, toast, go } = useStore();
+  const { agent, chat, isBuilder, fail, toast, go } = useStore();
   const [bots, setBots] = useState<TelegramBot[]>([]);
-  const [slackList, setSlackList] = useState<SlackBridgeItem[]>([]);
   const [addingTg, setAddingTg] = useState(false);
   const [linkingBot, setLinkingBot] = useState<TelegramBot | null>(null);
-  const [addingSlack, setAddingSlack] = useState(false);
-  const [slackForm, setSlackForm] = useState({ chatId: "", channel: "", botToken: "", appToken: "" });
-  const [busySlack, setBusySlack] = useState(false);
 
   const loadTelegram = useCallback(() => {
     api
@@ -3385,18 +3372,7 @@ export function ChatApps() {
       .catch(fail);
   }, [fail]);
 
-  const loadSlack = useCallback(() => {
-    if (!isAdmin) return Promise.resolve();
-    return api
-      .get<{ bridges: SlackBridgeItem[] }>("/api/bridges")
-      .then((r) => setSlackList(r.bridges))
-      .catch(fail);
-  }, [fail, isAdmin]);
-
-  useEffect(() => {
-    loadTelegram();
-    loadSlack();
-  }, [loadTelegram, loadSlack]);
+  useEffect(loadTelegram, [loadTelegram]);
 
   const tgConnecting = bots.some((b) => b.status === "connecting");
   useEffect(() => {
@@ -3431,58 +3407,27 @@ export function ChatApps() {
     }
   };
 
-  const addSlack = async () => {
-    setBusySlack(true);
-    try {
-      const r = await api.post("/api/bridges", slackForm);
-      if (r.started) toast("Bridge is running");
-      else toast(`Saved, but it didn't start: ${r.error}`, true);
-      setAddingSlack(false);
-      setSlackForm({ chatId: "", channel: "", botToken: "", appToken: "" });
-      loadSlack();
-    } catch (e) {
-      fail(e);
-    } finally {
-      setBusySlack(false);
-    }
-  };
-
-  const removeSlack = async (b: SlackBridgeItem) => {
-    if (!confirm(`Remove Slack bridge for ${b.channel}?`)) return;
-    try {
-      await api.del(`/api/bridges/${b.id}`);
-      toast("Bridge removed");
-      loadSlack();
-    } catch (e) {
-      fail(e);
-    }
-  };
-
   return (
     <div className="page wide">
       <h2 className="h2">Chat apps</h2>
       <p className="muted" style={{ marginTop: 4 }}>
-        Talk to your agents and chats from Telegram or Slack. Tokens stay encrypted in the vault.
+        Talk to your agents where your team already works.
       </p>
 
-      <div className="row" style={{ marginTop: 22 }}>
-        <div className="sect" style={{ margin: 0 }}>
-          Telegram
-        </div>
-        {isBuilder && (
-          <button className="btn primary sm" style={{ marginLeft: "auto" }} disabled={bots.length >= 3} onClick={() => setAddingTg(true)}>
-            <Icon n="plus" size="sm" />
-            Add bot
-          </button>
-        )}
-      </div>
-
-      <div className="col" style={{ gap: 12, marginTop: 10 }}>
-        {bots.length === 0 && (
-          <div className="chatapp-card">
-            <Empty icon="chat">No Telegram bots yet. Add a BotFather token to link chats.</Empty>
-          </div>
-        )}
+      <div className="col" style={{ gap: 12, marginTop: 22 }}>
+        <SlackAndTeams />
+        <ChatAppRow
+          logo={<TelegramBadge size={46} />}
+          name="Telegram"
+          line="Use your agents on your phone."
+          actions={
+            isBuilder && (
+              <button className="btn sm" disabled={bots.length >= 3} onClick={() => setAddingTg(true)}>
+                Add bot
+              </button>
+            )
+          }
+        />
         {bots.map((b) => {
           const st = telegramStatusMeta(b.status);
           return (
@@ -3543,50 +3488,6 @@ export function ChatApps() {
         })}
       </div>
 
-      <div className="row" style={{ marginTop: 28 }}>
-        <div className="sect" style={{ margin: 0 }}>
-          Slack
-        </div>
-        {isAdmin && (
-          <button className="btn sm" style={{ marginLeft: "auto" }} onClick={() => setAddingSlack(true)}>
-            <Icon n="plus" size="sm" />
-            Add a bridge
-          </button>
-        )}
-      </div>
-      <div className="chatapp-card" style={{ marginTop: 10 }}>
-        {!isAdmin ? (
-          <div className="small muted">Only admins can view or manage Slack bridges.</div>
-        ) : slackList.length === 0 ? (
-          <Empty icon="link">No Slack bridges yet. Mirror a chat and a Slack channel over Socket Mode.</Empty>
-        ) : (
-          <div className="col" style={{ gap: 8 }}>
-            {slackList.map((b) => {
-              const c = chat(b.chatId);
-              return (
-                <div key={b.id} className="chatapp-link-row">
-                  <AppLogo app="http" preset="slack" size={40} label="Slack" />
-                  <div className="grow" style={{ minWidth: 0 }}>
-                    <div className="row" style={{ gap: 8, flexWrap: "wrap" }}>
-                      <span>{c ? chatTitle(c, agent) : "A chat"}</span>
-                      <Icon n="handoff" size="sm" className="muted" />
-                      <code>{b.channel}</code>
-                    </div>
-                    {b.error && <div className="err-msg">{b.error}</div>}
-                  </div>
-                  <span className={`status ${b.status === "running" || b.status === "connected" ? "done" : b.status === "error" ? "blocked" : "sleeping"}`}>
-                    {b.status === "connected" ? "Connected" : b.status}
-                  </span>
-                  <button className="btn sm ghost danger" aria-label="Remove Slack bridge" onClick={() => removeSlack(b)}>
-                    Remove
-                  </button>
-                </div>
-              );
-            })}
-          </div>
-        )}
-      </div>
-
       {addingTg && (
         <AddTelegramBotModal
           onClose={() => setAddingTg(false)}
@@ -3605,53 +3506,6 @@ export function ChatApps() {
             loadTelegram();
           }}
         />
-      )}
-
-      {addingSlack && (
-        <Modal
-          title="Add a Slack bridge"
-          onClose={() => setAddingSlack(false)}
-          icon={<AppLogo app="http" preset="slack" label="Slack" />}
-          footer={
-            <>
-              <button className="btn ghost" style={{ marginLeft: "auto" }} onClick={() => setAddingSlack(false)}>
-                Cancel
-              </button>
-              <button className="btn primary" disabled={busySlack || !slackForm.chatId || !slackForm.channel || !slackForm.botToken || !slackForm.appToken} onClick={addSlack}>
-                Connect
-              </button>
-            </>
-          }
-        >
-          <div className="form">
-            <div>
-              <label className="label">Chat</label>
-              <select className="input sm" value={slackForm.chatId} onChange={(e) => setSlackForm({ ...slackForm, chatId: e.target.value })}>
-                <option value="">Pick a chat</option>
-                {chats
-                  .filter((c) => c.kind !== "agents")
-                  .map((c) => (
-                    <option key={c.id} value={c.id}>
-                      {chatTitle(c, agent)}
-                    </option>
-                  ))}
-              </select>
-            </div>
-            <div>
-              <label className="label">Slack channel ID</label>
-              <input className="input sm mono" value={slackForm.channel} onChange={(e) => setSlackForm({ ...slackForm, channel: e.target.value })} placeholder="C0123456789" />
-            </div>
-            <div>
-              <label className="label">Bot token</label>
-              <input className="input sm mono" type="password" value={slackForm.botToken} onChange={(e) => setSlackForm({ ...slackForm, botToken: e.target.value })} placeholder="xoxb-..." autoComplete="off" />
-            </div>
-            <div>
-              <label className="label">App token</label>
-              <input className="input sm mono" type="password" value={slackForm.appToken} onChange={(e) => setSlackForm({ ...slackForm, appToken: e.target.value })} placeholder="xapp-..." autoComplete="off" />
-              <div className="hint">Both tokens go into the vault.</div>
-            </div>
-          </div>
-        </Modal>
       )}
     </div>
   );

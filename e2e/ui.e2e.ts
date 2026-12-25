@@ -1944,8 +1944,8 @@ test("Chat apps UI: Telegram bot, Link a chat modal with live confirmation, and 
     await waitText(page, /Connected/, "Telegram bot connected status");
 
     // Verify Slack bridge modal uses the real Slack SVG logo instead of a letter tile.
-    const [addSlackBtn] = await page.$$("xpath/.//button[contains(., 'Add a bridge')]");
-    assert.ok(addSlackBtn, "Add a bridge button");
+    const [addSlackBtn] = await page.$$("xpath/.//button[contains(., 'Add to Slack')]");
+    assert.ok(addSlackBtn, "Add to Slack button");
     await addSlackBtn.click();
     await page.waitForSelector('.modal .applogo.img img[src="/apps/slack.svg"][alt="Slack"]', { timeout: 3000 });
     await page.keyboard.press("Escape");

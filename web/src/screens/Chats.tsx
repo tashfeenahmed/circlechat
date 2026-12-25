@@ -61,7 +61,7 @@ import {
 } from "../ui/ui.tsx";
 
 // ================================================================ list column
-type ChatFilter = "all" | "groups" | "agents" | "people";
+type ChatFilter = "all" | "groups" | "agents" | "people" | "outside";
 
 export function chatTitle(c: Chat, agent: (id: string) => Agent | undefined): string {
   if (c.kind === "dm") {
@@ -151,7 +151,11 @@ export function ChatList({ active }: { active?: string }) {
     }
   };
 
+  // Threads from Slack and Teams have their own filter, so they don't fill the list.
+  const hasOutside = chats.some((c) => c.source);
   const shown = chats.filter((c) => {
+    if (filter === "outside") return !!c.source;
+    if (c.source && !c.pinned && c.id !== active) return false;
     const hasAgent = c.members.some((m) => m.type === "agent");
     if (filter === "groups") return c.kind === "group";
     if (filter === "agents") return c.kind === "dm" || c.kind === "agents";
@@ -327,6 +331,7 @@ export function ChatList({ active }: { active?: string }) {
           ["groups", "Groups"],
           ["agents", "Agents"],
           ["people", "People"],
+          ...(hasOutside ? ([["outside", "Slack and Teams"]] as [ChatFilter, string][]) : []),
         ]}
       />
       <div className="scroll">
@@ -382,7 +387,7 @@ export function ChatsScreen({ chatId, info, msgId, browserAgentId }: { chatId?: 
   const { chats, hasSentMessages, go } = useStore();
   useEffect(() => {
     if (!chatId && chats.length && !isPhone()) {
-      const target = pickInitialChat(chats, hasSentMessages);
+      const target = pickInitialChat(chats.filter((c) => !c.source), hasSentMessages);
       if (target) go(`/chats/${target.id}`, true);
     }
   }, [chatId, chats, hasSentMessages, go]);
@@ -1538,7 +1543,7 @@ function Bubble({
   const u = m.authorType === "user" ? user(m.authorId) : undefined;
   const name = a ? a.name : u ? u.name : (m.meta?.displayName ?? "CircleChat");
   const guestSource = !a && !u && m.authorType === "user" ? String(m.meta?.source ?? "") : "";
-  const sourceLabel = guestSource === "telegram" ? "Telegram" : guestSource === "slack" ? "Slack" : guestSource === "email" ? "Email" : "";
+  const sourceLabel = guestSource === "telegram" ? "Telegram" : guestSource === "slack" ? "Slack" : guestSource === "teams" ? "Teams" : guestSource === "email" ? "Email" : "";
   const showName = first && !mine && !(dm && a) && (m.kind === "text" || m.kind === "email" || m.kind === "email_sent");
   const av = a ? (
     <AgentAv a={a} size={40} dot={false} onClick={() => go(`/agents/${a.id}`)} />

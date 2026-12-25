@@ -219,6 +219,31 @@ CREATE TABLE IF NOT EXISTS telegram_message_map (
   PRIMARY KEY (bot_id, telegram_chat_id, telegram_msg_id)
 );
 CREATE INDEX IF NOT EXISTS telegram_message_map_cc ON telegram_message_map(bot_id, telegram_chat_id, circlechat_msg_id);
+-- One-click Slack and Microsoft Teams on hosted workspaces (bridges/chatApps.ts)
+CREATE TABLE IF NOT EXISTS chat_app_links (
+  app TEXT PRIMARY KEY CHECK (app IN ('slack','teams')),
+  external_id TEXT NOT NULL,
+  name TEXT NOT NULL DEFAULT '',
+  secret_id TEXT NOT NULL DEFAULT '',
+  bot_user_id TEXT NOT NULL DEFAULT '',
+  agent_id TEXT NOT NULL DEFAULT '',
+  channels TEXT NOT NULL DEFAULT '[]',
+  dm INTEGER NOT NULL DEFAULT 0,
+  state TEXT NOT NULL DEFAULT 'setup',
+  last_error TEXT NOT NULL DEFAULT '',
+  created_by TEXT NOT NULL DEFAULT '',
+  created_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS chat_app_threads (
+  app TEXT NOT NULL,
+  external_id TEXT NOT NULL,
+  thread_key TEXT NOT NULL,
+  chat_id TEXT NOT NULL REFERENCES chats(id) ON DELETE CASCADE,
+  created_at INTEGER NOT NULL,
+  PRIMARY KEY (app, external_id, thread_key)
+);
+CREATE INDEX IF NOT EXISTS chat_app_threads_chat ON chat_app_threads(chat_id);
+CREATE TABLE IF NOT EXISTS chat_app_events (id TEXT PRIMARY KEY, ts INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS mailboxes (
   id TEXT PRIMARY KEY,
   agent_id TEXT UNIQUE NOT NULL REFERENCES agents(id) ON DELETE CASCADE,

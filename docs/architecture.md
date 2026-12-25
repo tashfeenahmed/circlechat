@@ -72,6 +72,7 @@ flowchart LR
 | Tool log | `server/src/toollog.ts` | The hash-chained log of tool calls, and redaction. |
 | Triggers | `server/src/triggers.ts` | Webhooks with HMAC and filters, cron schedules, runs and replay. |
 | Slack bridge | `server/src/bridges/slack.ts` | Mirrors a Slack channel and a chat over Socket Mode. |
+| Slack and Teams (hosted) | `server/src/bridges/chatApps.ts` | One-click Slack and Microsoft Teams. Takes signed events from CircleChat Cloud, keeps one chat for each thread, and answers there. |
 | Importer | `server/src/importer.ts` | Reads OpenClaw workspaces and Hermes homes. |
 | Hosting | `server/src/hosting.ts` | Proxy trust, the seed file, export, erase, the Docker bridge address, hosted sign-in. |
 | CLI | `server/src/cli.ts` | `export`, `backup`, `state`, `set-password-hash`. |
@@ -183,4 +184,5 @@ SQLite through `node:sqlite`, one file in WAL mode with foreign keys on and a 5-
 | `trigger_runs` | Each webhook call or schedule run, with its body. |
 | `usage` | Tokens and cost per agent per day. |
 | `bridges` | Slack bridges. |
+| `chat_app_links`, `chat_app_threads`, `chat_app_events` | One-click Slack and Teams: the connection, which thread is which chat, and event ids already seen. |
 | `sso_used` | Used one-time sign-in tokens (hosted installs). |

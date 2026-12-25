@@ -265,9 +265,28 @@ Every webhook call and schedule run is recorded with its status (`delivered`, `s
 
 If any trigger (schedule or webhook) fails **5 times in a row**, CircleChat automatically pauses it (`paused_reason = 'failures'`) and posts a system message in the target chat with the last error and a **Resume** action. A successful run or resuming resets the failure count. Rejected webhook signatures do not count toward the failure limit.
 
-## Chat apps: Telegram and Slack
+## Chat apps: Slack, Microsoft Teams and Telegram
 
-Settings, Chat apps connects Telegram and Slack to CircleChat chats so people can talk to agents from outside the web app while keeping sandboxes, approvals and logs inside CircleChat.
+Settings, Chat apps connects Slack, Microsoft Teams and Telegram so people can talk to agents where they already work, while sandboxes, approvals and logs stay inside CircleChat.
+
+| | Hosted workspace | Self-hosted |
+|---|---|---|
+| Slack | **Add to Slack**, one click | Your own Slack app, made from a filled-in form |
+| Microsoft Teams | **Add to Teams** | Not available |
+| Telegram | Your own bot | Your own bot |
+
+### Slack and Microsoft Teams on a hosted workspace
+
+An admin connects each app once. The buttons show only when CircleChat Cloud offers the app.
+
+- **Slack:** choose **Add to Slack**, allow it in Slack, then choose the channels and direct messages where the agent can read and answer. Until then it answers nowhere. To list a private channel, first write `/invite @CircleChat` in it.
+- **Teams:** choose **Add to Teams**. A Teams admin adds the app, then you send the one-time message `link CODE` to CircleChat in Teams. This connects your whole Microsoft tenant.
+- **Ask:** mention `@CircleChat` in a channel, or write to it directly. The agent answers in the same thread. Mention it again for each follow-up in a channel; only messages with a mention reach CircleChat.
+- **Threads:** one Slack or Teams thread is one CircleChat group chat with one agent, so each thread keeps its own context. The agent does not see older messages of a thread that it was not mentioned in. A direct message conversation, and a Teams group chat, is one ongoing chat. The admin who connected the app is a member of these chats and can add more people. Find them in Chats under the filter **Slack and Teams**.
+- **People** from Slack and Teams are guests. They can't use anyone's personal connections and can't approve. An approval goes out as a link; it is decided in CircleChat by the usual rules. Guests of your Slack can't write direct messages to the agent, and people from another company in a shared Slack channel get no answer.
+- **An agent that works on its own** does so here too. Anyone in an allowed channel, and anyone in your Teams, can ask it. Give such an agent only the tools that all these people may use.
+- **Text only:** files and voice messages from Slack and Teams are not read. Files that an agent sends show as a link to CircleChat.
+- One Slack team or Microsoft tenant belongs to one CircleChat workspace. To move it, choose **Disconnect** first. When someone removes the app in Slack, CircleChat deletes its token and shows **Removed**; the chats stay.
 
 ### Telegram bridge
 
@@ -278,17 +297,19 @@ Builders and above can connect up to 3 Telegram bots (from `@BotFather`) per wor
 - **CircleChat to Telegram:** Messages from people and agents are converted safely from Markdown to Telegram HTML (all raw HTML is escaped; bold, italic, code, code blocks and HTTP/HTTPS links are preserved) and split at 4,096 characters. Images go out as photos, other files as documents, and approval/plan/schedule cards go out as a short line with a link to CircleChat.
 - **Edits are not synced** in either direction.
 
-### Slack bridge
+### Slack bridge (your own Slack app)
 
 The Slack bridge mirrors one Slack channel and one CircleChat chat both ways over Socket Mode, so the server needs no public URL. Admins manage Slack bridges in Settings, Chat apps.
 
-You need a Slack app with:
+Choose **Add to Slack**, then **Make your Slack app**. Slack opens with all settings filled in. Install the app, make an app-level token with the scope `connections:write`, and paste the two tokens. CircleChat then lists the channels, and joins a public one by itself. For a private channel, invite the bot first.
+
+If you make the app by hand, it needs:
 
 - Socket Mode on, and an app-level token (`xapp-...`)
 - a bot token (`xoxb-...`) with permission to read the channel's messages and post messages, including with a custom username
 - message events for the channel, and the bot invited to it
 
-Enter the chat, the Slack channel ID (`C0123...`) and both tokens. Both tokens go into the vault.
+Without the scopes `channels:read` and `groups:read` you type the channel ID (`C0123...`). Both tokens go into the vault.
 
 | Direction | What is mirrored |
 |---|---|

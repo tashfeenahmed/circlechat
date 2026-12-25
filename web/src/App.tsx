@@ -236,7 +236,7 @@ function Shell({ rail, back, children }: { rail: string; back: string | null; ch
     }
   };
   const showHostingBar = hosted && isAdmin && (!!hostingNotices.paymentFailedDate || hostingNotices.resizeRunning);
-  const unread = chats.filter((c) => c.unread && (c.markedUnread || c.members.some((m) => m.type === "user" && m.id === me.id))).length;
+  const unread = chats.filter((c) => !c.source && c.unread && (c.markedUnread || c.members.some((m) => m.type === "user" && m.id === me.id))).length;
   useEffect(() => {
     const k = (e: KeyboardEvent) => {
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {

@@ -58,7 +58,7 @@ export function SettingsScreen({ section, id }: { section: string; id?: string }
           {it("engines", "cpu", "Engines", "The CLI agents on this server")}
           {it("models", "sliders", "Models and keys", "Providers and spending")}
           <div className="label" style={{ padding: "18px 24px 6px" }}>Integrations</div>
-          {it("chat-apps", "chat", "Chat apps", "Telegram and Slack")}
+          {it("chat-apps", "chat", "Chat apps", "Slack, Teams and Telegram")}
           {it("apps", "plug", "Apps", "Slack, Notion, GitHub and more")}
           {it("logins", "lock", "Website logins", "Passwords and 2FA for agents")}
           {it("mcp", "server", "MCP servers", "Bring any MCP tool")}

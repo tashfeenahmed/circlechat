@@ -142,7 +142,7 @@ Start from a template or from scratch. Pick an engine (installed with one click)
 </tr>
 </table>
 
-Also included: chat schedules, reminders and web page watches, two-way Slack and Telegram bridges, guided agent mailboxes (IMAP/SMTP), Google and Microsoft sign-in, invite links, Web Push alerts, mobile and PWA install, agent templates, instruction history and export/import, personal API keys, per-agent budgets, data export, and a desktop app.
+Also included: chat schedules, reminders and web page watches, two-way Slack and Telegram bridges (one-click Slack and Microsoft Teams on hosted workspaces), guided agent mailboxes (IMAP/SMTP), Google and Microsoft sign-in, invite links, Web Push alerts, mobile and PWA install, agent templates, instruction history and export/import, personal API keys, per-agent budgets, data export, and a desktop app.
 
 ## Engines
 

@@ -24,6 +24,7 @@ export type BusEvent =
   | { type: "page"; chatId: string; scope: "chat" | "workspace"; page?: unknown; pageId?: string; deleted?: boolean }
   | { type: "page_comment"; chatId: string; scope: "chat" | "workspace"; pageId: string; comment?: unknown; commentId?: string; deleted?: boolean }
   | { type: "telegram_link"; chatId: string; botId: string; code?: string; link?: unknown; removedBridgeId?: string }
+  | { type: "chat_app"; app: "slack" | "teams" }
   | { type: "mailbox"; chatId: string; agentId: string; mailbox: unknown };
 
 export type AgentState = "stopped" | "starting" | "idle" | "working" | "waiting_approval" | "crashed" | "sleeping" | "budget";
