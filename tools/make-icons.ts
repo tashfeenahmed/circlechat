@@ -12,10 +12,10 @@ const CHROME = process.env.CHROME_PATH ?? "/Applications/Google Chrome.app/Conte
 const logoSvg = readFileSync(join(ROOT, "docs", "assets", "logo-light.svg"), "utf8").replaceAll("#111111", "#17181F");
 
 const SPECS = [
-  { file: "icon-192.png", size: 192, paddingPct: 18, bg: "#F4F5F8" },
-  { file: "icon-512.png", size: 512, paddingPct: 18, bg: "#F4F5F8" },
-  { file: "icon-512-maskable.png", size: 512, paddingPct: 24, bg: "#F4F5F8" },
-  { file: "apple-touch-icon.png", size: 180, paddingPct: 18, bg: "#F4F5F8" },
+  { file: "icon-192.png", size: 192, paddingPct: 12, bg: "#F4F5F8" },
+  { file: "icon-512.png", size: 512, paddingPct: 12, bg: "#F4F5F8" },
+  { file: "icon-512-maskable.png", size: 512, paddingPct: 19, bg: "#F4F5F8" },
+  { file: "apple-touch-icon.png", size: 180, paddingPct: 12, bg: "#F4F5F8" },
 ];
 
 mkdirSync(OUT, { recursive: true });

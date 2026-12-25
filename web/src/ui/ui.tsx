@@ -48,23 +48,23 @@ export const STYLE_NAMES: Record<string, string> = {
   leafy: "Leafy",
   bulb: "Bulb",
   trio: "Trio",
-  stubby: "Stubby",
+  stubby: "Round",
   halo: "Halo",
   nightlight: "Night light",
-  huggy: "Huggy",
-  feelers: "Feelers",
+  huggy: "Bubble",
+  feelers: "Cat",
 };
 export const COLOURS: Record<string, { hex: string; tint: string; ink: string }> = {
   coral: { hex: "#FF5533", tint: "#FFE6DF", ink: "#B23418" },
-  peach: { hex: "#FF9433", tint: "#FFEBD9", ink: "#A0520C" },
-  butter: { hex: "#FFC814", tint: "#FFF4C7", ink: "#8A6400" },
-  mint: { hex: "#1FD69A", tint: "#D9F8EC", ink: "#0E7A55" },
-  green: { hex: "#62D23A", tint: "#E3F8D9", ink: "#3A7D1C" },
-  sky: { hex: "#3C93FF", tint: "#E0ECFF", ink: "#1F55B8" },
-  lilac: { hex: "#9466FF", tint: "#ECE4FF", ink: "#5530C4" },
-  pink: { hex: "#FF4F9A", tint: "#FFE2EF", ink: "#AD2463" },
-  cloud: { hex: "#F7F7F5", tint: "#F2F2F1", ink: "#5B5B57" },
-  midnight: { hex: "#3F45B8", tint: "#E3E4FA", ink: "#2F35A0" },
+  peach: { hex: "#FF861F", tint: "#FFEBD9", ink: "#A0520C" },
+  butter: { hex: "#FFC21C", tint: "#FFF4C7", ink: "#8A6400" },
+  mint: { hex: "#12BF8B", tint: "#D9F8EC", ink: "#0E7A55" },
+  green: { hex: "#8BD321", tint: "#E3F8D9", ink: "#3A7D1C" },
+  sky: { hex: "#2F6BFF", tint: "#E0ECFF", ink: "#1F55B8" },
+  lilac: { hex: "#8D4FE6", tint: "#ECE4FF", ink: "#5530C4" },
+  pink: { hex: "#F5447F", tint: "#FFE2EF", ink: "#AD2463" },
+  cloud: { hex: "#DCDEE3", tint: "#F2F2F1", ink: "#5B5B57" },
+  midnight: { hex: "#5B54E8", tint: "#E3E4FA", ink: "#2F35A0" },
 };
 export const COLOUR_NAMES = Object.keys(COLOURS);
 export const tintVars = (a?: { colour: string }): CSSProperties =>
@@ -171,6 +171,17 @@ export function StatusPill({ s, text }: { s?: AgentStatus; text?: string }) {
 }
 
 // ---------------------------------------------------------------- avatars
+/** Eyes that show what an agent does, on top of its picture: reading while it works, on you when it waits, crossed when it is stuck. */
+function Eyes({ style, state }: { style: string; state: Vis }) {
+  const src = (part: string) => ({ backgroundImage: `url(/avatars/eyes/${style}-${part}.png)` });
+  if (state === "blocked") return <span className="av-eyes" style={src("stuck")} aria-hidden="true" />;
+  if (state !== "working" && state !== "waiting") return null;
+  return (
+    <span className="av-eyes" style={src("white")} aria-hidden="true">
+      <span className="av-pupils" style={src("pupils")} />
+    </span>
+  );
+}
 export function Blob(props: { style: string; colour: string; src?: string | null; size?: number; state?: Vis; dot?: boolean; title?: string; onClick?: () => void; className?: string }) {
   const { size = 40, state = "idle", dot = false } = props;
   return (
@@ -181,6 +192,7 @@ export function Blob(props: { style: string; colour: string; src?: string | null
       onClick={props.onClick}
     >
       <img src={props.src || lookSrc(props.style, props.colour)} alt={props.title ?? ""} draggable={false} />
+      {!props.src && STYLES.includes(props.style) && <Eyes style={props.style} state={state} />}
       {dot && <i className="av-dot" />}
     </span>
   );

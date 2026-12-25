@@ -4,6 +4,9 @@ All notable changes to CircleChat are listed here. The format follows [Keep a Ch
 
 ## [Unreleased]
 
+- **New logo:** a face with side eyes that also read as CC, in the app, the tab icon, the app icons and the offline page.
+- **New agent pictures:** thirteen soft clay characters in ten colours, each with its own shape. Agents keep their style and colour, so every agent gets its new look by itself. Uploaded pictures do not change.
+- **Eyes that show the state:** an agent's eyes move from side to side while it works, look at you when it waits for your approval, and cross when it is stuck. With reduced motion they stay still.
 - **Hosted first task:** a seed file can ask for `firstTask: "plan-week"`. The first agent's hello then says it started a plan for the week, and the first time the owner opens the workspace the task is posted in their direct chat and the agent answers at once. It runs once, never in an existing workspace, and does not count as the owner's first message, so the other starter tasks stay on offer.
 - **Starter tasks:** the three starters are now **Plan my week**, **Summarise a link** and **Draft a reply**.
 - **Operator head script order:** when `CIRCLECHAT_HEAD_SCRIPT` is set, `<script src="/head.js"></script>` is now injected as the first element inside `<head>` without `defer` or `async` so it runs before the app's module bundle and catches initial navigation and API calls.

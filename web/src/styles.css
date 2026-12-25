@@ -39,6 +39,10 @@ svg.i.lg { width: 22px; height: 22px; }
 .av { width: var(--s, 40px); height: var(--s, 40px); display: inline-block; position: relative; flex: none; vertical-align: middle; }
 .av img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; border-radius: 30%; user-select: none; }
 /* idle agents keep their full colour: asleep only means "answers when you write" */
+.av-eyes, .av-pupils { position: absolute; inset: 0; background: center / 100% 100% no-repeat; pointer-events: none; }
+.st-working .av-pupils { animation: av-read 1.5s linear infinite; }
+@keyframes av-read { 0% { transform: translate(-4%, 2.4%); } 78% { transform: translate(4%, 2.4%); } 100% { transform: translate(-4%, 2.4%); } }
+@media (prefers-reduced-motion: reduce) { .st-working .av-pupils { animation: none; transform: translate(2.5%, 2.4%); } }
 .av-person { width: 100%; height: 100%; border-radius: 50%; display: grid; place-items: center; font-weight: 600; font-size: calc(var(--s, 40px) * .4); }
 .av-dot { position: absolute; right: -2px; bottom: -1px; width: max(9px, calc(var(--s, 40px) * .28)); height: max(9px, calc(var(--s, 40px) * .28)); border-radius: 50%; border: 2.5px solid var(--surface); background: var(--done); }
 .st-working .av-dot { background: var(--working); }
@@ -241,7 +245,7 @@ svg.i.lg { width: 22px; height: 22px; }
 
 .logo { display: flex; align-items: center; gap: 8px; font-weight: 700; font-size: 16px; }
 /* the mark: an orbit with its planet (same SVG as the website) */
-.logo-mark { width: 28px; height: 28px; display: inline-block; flex: none; background: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Cpath d='M26.34 12.24A11 11 0 1 1 19.76 5.66' fill='none' stroke='%2317181F' stroke-width='3.2'/%3E%3Ccircle cx='23.78' cy='8.22' r='3.1' fill='%2317181F'/%3E%3C/svg%3E") center / contain no-repeat; }
+.logo-mark { width: 28px; height: 28px; display: inline-block; flex: none; background: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='1 1 62 62'%3E%3Ccircle cx='32' cy='32' r='30' fill='%2317181F'/%3E%3Cpath d='M30.06 25.55A11 11 0 1 0 30.06 36.45A5.72 5.72 0 1 1 30.06 25.55ZM54.56 25.55A11 11 0 1 0 54.56 36.45A5.72 5.72 0 1 1 54.56 25.55Z' fill='%23fff'/%3E%3C/svg%3E") center / contain no-repeat; }
 
 .live { display: inline-flex; align-items: center; gap: 6px; font-size: 12.5px; font-weight: 600; color: var(--blocked); }
 .live i { width: 7px; height: 7px; border-radius: 50%; background: var(--blocked); box-shadow: 0 0 0 3px var(--blocked-soft); }

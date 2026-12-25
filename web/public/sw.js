@@ -84,9 +84,9 @@ const OFFLINE_HTML = `<!doctype html>
 </head>
 <body>
   <main class="card">
-    <svg class="mark" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" aria-hidden="true">
-      <path d="M26.34 12.24A11 11 0 1 1 19.76 5.66" fill="none" stroke="#17181F" stroke-width="3.2"/>
-      <circle cx="23.78" cy="8.22" r="3.1" fill="#17181F"/>
+    <svg class="mark" xmlns="http://www.w3.org/2000/svg" viewBox="1 1 62 62" aria-hidden="true">
+      <circle cx="32" cy="32" r="30" fill="#17181F"/>
+      <path d="M30.06 25.55A11 11 0 1 0 30.06 36.45A5.72 5.72 0 1 1 30.06 25.55ZM54.56 25.55A11 11 0 1 0 54.56 36.45A5.72 5.72 0 1 1 54.56 25.55Z" fill="#fff"/>
     </svg>
     <h1>You are offline.</h1>
     <p>CircleChat will reconnect when the network is back.</p>
