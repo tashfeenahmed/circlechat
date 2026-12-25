@@ -23,8 +23,11 @@ import {
 interface Ready {
   name: string;
   title: string;
-  description: string;
-  body: string;
+  short: string;
+  by: string;
+  installs: string;
+  license: string;
+  url: string;
   first: boolean;
   skillId: string | null;
 }
@@ -65,6 +68,14 @@ function SkillList({ ready }: { ready: boolean }) {
   const [made, setMade] = useState<Ready[]>([]);
   const [importing, setImporting] = useState(false);
   const [reading, setReading] = useState<Ready | null>(null);
+  const [readText, setReadText] = useState<{ name: string; body: string; files: { path: string }[] } | null>(null);
+  const read = (r: Ready) => {
+    setReading(r);
+    api
+      .get<{ skill: { name: string; body: string; files: { path: string }[] } }>(`/api/skills/ready/${r.name}`)
+      .then((x) => setReadText(x.skill))
+      .catch(fail);
+  };
   const [busy, setBusy] = useState("");
   const query = q.trim();
   const load = useCallback(() => {
@@ -110,9 +121,12 @@ function SkillList({ ready }: { ready: boolean }) {
   const readyCard = (r: Ready) => (
     <div key={r.name} className="sk-ready">
       <b>{r.title}</b>
-      <p>{r.description}</p>
+      <p>{r.short}</p>
+      <span className="sk-ready-by">
+        {r.by} · {r.installs} installs
+      </span>
       <div className="sk-ready-f">
-        <button type="button" className="btn sm ghost" aria-label={`Read ${r.title}`} onClick={() => setReading(r)}>
+        <button type="button" className="btn sm ghost" aria-label={`Read ${r.title}`} onClick={() => read(r)}>
           Read
         </button>
         {r.skillId ? (
@@ -132,7 +146,7 @@ function SkillList({ ready }: { ready: boolean }) {
     </div>
   );
   const low = query.toLowerCase();
-  const shownReady = made.filter((r) => `${r.title} ${r.description}`.toLowerCase().includes(low));
+  const shownReady = made.filter((r) => `${r.title} ${r.short} ${r.by}`.toLowerCase().includes(low));
 
   return (
     <div className="main solo">
@@ -177,7 +191,10 @@ function SkillList({ ready }: { ready: boolean }) {
 
           {ready ? (
             shownReady.length ? (
-              <div className="sk-ready-grid">{shownReady.map(readyCard)}</div>
+              <>
+                <p className="sk-ready-note">Much-used public skills with an open licence. We keep a checked copy, so nobody can change them later.</p>
+                <div className="sk-ready-grid">{shownReady.map(readyCard)}</div>
+              </>
             ) : (
               made.length > 0 && <NoMatch />
             )
@@ -223,7 +240,7 @@ function SkillList({ ready }: { ready: boolean }) {
       {reading && (
         <Modal
           title={reading.title}
-          sub={reading.description}
+          sub={reading.short}
           width={720}
           onClose={() => setReading(null)}
           footer={
@@ -240,7 +257,12 @@ function SkillList({ ready }: { ready: boolean }) {
           }
         >
           <div className="pg-doc-body">
-            <Markdown text={reading.body} />
+            {readText?.name === reading.name && (
+              <>
+                <Markdown text={readText.body} />
+                {readText.files.length > 0 && <p className="small muted">Comes with: {readText.files.map((f) => f.path).join(", ")}</p>}
+              </>
+            )}
           </div>
         </Modal>
       )}

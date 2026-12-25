@@ -48,7 +48,9 @@ async function look(p: Page, name: string): Promise<void> {
     await new Promise((r) => setTimeout(r, 250));
     const bad = await p.evaluate(() => {
       const wide = document.documentElement.scrollWidth > innerWidth + 1 ? "scrolls sideways" : "";
-      const dash = /[\u2013\u2014]/.test(document.body.innerText) ? "long dash" : "";
+      // a ready-made skill keeps its author's own words
+      const theirs = [...document.querySelectorAll<HTMLElement>(".modal .pg-doc-body")].map((e) => e.innerText);
+      const dash = /[\u2013\u2014]/.test(theirs.reduce((all, t) => all.replace(t, ""), document.body.innerText)) ? "long dash" : "";
       const out = [...document.querySelectorAll<HTMLElement>(".sk-row, .sk-ready, .sk-card, .sk-pop, .sk-facts, .modal, .pg-toolbar button")].filter((e) => {
         const r = e.getBoundingClientRect();
         return r.width > 0 && (r.right > innerWidth + 1 || r.left < -1);
@@ -112,18 +114,25 @@ test("an empty library: a member sees what it is, a builder adds a ready-made sk
   await waitText(page, /Teach your agents how you work/, "empty state");
   assert.equal((await page.$$(".sk-ready")).length, 3);
   await look(page, "empty");
-  await click(page, "Add Weekly report");
+  await click(page, "Add Copywriting");
   await waitText(page, /Not used yet/, "the skill is in the list");
   await click(page, "Ready-made");
-  await waitText(page, /Invoice reminder[\s\S]*Bug report/, "all ready-made skills");
+  await waitText(page, /SEO check[\s\S]*Status report/, "all ready-made skills");
   assert.ok((await page.$$(".sk-ready")).length >= 10);
   assert.ok(await button(page, "Added"));
   await look(page, "ready");
-  await click(page, "Read Refund replies");
-  await waitText(page, /You prepare the answer\. A person decides/, "the full text before adding");
+  await click(page, "Read Reply to a customer");
+  await waitText(page, /By Anthropic, Apache-2\.0 licence/, "the full text before adding");
   await look(page, "ready-read");
   await click(page, "Add skill");
   await waitFor(async () => (await api.get("/api/skills")).json.skills.length === 2, "two skills");
+  // the rest of this file works with two skills of the team's own
+  for (const s of (await api.get("/api/skills")).json.skills) await api.del(`/api/skills/${s.id}`);
+  for (const [name, title, description] of [
+    ["weekly-report", "Weekly report", "Use when someone asks for a weekly report, a status update or a summary of what happened this week."],
+    ["refund-replies", "Refund replies", "Use when a customer asks for their money back, wants to return something or says a charge is wrong."],
+  ])
+    assert.equal((await api.post("/api/skills", { name, title, description, body: "1. Read what they wrote.\n2. Check the facts.\n3. Ask a person before it goes out." })).status, 200);
 });
 
 test("write a skill, change it, see and restore the history", async () => {

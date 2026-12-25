@@ -2,6 +2,7 @@
 // Agent runtime: one long-lived CLI agent process per agent, talked to over ACP.
 // Sessions are per chat and survive restarts (session/load where supported).
 // Messages arrive through a delivery queue and run one turn at a time.
+import { webDoing, type Doing, type WebUse } from "./doing.ts";
 import { spawn, execFile, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { appendFileSync, readFileSync, existsSync, statSync } from "node:fs";
 import { join } from "node:path";
@@ -74,6 +75,8 @@ export class AgentWorker {
   private lastSearch?: { title: string; detail: string; ts: number };
   /** skills read in the turn that runs now; the reply names them */
   private turnSkills: { id: string; title: string }[] = [];
+  private turnWeb: WebUse = { searches: 0, sites: [] };
+  private doing: Doing | null = null;
   currentRequester?: { type: string; id: string };
   get currentChat(): string | undefined {
     return this.activeChat;
@@ -106,7 +109,20 @@ export class AgentWorker {
     if (waiting) this.setState("waiting_approval", detail, this.activeChat);
     else if (this.status.state === "waiting_approval") this.setState("working", detail, this.activeChat);
   }
+  /** Say in the chat what the agent does right now. */
+  show(d: Doing): void {
+    if (!this.activeChat || this.doing?.text === d.text) return;
+    this.doing = d;
+    this.svc.bus.emitEvent({ type: "typing", chatId: this.activeChat, agentId: this.agentId, on: true, doing: d });
+    if (this.status.state === "working") this.setState("working", d.text, this.activeChat);
+  }
+  private noteWeb(d: Doing): void {
+    if (d.kind === "search") this.turnWeb.searches++;
+    if (d.site && !this.turnWeb.sites.includes(d.site) && this.turnWeb.sites.length < 20) this.turnWeb.sites.push(d.site);
+  }
   noteToolDone(tool: string, args: any, result: string, isError: boolean): void {
+    const web = isError ? null : webDoing(tool, args);
+    if (web) this.noteWeb(web);
     if (tool === "skill_read" && !isError && args?.skillId) {
       const skill = { id: String(args.skillId), title: String(args.title) };
       if (!this.turnSkills.some((s) => s.id === skill.id)) this.turnSkills.push(skill);
@@ -700,6 +716,9 @@ export class AgentWorker {
     this.setState("working", firstLine(d.text) || "reading attached files", d.chatId);
     this.svc.bus.emitEvent({ type: "typing", chatId: d.chatId, agentId: a.id, on: true });
     this.turnSkills = [];
+    this.turnWeb = { searches: 0, sites: [] };
+    this.doing = null;
+    this.seenWebCalls.clear();
     const attachmentNote = this.stageDeliveryFiles(a, d);
     const text = this.compose(a, d, session, attachmentNote);
     this.log({ kind: "prompt", text: `${this.rt.gateway.authorName(d.fromType === "trigger" ? "system" : d.fromType, d.fromId)}: ${d.text || "(attached files)"}` }, d.chatId);
@@ -759,7 +778,7 @@ export class AgentWorker {
             body: reply,
             hop: d.hop,
             goalId: d.goalId,
-            meta: { stopReason: r.stopReason, ...(this.turnSkills.length ? { skills: this.turnSkills } : {}) },
+            meta: { stopReason: r.stopReason, ...(this.turnSkills.length ? { skills: this.turnSkills } : {}), ...(this.turnWeb.searches || this.turnWeb.sites.length ? { web: this.turnWeb } : {}) },
           });
         }
         this.svc.setDeliveryState(d.id, "answered");
@@ -948,6 +967,22 @@ export class AgentWorker {
   }
 
   // ---------------------------------------------------------------- engine events
+  private seenWebCalls = new Set<string>();
+  /** A search or a page that the engine opens with a tool of its own. CircleChat's tools report themselves. */
+  private engineWeb(u: any): Doing | null {
+    const title = String(u.title ?? "");
+    if (/circlechat|^web_(search|read)\b/i.test(title) || !u.rawInput || typeof u.rawInput !== "object") return null;
+    const named = webDoing(title.split(/[:\s]/)[0], u.rawInput);
+    const d = named ?? (u.kind === "fetch" ? webDoing(u.rawInput.url ? "fetch" : "websearch", u.rawInput) : null);
+    if (!d || (d.kind === "search" && !u.rawInput.query)) return null;
+    const id = String(u.toolCallId ?? "");
+    if (!this.seenWebCalls.has(id)) {
+      this.seenWebCalls.add(id);
+      this.noteWeb(d);
+    }
+    return d;
+  }
+
   /** What the agent said in this turn, without the engine's own technical lines. */
   private replyText(sessionId: string): string {
     return (this.replyBuf.get(sessionId) ?? "").replace(ENGINE_NOTICE, "").trim();
@@ -962,19 +997,25 @@ export class AgentWorker {
           if (!text) break;
           this.replyBuf.set(sessionId, (this.replyBuf.get(sessionId) ?? "") + text);
           this.chunk("message", text);
+          if (this.doing) this.show({ kind: "write", text: "Writing the answer" });
         }
         break;
       case "agent_thought_chunk":
         if (u.content?.type === "text") this.chunk("thought", u.content.text);
         break;
       case "tool_call": {
-        let text = u.title ?? "tool";
+        // engines put our name in front: "mcp__editor_circlechat_1a2b__web_search: words", "circlechat_web_read"
+        let text = String(u.title ?? "tool").replace(/^(?:mcp__\w*?circlechat(?:_[0-9a-f]+)?__|circlechat_)/, "");
+        const own = this.engineWeb(u);
         if (text === "chat_search" && u.rawInput?.query) text = `chat_search "${String(u.rawInput.query).slice(0, 80)}"`;
         this.log({ kind: "tool", text, status: u.status ?? "pending", toolCallId: u.toolCallId, toolKind: u.kind });
-        if (this.status.state === "working") this.setState("working", text || this.status.detail, this.activeChat);
+        if (own) this.show(own);
+        else if (this.status.state === "working" && !/^web_(search|read)\b/.test(text)) this.setState("working", text || this.status.detail, this.activeChat);
         break;
       }
       case "tool_call_update": {
+        const own = this.engineWeb(u);
+        if (own) this.show(own);
         let text = u.title ?? "";
         let detail: string | undefined = typeof u.detail === "string" ? u.detail : undefined;
         if (this.lastSearch && now() - this.lastSearch.ts < 5000 && (!text || text.includes("chat_search"))) {
@@ -1102,6 +1143,10 @@ export class AgentRuntime {
       if (this.shuttingDown) return;
       const w = this.workers.get(agentId);
       if (w && w.status.state !== "stopped") w.markWaiting(waiting, detail);
+    };
+    gateway.onToolStart = (agentId, tool, args) => {
+      const d = this.shuttingDown ? null : webDoing(tool, args);
+      if (d) this.workers.get(agentId)?.show(d);
     };
     gateway.onToolDone = (agentId, _chatId, tool, args, result, isError) => {
       if (this.shuttingDown) return;

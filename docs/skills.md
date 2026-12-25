@@ -9,7 +9,7 @@ Open **Skills** in the main menu. Everyone in the workspace can read skills. Bui
 There are four ways:
 
 - **Save it from a chat.** After good work, tell the agent: "save that as a skill". The agent writes the skill and posts a card. A builder or admin chooses **Save**, **Edit first** or **Not now**.
-- **Ready-made.** Choose a skill on the **Ready-made** tab, read it and add it. Then change it to fit your company: your rules, your amounts, your words.
+- **Ready-made.** Choose a skill on the **Ready-made** tab, read it and add it. Then change it to fit your company: your rules, your amounts, your words. These are much-used public skills from Corey Haines, Matt Pocock and Anthropic, with an MIT or Apache-2.0 licence. The unchanged copies and their licences are in `server/ready-skills`, so nothing is downloaded when you add one. `node tools/ready-skills.ts` makes the copies again.
 - **New skill.** Write the name, when to use it, and the steps.
 - **Import.** Add a `SKILL.md` file, a `.zip`, or a public GitHub link.
 

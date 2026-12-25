@@ -76,6 +76,8 @@
 .sk-ready { display: flex; flex-direction: column; gap: 4px; padding: 16px; border-radius: 16px; background: var(--surface); box-shadow: var(--sh-1); }
 .sk-ready b { font-size: 15.5px; font-weight: 650; }
 .sk-ready p { font-size: 14px; color: var(--ink-2); }
+.sk-ready-by { font-size: 12.5px; color: var(--ink-3); }
+.sk-ready-note { margin-top: 14px; font-size: 14px; color: var(--ink-2); }
 .sk-ready-f { display: flex; align-items: center; justify-content: space-between; margin-top: auto; padding-top: 10px; }
 .sk-ready-f .btn.ghost { padding: 0 8px; margin: 0 -8px; color: var(--ink-2); }
 .sk-first { margin-top: 32px; }

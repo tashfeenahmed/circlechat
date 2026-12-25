@@ -2,7 +2,7 @@
 // Chat list, conversation, composer with @mentions, group info drawer, new chat.
 import { EventLogo, eventSettingsText } from "./Events.tsx";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ClipboardEvent as RCE, type CSSProperties, type DragEvent as RDE, type KeyboardEvent as RKE, type MutableRefObject, type ReactNode, type TouchEvent as RTE } from "react";
-import { api, loadTemplates, uploadChatFile, type Agent, type AgentTemplate, type AppEvent, type Approval, type Chat, type Member, type Message, type MessageFile, type ReactionSummary, type Schedule, type Task } from "../api.ts";
+import { api, loadTemplates, uploadChatFile, type Agent, type AgentTemplate, type AppEvent, type Approval, type Chat, type Doing, type Member, type Message, type MessageFile, type ReactionSummary, type Schedule, type Task } from "../api.ts";
 import { clampDraft, MAX_DRAFT_LEN } from "../drafts.ts";
 import { isOwnWords, pickInitialChat, startersToShow, type StarterTask } from "../starters.ts";
 import { useBus, useStore, isPhone, usePhone } from "../store.tsx";
@@ -61,6 +61,7 @@ import {
   WorkingMark,
   withMentions,
 } from "../ui/ui.tsx";
+import { WebSteps, WebUsed } from "../ui/webSteps.tsx";
 import { SkillCard, SkillLabel, UsedSkills, useSkillPicker, withoutCommand } from "../ui/skillParts.tsx";
 
 // ================================================================ list column
@@ -541,7 +542,7 @@ function Conversation({ chatId, info, msgId, browserAgentId }: { chatId: string;
   const [starterBusy, setStarterBusy] = useState(false);
   const [more, setMore] = useState(false);
   const [approvals, setApprovals] = useState<Record<string, Approval>>({});
-  const [typing, setTyping] = useState<Set<string>>(new Set());
+  const [typing, setTyping] = useState<Map<string, Doing[]>>(new Map());
   const [err, setErr] = useState("");
   const [replyTo, setReplyTo] = useState<ReplyTarget | null>(null);
   const [flashId, setFlashId] = useState("");
@@ -842,7 +843,7 @@ function Conversation({ chatId, info, msgId, browserAgentId }: { chatId: string;
       setMsgs((l) => (l.some((x) => x.id === e.message.id) ? l : [...l, e.message]));
       if (e.message.authorType === "agent") {
         setTyping((t) => {
-          const n = new Set(t);
+          const n = new Map(t);
           n.delete(e.message.authorId);
           return n;
         });
@@ -868,8 +869,8 @@ function Conversation({ chatId, info, msgId, browserAgentId }: { chatId: string;
       );
     if (e.type === "typing" && e.chatId === chatId)
       setTyping((t) => {
-        const n = new Set(t);
-        if (e.on) n.add(e.agentId);
+        const n = new Map(t);
+        if (e.on) n.set(e.agentId, e.doing ? [...(t.get(e.agentId) ?? []), e.doing] : []);
         else n.delete(e.agentId);
         return n;
       });
@@ -1238,17 +1239,21 @@ function Conversation({ chatId, info, msgId, browserAgentId }: { chatId: string;
               }
               return null;
             })()}
-            {[...typing].map((id) => {
+            {[...typing].map(([id, steps]) => {
               const a = agent(id);
               return (
                 <div key={id} className="m gap" style={tintVars(a)}>
                   <AgentAv a={a} size={40} dot={false} />
                   <div className="stackm">
-                    <div className="typing-b" aria-label={`${a?.name ?? "Agent"} is typing`}>
-                      <i />
-                      <i />
-                      <i />
-                    </div>
+                    {steps.length ? (
+                      <WebSteps steps={steps} />
+                    ) : (
+                      <div className="typing-b" aria-label={`${a?.name ?? "Agent"} is typing`}>
+                        <i />
+                        <i />
+                        <i />
+                      </div>
+                    )}
                   </div>
                 </div>
               );
@@ -1949,6 +1954,7 @@ function Bubble({
           </span>
         )}
         {content}
+        {a && m.meta?.web && <WebUsed web={m.meta.web} />}
         {a && Array.isArray(m.meta?.skills) && <UsedSkills skills={m.meta.skills} />}
         {reactions.length > 0 && (
           <div className="rx-row">

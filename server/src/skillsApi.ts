@@ -2,7 +2,7 @@
 // Skills library routes. Everyone signed in may read; builders and above may change.
 import type { Context } from "hono";
 import type { App } from "./app.ts";
-import { READY_SKILLS } from "./readySkills.ts";
+import { READY_SKILLS, readySkill } from "./readySkills.ts";
 import { MAX_UPLOAD_BYTES, PreviewStore, previewGithub, previewUpload } from "./skillsImport.ts";
 import { SkillError, exportSkill, isScript, type Actor, type Skill } from "./skills.ts";
 import { contentDisposition } from "./files.ts";
@@ -69,7 +69,13 @@ export function skillRoutes(api: any, app: App, requireBuilder: (c: Context) => 
   const readyKey = (name: string) => `ready:${name}`;
   api.get("/api/skills/ready", (c: any) => {
     const have = new Map(skills.list().filter((s) => s.source === "ready").map((s) => [s.sourceUrl, s.id]));
-    return c.json({ ready: READY_SKILLS.map((r) => ({ name: r.name, title: r.title, description: r.description, body: r.body, first: !!r.first, skillId: have.get(readyKey(r.name)) ?? null })) });
+    return c.json({ ready: READY_SKILLS.map(({ files: _f, ...r }) => ({ ...r, first: !!r.first, skillId: have.get(readyKey(r.name)) ?? null })) });
+  });
+  api.get("/api/skills/ready/:name", (c: any) => {
+    const r = READY_SKILLS.find((x) => x.name === c.req.param("name"));
+    if (!r) throw fail(404, "This ready-made skill does not exist.");
+    const s = readySkill(r);
+    return c.json({ skill: { ...s, files: s.files.map((f) => ({ path: f.path })) } });
   });
   api.post(
     "/api/skills/ready",
@@ -81,7 +87,7 @@ export function skillRoutes(api: any, app: App, requireBuilder: (c: Context) => 
       const have = new Set(skills.list().filter((s) => s.source === "ready").map((s) => s.sourceUrl));
       const added = picks
         .filter((r) => !have.has(readyKey(r.name)))
-        .map((r) => skills.create({ ...r, name: skills.freeName(r.name), source: "ready", sourceUrl: readyKey(r.name), note: "Ready-made" }, as(u)));
+        .map((r) => skills.create({ ...readySkill(r), name: skills.freeName(r.name), source: "ready", sourceUrl: readyKey(r.name), note: "Ready-made" }, as(u)));
       return c.json({ skills: added.map(summary) });
     }),
   );

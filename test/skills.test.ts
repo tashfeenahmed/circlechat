@@ -12,7 +12,7 @@ import { crc32, deflateRawSync } from "node:zlib";
 import { Client, agentReply, mockAgent, setupOwner, startApp, waitFor, type Harness } from "./helpers.ts";
 import { openDb } from "../server/src/db.ts";
 import { AcpConnection } from "../server/src/agents/acp.ts";
-import { READY_SKILLS } from "../server/src/readySkills.ts";
+import { READY_SKILLS, readySkill } from "../server/src/readySkills.ts";
 import { PROMPT_SKILLS, cleanContent, formatSkillMd, parseSkillMd, slugName } from "../server/src/skills.ts";
 import { parseGithubLink } from "../server/src/skillsImport.ts";
 import { readZip, writeZip } from "../server/src/zip.ts";
@@ -103,17 +103,22 @@ test("SKILL.md: reads what other tools write, and what we write comes back the s
   assert.deepEqual(parseSkillMd(formatSkillMd(tricky)), tricky);
 });
 
-test("ready-made skills are valid, plain and different from each other", () => {
-  assert.ok(READY_SKILLS.length >= 10);
+test("ready-made skills: open licence, credited, complete and safe to show", () => {
+  assert.ok(READY_SKILLS.length >= 15);
   assert.equal(READY_SKILLS.filter((r) => r.first).length, 3);
   assert.equal(new Set(READY_SKILLS.map((r) => r.name)).size, READY_SKILLS.length);
   for (const r of READY_SKILLS) {
-    cleanContent(r);
+    const s = readySkill(r);
+    const c = cleanContent(s); // the same checks as for a skill that a person writes
     assert.equal(slugName(r.name), r.name);
-    assert.match(r.description, /^Use /);
-    assert.match(r.body, /## Example/, `${r.name} has an example`);
-    assert.match(r.body, /[Aa]sk|yes/, `${r.name} says when to ask a person`);
-    assert.doesNotMatch(r.body + r.description, /[\u2013\u2014]/, `${r.name} has no long dashes`);
+    assert.ok(["MIT", "Apache-2.0"].includes(r.license), `${r.name}: ${r.license}`);
+    assert.match(r.url, /^https:\/\/github\.com\/[\w-]+\/[\w-]+\/tree\/[0-9a-f]{40}\//, "a fixed version, not a moving branch");
+    assert.ok(c.body.includes(r.by) && c.body.includes(r.url), `${r.name} names its author`);
+    assert.ok(c.description.length > 40);
+    assert.equal(c.files.length, r.files.length, `${r.name} keeps all its files`);
+    assert.doesNotMatch([c.body, ...c.files.map((f) => f.content)].join(""), /[\u200b-\u200f\u202a-\u202e\u2060-\u2064]|<!--/, `${r.name} hides nothing`);
+    assert.doesNotMatch(r.short + r.title, /[\u2013\u2014]/);
+    assert.ok(r.short.length < 90, r.short);
   }
 });
 
@@ -214,10 +219,14 @@ test("skills: roles, checks, search, versions and restore, delete, export", asyn
     assert.equal((h.app.db.prepare("SELECT COUNT(*) AS n FROM skill_versions WHERE skill_id = ?").get(s.id) as any).n, 0);
 
     // ready-made: once each
-    const add = await builder.post("/api/skills/ready", { names: ["weekly-report", "bug-report", "nope"] });
-    assert.deepEqual(add.json.skills.map((x: any) => x.name).sort(), ["bug-report", "weekly-report"]);
-    assert.equal((await builder.post("/api/skills/ready", { names: ["weekly-report"] })).json.skills.length, 0);
-    assert.ok((await member.get("/api/skills/ready")).json.ready.find((r: any) => r.name === "bug-report").skillId);
+    const add = await builder.post("/api/skills/ready", { names: ["status-report", "copywriting", "nope"] });
+    assert.deepEqual(add.json.skills.map((x: any) => x.name).sort(), ["copywriting", "status-report"]);
+    assert.equal((await builder.post("/api/skills/ready", { names: ["status-report"] })).json.skills.length, 0);
+    assert.ok((await member.get("/api/skills/ready")).json.ready.find((r: any) => r.name === "copywriting").skillId);
+    const text = (await member.get("/api/skills/ready/copywriting")).json.skill;
+    assert.match(text.body, /Corey Haines/);
+    assert.ok(text.files.length >= 1);
+    assert.equal((await member.get("/api/skills/ready/nope")).status, 404);
   } finally {
     await h.close();
   }
@@ -503,6 +512,8 @@ test("import: a file or a zip, and zips that attack", async () => {
       ["password: <the password>", true],
       ["password=getpass()", true],
       ["qpdf --password=secret123 --decrypt a.pdf b.pdf", true],
+      ["see [this part](#6-ask-your-own-ai-surfaces)", true],
+      ["key sk-proj-abcdefghij0123456789", false],
       ["password: hunter2222", false],
       ['password="Str0ng!pass"', false],
       ["password: mypassword99x", false],

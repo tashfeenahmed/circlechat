@@ -169,6 +169,12 @@ export interface PushDevice {
   lastOkAt: number | null;
 }
 export type AgentState = "stopped" | "starting" | "idle" | "working" | "waiting_approval" | "crashed" | "sleeping" | "budget";
+/** What an agent does on the web right now. */
+export interface Doing {
+  kind: "search" | "read" | "write";
+  text: string;
+  site?: string;
+}
 export interface AgentStatus {
   state: AgentState;
   detail: string;
@@ -775,7 +781,7 @@ export type BusEvent =
   | { type: "browser_status"; agentId: string; chatId?: string; status: BrowserStatus }
   | { type: "browser_action"; agentId: string; chatId?: string; action: BrowserActionEvent }
   | { type: "browser_image"; image: BrowserImageStatus }
-  | { type: "typing"; chatId: string; agentId: string; on: boolean }
+  | { type: "typing"; chatId: string; agentId: string; on: boolean; doing?: Doing }
   | { type: "approval"; approval: Approval }
   | { type: "task"; chatId: string; task: Task }
   | { type: "task_comment"; chatId: string; taskId: string; comment?: TaskComment; commentId?: string; deleted?: boolean }

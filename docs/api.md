@@ -186,7 +186,8 @@ A skill is written know-how for one kind of task. Everyone may read skills. Limi
 |---|---|---|---|---|
 | GET | `/api/skills` | Any | `?q=` | `{ skills }` without steps and files; `fileCount` and `hasScripts` say what is there. |
 | POST | `/api/skills` | Builder | `{ name, title, description, body, files?, access?, agentIds? }` | `files` is `[{ path, content }]`. `access` is `"all"` (default) or `"chosen"`. |
-| GET | `/api/skills/ready` | Any | | `{ ready }`: the ready-made skills with their full text. `skillId` is set when it is already added. |
+| GET | `/api/skills/ready` | Any | | `{ ready }`: the ready-made skills with author, licence, source and installs. `skillId` is set when it is already added. |
+| GET | `/api/skills/ready/:name` | Any | | `{ skill }`: the full text of one ready-made skill and the names of its files. |
 | POST | `/api/skills/ready` | Builder | `{ names }` | Adds ready-made skills. |
 | POST | `/api/skills/import/preview` | Builder | `{ url }`, or the raw file with `?filename=` | Reads a SKILL.md, a .zip (up to 5 MB) or a public GitHub link and returns `{ preview }`. Nothing is added. The preview is kept for 30 minutes. |
 | POST | `/api/skills/import` | Builder | `{ previewId, picks }` | Adds the chosen skills (`picks` are positions in the preview). A name that is taken gets a number. |

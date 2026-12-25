@@ -158,6 +158,8 @@ export class Gateway {
   /** set by the runtime: what the agent is working on right now */
   /** set by the runtime: show that an agent is waiting on a person */
   onWaiting: (agentId: string, waiting: boolean, detail: string) => void = () => {};
+  /** set by the runtime: a tool starts to run now, so the chat can say what the agent does */
+  onToolStart: (agentId: string, tool: string, args: any) => void = () => {};
   /** set by the runtime: notified after a gateway tool finishes, so Watch can show readable summaries */
   onToolDone: (agentId: string, chatId: string, tool: string, args: any, result: string, isError: boolean) => void = () => {};
   resolveContext: (agentId: string) => { chatId: string; requester: { type: string; id: string } } | undefined = () => undefined;
@@ -2177,6 +2179,7 @@ export class Gateway {
       }
     }
     const meta: ToolRunMeta = {};
+    this.onToolStart(ctx.agent.id, name, safeArgs ?? {});
     try {
       const text = await t.run(args ?? {}, ctx, meta);
       const loggedArgs = meta.logArgs !== undefined ? meta.logArgs : safeArgs;

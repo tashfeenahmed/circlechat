@@ -328,3 +328,35 @@ test("Hermes uses CircleChat's search, and its own technical lines stay out of t
     await h.close();
   }
 });
+
+test("the chat says what an agent does on the web, and the answer names the sites", async () => {
+  const { webDoing } = await import("../server/src/agents/doing.ts");
+  assert.deepEqual(webDoing("web_read", { url: "https://www.Example.com/a?b=c" }), { kind: "read", text: "Reading example.com", site: "example.com" });
+  assert.equal(webDoing("WebSearch", { query: "x".repeat(200) })!.text.length < 100, true);
+  assert.equal(webDoing("webfetch", { url: "javascript:alert(1)" }), null);
+  assert.equal(webDoing("chat_search", { query: "x" }), null);
+
+  const web = await fakeServer((r) => (r.url.startsWith("/search") ? { body: { results: [{ title: "T", url: "https://a.test/1", content: "c" }] } } : { status: 404 }));
+  const h = await startApp({ searchBuiltin: fakeBuiltin(() => web.url) });
+  try {
+    const c = await setupOwner(h);
+    const agent = await mockAgent(c, "mira");
+    const chatId = (await c.post("/api/chats", { dmAgent: agent.id })).json.chat.id;
+    const seen: any[] = [];
+    h.app.svc.bus.onEvent((e: any) => e.type === "typing" && seen.push(e));
+    const at = Date.now() - 1;
+    await c.post(`/api/chats/${chatId}/messages`, { body: '!tool web_search {"query":"bakeries in Galway"}' });
+    const r = await agentReply(c, chatId, agent.id, at);
+    assert.deepEqual(r.meta.web, { searches: 1, sites: [] });
+    assert.deepEqual(seen.filter((e) => e.doing).map((e) => [e.chatId, e.doing.text]), [
+      [chatId, 'Searching the web for "bakeries in Galway"'],
+      [chatId, "Writing the answer"],
+    ]);
+    const later = Date.now();
+    await c.post(`/api/chats/${chatId}/messages`, { body: "!say hello" });
+    assert.equal((await agentReply(c, chatId, agent.id, later)).meta.web, undefined, "each answer has its own note");
+  } finally {
+    await h.close();
+    await web.close();
+  }
+});
