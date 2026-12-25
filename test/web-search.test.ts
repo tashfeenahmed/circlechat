@@ -293,6 +293,21 @@ test("the built-in search container runs with no rights, one start at a time, an
   assert.equal(cmds.at(-1)!.join(" ").startsWith("rm -f cc-search-"), true);
   assert.equal(JSON.parse(searxngSettings("k")).search.formats[0], "json");
 
+  // a server that does not have the image yet: newer Docker says "daemon" in this answer
+  let pulled = false;
+  const fresh = new SearxngContainer("/data/three", async (args) => {
+    if (args[0] === "image" && !pulled) throw new Error("Command failed: docker image inspect searxng\nError response from daemon: No such image: searxng/searxng@sha256:0");
+    if (args[0] === "pull") pulled = true;
+    return exec(args);
+  });
+  assert.equal(await fresh.ensure(), a);
+  assert.ok(pulled, "the image was downloaded");
+  await fresh.stop();
+  const down = new SearxngContainer("/data/four", async () => {
+    throw new Error("Command failed: docker\nCannot connect to the Docker daemon at unix:///var/run/docker.sock. Is the docker daemon running?");
+  });
+  await assert.rejects(down.ensure(), /Docker is not available/);
+
   const none = new SearxngContainer("/data/two", async () => {
     throw Object.assign(new Error("spawn docker ENOENT"), { code: "ENOENT" });
   });
