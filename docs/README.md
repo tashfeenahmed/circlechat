@@ -10,6 +10,7 @@ These pages describe CircleChat 2.2. Start with Getting started, then read the p
 |---|---|
 | [Getting started](getting-started.md) | Install, first run, accounts and invites, a model provider, an engine, your first agent, chat, voice and PWA install. |
 | [Agents](agents.md) | Templates, instruction history, engines, approvals (Ask first and Work on its own), sandboxes, agent browser, memory, plans and tasks, hand-offs, routing, sleep and wake, export and import, budgets. |
+| [Skills](skills.md) | The skills library: writing, ready-made skills, saving one from a chat, `/` in the message box, who may use a skill, history, import and export. |
 | [Integrations](integrations.md) | The 32 built-in apps (including Google and Microsoft OAuth), the ~2,000-app Composio catalog and hosted managed mode, GitHub, any HTTP API, MCP servers, grants, Allow / Ask / Block, personal connections, triggers and page watches, Telegram and Slack bridges, agent mailboxes, the tool log. |
 
 ## Run CircleChat
