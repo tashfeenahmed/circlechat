@@ -415,7 +415,7 @@ For live browser viewing and human control, connect to `/ws/browser/:agentId` (o
 | `message_updated` | `chatId`, `message` (for example an approval card, plan card or browser help card that changed) |
 | `reaction` | `chatId`, `messageId`, `emoji`, `userId`, `added`, `reactions` (`[{ emoji, count, names }]`) |
 | `chat` | `chat` (created, renamed or members changed) |
-| `typing` | `chatId`, `agentId`, `on` |
+| `typing` | `chatId`, `agentId`, `on`, `doing?` (`kind`: `search`, `read` or `write`; `text`; `site?`): what the agent does on the web right now |
 | `agent_status` | `agentId`, `status` |
 | `agent_activity` | `agentId`, `chatId`, `entry`, `append?` |
 | `browser_status` | `agentId`, `chatId?`, `status` (includes `currentAction` and `needsPerson`) |
