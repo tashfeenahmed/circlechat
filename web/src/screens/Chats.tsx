@@ -1958,7 +1958,7 @@ function Bubble({
           <span className="meta">
             {last && <time>{hhmm(m.ts)}</time>}
             {last && m.meta?.handoff && " · handed over"}
-            {last && m.meta?.firstTask && " · started for you"}
+            {last && m.meta?.firstTask && (m.meta.firstTask === "own" ? " · sent during setup" : " · started for you")}
             {speaking && (
               <span className="speaking-mark" role="status" aria-live="polite">
                 <i aria-hidden="true" />

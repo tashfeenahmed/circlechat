@@ -60,3 +60,65 @@ export function startFirstTask(db: DB, svc: Services, uid: string): Message | nu
   if (svc.userHasSentInChat(p.chatId, uid)) return null;
   return svc.post({ chatId: p.chatId, authorType: "user", authorId: uid, body: p.body, meta: { firstTask: p.taskId } });
 }
+
+export const SETUP_MESSAGES_MAX = 50;
+export const SETUP_MESSAGE_LENGTH = 2000;
+
+/**
+ * The owner wrote these on the control plane while the server was being set up.
+ * Each one is posted as their own message, in order, but the agent gets them all in
+ * one turn: it reads everything first and answers once. Every message has an id, so
+ * sending the same ones again changes nothing. Returns how many were new.
+ */
+export function deliverSetupMessages(db: DB, svc: Services, input: unknown): number {
+  const owner = db.prepare("SELECT id, name FROM users ORDER BY created_at, rowid LIMIT 1").get() as { id: string; name: string } | undefined;
+  const agent = db.prepare("SELECT id, name FROM agents ORDER BY created_at, rowid LIMIT 1").get() as { id: string; name: string } | undefined;
+  if (!owner || !agent || !Array.isArray(input)) return 0;
+  const seen = new Set((db.prepare("SELECT json_extract(meta, '$.setupId') AS id FROM messages WHERE json_extract(meta, '$.setupId') IS NOT NULL").all() as { id: string }[]).map((r) => r.id));
+  const fresh: { id: string; body: string }[] = [];
+  for (const m of input.slice(0, SETUP_MESSAGES_MAX)) {
+    const sid = String(m?.id ?? "").slice(0, 64);
+    const body = String(m?.text ?? "").trim().slice(0, SETUP_MESSAGE_LENGTH);
+    if (!sid || !body || seen.has(sid)) continue;
+    seen.add(sid);
+    fresh.push({ id: sid, body });
+  }
+  if (!fresh.length) return 0;
+  const chatId = svc.dmWith(owner.id, agent.id);
+  const who = owner.name.trim().split(/\s+/)[0];
+  // all or nothing: a message is never shown without the agent getting it
+  db.exec("BEGIN IMMEDIATE");
+  try {
+    db.prepare("DELETE FROM settings WHERE key = ?").run(FIRST_TASK_KEY);
+    db.prepare("UPDATE messages SET body = ? WHERE chat_id = ? AND author_type = 'agent' AND json_extract(meta, '$.onboarding') = 1").run(
+      `Hi${who ? " " + who : ""}! I'm ${agent.name}, your first agent. I'm starting on your ${fresh.length > 1 ? "messages" : "message"} now.`,
+      chatId,
+    );
+    const posted = fresh.map((m) =>
+      svc.insertMessage({ chatId, authorType: "user", authorId: owner.id, kind: "text", body: m.body, meta: { firstTask: "own", setupId: m.id } }),
+    );
+    const last = posted[posted.length - 1];
+    svc.deliver({
+      agentId: agent.id,
+      chatId,
+      fromType: "user",
+      fromId: owner.id,
+      text: fresh.length === 1 ? last.body : together(fresh.map((m) => m.body)),
+      hop: 0,
+      goalId: last.id,
+      sourceMessageId: last.id,
+    });
+    db.exec("COMMIT");
+  } catch (e) {
+    db.exec("ROLLBACK");
+    throw e;
+  }
+  return fresh.length;
+}
+
+function together(bodies: string[]): string {
+  return [
+    `These ${bodies.length} messages were sent one after another, before you were online. Read all of them first. If a later message changes an earlier one, follow the later one. Then do the work and answer everything in one reply.`,
+    ...bodies.map((b, n) => `Message ${n + 1}:\n${b}`),
+  ].join("\n\n");
+}
