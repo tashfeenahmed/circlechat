@@ -343,10 +343,10 @@ try {
 
   const agent = async (name: string, roleTitle: string, style: string, colour: string) =>
     (await c.post("/api/agents", { name, handle: name.toLowerCase(), roleTitle, style, colour, engine: "mock", sandbox: "local", autonomy: "act" })).json.agent;
-  const wren = await agent("Wren", "Writer", "leafy", "butter");
-  const milo = await agent("Milo", "Engineer", "classic", "sky");
+  const wren = await agent("Wren", "Writer", "curly", "butter");
+  const milo = await agent("Milo", "Engineer", "spring", "sky");
   const pip = await agent("Pip", "Research", "twin", "mint");
-  const juno = await agent("Juno", "Planner", "curly", "coral");
+  const juno = await agent("Juno", "Planner", "classic", "coral");
 
   const launch = (await c.post("/api/chats", { name: "Launch", users: [samUser.id], agents: [wren.id, milo.id, pip.id, juno.id] })).json.chat;
   const ops = (await c.post("/api/chats", { name: "Operations", users: [samUser.id], agents: [wren.id, juno.id] })).json.chat;

@@ -60,10 +60,10 @@ try {
   });
   const mkAgent = async (name: string, roleTitle: string, style: string, colour: string) =>
     (await maya.post("/api/agents", { name, handle: name.toLowerCase(), roleTitle, style, colour, engine: "mock", sandbox: "local", autonomy: "act" })).json.agent;
-  const wren = await mkAgent("Wren", "Writer", "leafy", "butter");
-  const milo = await mkAgent("Milo", "Engineer", "classic", "sky");
+  const wren = await mkAgent("Wren", "Writer", "curly", "butter");
+  const milo = await mkAgent("Milo", "Engineer", "spring", "sky");
   const pip = await mkAgent("Pip", "Research", "twin", "mint");
-  const juno = await mkAgent("Juno", "Planner", "curly", "coral");
+  const juno = await mkAgent("Juno", "Planner", "classic", "coral");
 
   const launch = (await maya.post("/api/chats", { name: "Launch", users: [samUser.id], agents: [wren.id, milo.id, pip.id, juno.id] })).json.chat;
   const pipDm = (await maya.post("/api/chats", { dmAgent: pip.id })).json.chat;

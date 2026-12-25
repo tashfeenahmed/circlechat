@@ -581,10 +581,10 @@ try {
 
   const agent = async (name: string, roleTitle: string, style: string, colour: string) =>
     (await c.post("/api/agents", { name, handle: name.toLowerCase(), roleTitle, style, colour, engine: "mock", sandbox: "local", autonomy: "act" })).json.agent;
-  const wren = await agent("Wren", "Writer", "leafy", "butter");
-  const milo = await agent("Milo", "Engineer", "classic", "sky");
+  const wren = await agent("Wren", "Writer", "curly", "butter");
+  const milo = await agent("Milo", "Engineer", "spring", "sky");
   const pip = await agent("Pip", "Research", "twin", "mint");
-  const juno = await agent("Juno", "Planner", "curly", "coral");
+  const juno = await agent("Juno", "Planner", "classic", "coral");
 
   const launch = (await c.post("/api/chats", { name: "Launch", users: [], agents: [wren.id, milo.id, pip.id, juno.id] })).json.chat;
   const sales = (await c.post("/api/chats", { name: "Sales pipeline", users: [], agents: [pip.id, juno.id] })).json.chat;
@@ -1052,10 +1052,10 @@ try {
 
       const mAgent = async (name: string, roleTitle: string, style: string, colour: string) =>
         (await mc!.post("/api/agents", { name, handle: name.toLowerCase(), roleTitle, style, colour, engine: "mock", sandbox: "local", autonomy: "act" })).json.agent;
-      const mWren = await mAgent("Wren", "Writer", "leafy", "butter");
-      const mMilo = await mAgent("Milo", "Engineer", "classic", "sky");
+      const mWren = await mAgent("Wren", "Writer", "curly", "butter");
+      const mMilo = await mAgent("Milo", "Engineer", "spring", "sky");
       const mPip = await mAgent("Pip", "Research", "twin", "mint");
-      const mJuno = await mAgent("Juno", "Planner", "curly", "coral");
+      const mJuno = await mAgent("Juno", "Planner", "classic", "coral");
       await mc.patch(`/api/agents/${mJuno.id}`, { autonomy: "auto" }).catch(() => {});
 
       const mLaunch = (await mc.post("/api/chats", { name: "Launch", users: [], agents: [mWren.id, mMilo.id, mPip.id, mJuno.id] })).json.chat;

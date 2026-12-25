@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="1 1 62 62" width="32" height="32">
+  <style>.f{fill:#111111}.e{fill:#ffffff}@media (prefers-color-scheme:dark){.f{fill:#ffffff}.e{fill:#111111}}</style>
+  <circle class="f" cx="32" cy="32" r="30"/>
+  <path class="e" d="M30.06 25.55A11 11 0 1 0 30.06 36.45A5.72 5.72 0 1 1 30.06 25.55ZM54.56 25.55A11 11 0 1 0 54.56 36.45A5.72 5.72 0 1 1 54.56 25.55Z"/>
+</svg>
