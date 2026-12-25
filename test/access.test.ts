@@ -988,3 +988,262 @@ test("A5 system mail: self-hosted allows private relays, hosted blocks private I
     await h.close();
   }
 });
+
+test("A6 access control: WebSocket event isolation, trigger secret redaction, trigger API chat visibility, and ownerOnly search", async () => {
+  const h = await startApp();
+  try {
+    const owner = await setupOwner(h);
+    const pip = await mockAgent(owner, "pip");
+    const memUser = (await owner.post("/api/users", { email: "mem@lumen.test", name: "Mem", role: "member", password: "member-pass-123" })).json.user;
+    const bldUser = (await owner.post("/api/users", { email: "bld@lumen.test", name: "Bld", role: "builder", password: "builder-pass-123" })).json.user;
+
+    const member = new Client(h.url);
+    await member.post("/api/login", { email: "mem@lumen.test", password: "member-pass-123" });
+    const builder = new Client(h.url);
+    await builder.post("/api/login", { email: "bld@lumen.test", password: "builder-pass-123" });
+
+    // Owner's private chat vs shared chat with builder + member
+    const privChat = (await owner.post("/api/chats", { name: "Owner Private", agents: [pip.id] })).json.chat;
+    const sharedChat = (await owner.post("/api/chats", { name: "Shared Team", users: [memUser.id, bldUser.id], agents: [pip.id] })).json.chat;
+
+    // Connect WebSockets for owner, builder, and member
+    const connectWs = async (cookie: string) => {
+      const events: any[] = [];
+      const ws = new WebSocket(`${h.url.replace("http", "ws")}/ws`, { headers: { cookie } });
+      await new Promise<void>((resolve, reject) => {
+        ws.on("message", (d) => {
+          const e = JSON.parse(String(d));
+          events.push(e);
+          if (e.type === "hello") resolve();
+        });
+        ws.on("error", reject);
+      });
+      return { ws, events };
+    };
+    const ownerWs = await connectWs(owner.cookie);
+    const builderWs = await connectWs(builder.cookie);
+    const memberWs = await connectWs(member.cookie);
+
+    try {
+      // 1. Private chat delivery must not leak over WebSocket to non-members
+      h.app.svc.deliver({
+        agentId: pip.id,
+        chatId: privChat.id,
+        fromType: "user",
+        fromId: "u_owner",
+        text: "top-secret-delivery-body",
+        hop: 0,
+        goalId: "g_priv",
+      });
+      await waitFor(() => ownerWs.events.some((e) => e.type === "delivery" && e.delivery?.text === "top-secret-delivery-body"), "owner gets delivery");
+
+      // 2. Private chat approval must not leak to non-members; requester/shared approval is delivered
+      const privAp = h.app.svc.createApproval({
+        agentId: pip.id,
+        chatId: privChat.id,
+        source: "gateway",
+        title: "Secret transfer",
+        detail: { tool: "stripe_transfer", args: { amount: 5000 } },
+        options: [{ id: "allow_once", label: "Approve" }],
+      });
+      const sharedAp = h.app.svc.createApproval({
+        agentId: pip.id,
+        chatId: sharedChat.id,
+        source: "gateway",
+        title: "Shared approval",
+        detail: { tool: "github_issue" },
+        options: [{ id: "allow_once", label: "Approve" }],
+      });
+      await waitFor(() => ownerWs.events.some((e) => e.type === "approval" && e.approval?.id === privAp.id), "owner gets private approval");
+      await waitFor(() => memberWs.events.some((e) => e.type === "approval" && e.approval?.id === sharedAp.id), "member gets shared approval");
+
+      // 3. Chat-scoped memory in private chat must not leak to non-members; team memory is delivered
+      const privMem = h.app.svc.remember({
+        scope: "chat",
+        scopeId: privChat.id,
+        text: "Private salary note",
+        source: "test",
+        byType: "user",
+        byId: "u_owner",
+      });
+      const teamMem = h.app.svc.remember({
+        scope: "team",
+        scopeId: "",
+        text: "Public team note",
+        source: "test",
+        byType: "user",
+        byId: "u_owner",
+      });
+      await waitFor(() => ownerWs.events.some((e) => e.type === "memory" && e.memory?.id === privMem.id), "owner gets private chat memory");
+      await waitFor(() => memberWs.events.some((e) => e.type === "memory" && e.memory?.id === teamMem.id), "member gets team memory");
+
+      // 4. Non-chat agent_activity (empty chatId) is builder-and-above only
+      h.app.bus.emitEvent({
+        type: "agent_activity",
+        agentId: pip.id,
+        chatId: "",
+        entry: { ts: Date.now(), kind: "stderr", text: "internal-engine-stderr" },
+      });
+      await waitFor(
+        () => builderWs.events.some((e) => e.type === "agent_activity" && e.entry?.text === "internal-engine-stderr"),
+        "builder gets non-chat activity",
+      );
+
+      // 5. Trigger WebSocket events redact webhook secret and respect chat visibility
+      const webhookSecret = "whsec_super_secret_987654";
+      const sharedTrgRes = await owner.post("/api/triggers", {
+        kind: "webhook",
+        name: "Shared hook",
+        secret: webhookSecret,
+        chatId: sharedChat.id,
+        agentId: pip.id,
+        prompt: "Handle event",
+      });
+      assert.equal(sharedTrgRes.status, 200, JSON.stringify(sharedTrgRes.json));
+      const sharedTrg = sharedTrgRes.json.trigger;
+
+      const privTrgRes = await owner.post("/api/triggers", {
+        kind: "webhook",
+        name: "Private hook",
+        secret: "whsec_private_secret_123456",
+        chatId: privChat.id,
+        agentId: pip.id,
+        prompt: "Handle private event",
+      });
+      assert.equal(privTrgRes.status, 200, JSON.stringify(privTrgRes.json));
+      const privTrg = privTrgRes.json.trigger;
+
+      await waitFor(() => memberWs.events.some((e) => e.type === "trigger" && e.trigger?.id === sharedTrg.id), "member gets shared trigger event");
+      await waitFor(() => ownerWs.events.some((e) => e.type === "trigger" && e.trigger?.id === privTrg.id), "owner gets private trigger event");
+
+      // Give WebSocket a brief tick so any leaked events would have arrived
+      await new Promise((r) => setTimeout(r, 80));
+
+      // Verify zero leakage to member and builder
+      assert.equal(
+        memberWs.events.some((e) => e.type === "delivery" && e.delivery?.chatId === privChat.id),
+        false,
+        "member never receives private chat delivery",
+      );
+      assert.equal(
+        builderWs.events.some((e) => e.type === "delivery" && e.delivery?.chatId === privChat.id),
+        false,
+        "builder never receives private chat delivery",
+      );
+      assert.equal(
+        memberWs.events.some((e) => e.type === "approval" && e.approval?.id === privAp.id),
+        false,
+        "member never receives private chat approval",
+      );
+      assert.equal(
+        builderWs.events.some((e) => e.type === "approval" && e.approval?.id === privAp.id),
+        false,
+        "builder never receives private chat approval",
+      );
+      assert.equal(
+        memberWs.events.some((e) => e.type === "memory" && e.memory?.id === privMem.id),
+        false,
+        "member never receives private chat memory",
+      );
+      assert.equal(
+        builderWs.events.some((e) => e.type === "memory" && e.memory?.id === privMem.id),
+        false,
+        "builder never receives private chat memory",
+      );
+      assert.equal(
+        memberWs.events.some((e) => e.type === "agent_activity" && e.entry?.text === "internal-engine-stderr"),
+        false,
+        "member never receives non-chat agent activity",
+      );
+      assert.equal(
+        memberWs.events.some((e) => e.type === "trigger" && e.trigger?.id === privTrg.id),
+        false,
+        "member never receives private trigger event",
+      );
+      assert.equal(
+        builderWs.events.some((e) => e.type === "trigger" && e.trigger?.id === privTrg.id),
+        false,
+        "builder never receives private trigger event",
+      );
+      for (const wsEvt of [ownerWs.events, builderWs.events, memberWs.events].flat()) {
+        assert.equal(JSON.stringify(wsEvt).includes(webhookSecret), false, "webhook secret never sent over WebSocket");
+        assert.equal(JSON.stringify(wsEvt).includes("whsec_private_secret_123456"), false, "private webhook secret never sent over WebSocket");
+      }
+      const memberSharedTrgEvt = memberWs.events.find((e) => e.type === "trigger" && e.trigger?.id === sharedTrg.id);
+      assert.equal(memberSharedTrgEvt.trigger.hasSecret, true);
+      assert.equal(memberSharedTrgEvt.trigger.secret, undefined);
+
+      // 6. Trigger API chat-visibility enforcement for builders
+      // Create a recorded run on the private trigger
+      const sig = "sha256=" + (await import("../server/src/crypto.ts")).hmac("whsec_private_secret_123456", JSON.stringify({ secret: "payload" }));
+      const hookRes = await fetch(`${h.url}/hooks/${privTrg.id}`, {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-circlechat-signature": sig },
+        body: JSON.stringify({ secret: "payload" }),
+      });
+      assert.equal(hookRes.status, 202);
+      const privRuns = (await owner.get(`/api/triggers/${privTrg.id}/runs`)).json.runs;
+      assert.ok(privRuns.length >= 1, "private trigger run recorded");
+
+      // Builder cannot create, inspect runs, patch, retarget, replay, or delete triggers in a chat they cannot see
+      assert.equal(
+        (await builder.post("/api/triggers", { kind: "webhook", name: "Injected", chatId: privChat.id, agentId: pip.id, prompt: "p" })).status,
+        403,
+        "builder cannot create trigger in private chat",
+      );
+      assert.equal((await builder.get(`/api/triggers/${privTrg.id}/runs`)).status, 404, "builder cannot read private trigger runs");
+      assert.equal(
+        (await builder.patch(`/api/triggers/${privTrg.id}`, { name: "Hijacked", chatId: sharedChat.id })).status,
+        404,
+        "builder cannot edit or hijack private trigger",
+      );
+      assert.equal(
+        (await builder.patch(`/api/triggers/${sharedTrg.id}`, { chatId: privChat.id })).status,
+        403,
+        "builder cannot retarget shared trigger into private chat",
+      );
+      assert.equal((await builder.post(`/api/trigger-runs/${privRuns[0].id}/replay`)).status, 404, "builder cannot replay private trigger run");
+      assert.equal((await builder.del(`/api/triggers/${privTrg.id}`)).status, 404, "builder cannot delete private trigger");
+      assert.ok((await owner.get("/api/triggers")).json.triggers.some((t: any) => t.id === privTrg.id), "private trigger still intact");
+
+      // Builder can still manage triggers in their own shared chat
+      assert.equal((await builder.patch(`/api/triggers/${sharedTrg.id}`, { name: "Shared hook v2" })).status, 200);
+      assert.equal((await builder.get(`/api/triggers/${sharedTrg.id}/runs`)).status, 200);
+      assert.equal((await builder.del(`/api/triggers/${sharedTrg.id}`)).status, 200);
+
+      // 7. GET /api/search must exclude ownerOnly messages for non-admin users
+      h.app.svc.insertMessage({
+        chatId: sharedChat.id,
+        authorType: "system",
+        authorId: "",
+        kind: "system",
+        body: "This workspace is out of AI credits zebra991.",
+        meta: { reason: "out_of_credits", ownerOnly: true },
+      });
+      h.app.svc.insertMessage({
+        chatId: sharedChat.id,
+        authorType: "user",
+        authorId: "u_owner",
+        kind: "text",
+        body: "Normal team note zebra991.",
+        meta: {},
+      });
+
+      const ownerSearch = (await owner.get("/api/search?q=zebra991")).json;
+      assert.equal(ownerSearch.messages.length, 2, "owner sees both normal and ownerOnly messages in search");
+      assert.ok(ownerSearch.messages.some((m: any) => m.body.includes("out of AI credits")), "owner sees ownerOnly message");
+      const memberSearch = (await member.get("/api/search?q=zebra991")).json;
+      assert.equal(memberSearch.messages.length, 1, "member does not see ownerOnly message in search");
+      assert.match(memberSearch.messages[0].body, /Normal team note/);
+      const builderSearch = (await builder.get("/api/search?q=zebra991")).json;
+      assert.equal(builderSearch.messages.length, 1, "builder does not see ownerOnly message in search");
+      assert.match(builderSearch.messages[0].body, /Normal team note/);
+    } finally {
+      ownerWs.ws.close();
+      builderWs.ws.close();
+      memberWs.ws.close();
+    }
+  } finally {
+    await h.close();
+  }
+});

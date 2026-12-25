@@ -230,7 +230,7 @@ test("cli: backup, export and set-password-hash work on a live data folder", asy
 
 // ---------------------------------------------------------------- hosted: one-time sign-in and Settings > Hosting
 
-import { setHosting, signSsoToken } from "../server/src/hosting.ts";
+import { hostingFetch, resolveHostingUrl, setHosting, signSsoToken } from "../server/src/hosting.ts";
 import { fakeServer } from "./helpers.ts";
 import { EMPTY_HOSTING_NOTICES, formatHostingDate, parseHostingNotices, paymentFailedText } from "../web/src/hostingNotices.ts";
 
@@ -431,6 +431,28 @@ test("hosted proxy: passes through payment_failed_until, resize_running, and 409
     assert.equal((await member.get("/api/hosting/")).status, 403);
     assert.equal((await member.post("/api/hosting/plan", { plan: "plus" })).status, 403);
     assert.equal(cp.calls.length, callsBefore);
+
+    // Path traversal (literal, URL-encoded %2e%2e, encoded slash, backslash, query/fragment) is blocked before hitting control plane.
+    assert.equal(resolveHostingUrl(cp.url, "inst_1", ""), `${cp.url}/api/hosted/inst_1/`);
+    assert.equal(resolveHostingUrl(cp.url, "inst_1", "credits/topup"), `${cp.url}/api/hosted/inst_1/credits/topup`);
+    for (const badPath of [
+      "../inst_2/credits",
+      "%2e%2e/inst_2/credits",
+      "%2E%2E/inst_2/credits",
+      ".%2e/inst_2/credits",
+      "foo/%2e%2e/%2e%2e/inst_2",
+      "foo%2f..%2finst_2",
+      "..\\inst_2",
+      "credits?other=1",
+      "credits#frag",
+    ]) {
+      assert.throws(() => resolveHostingUrl(cp.url, "inst_1", badPath), /invalid hosting path/, `should reject ${badPath}`);
+    }
+    const callsBeforeTraversal = cp.calls.length;
+    await assert.rejects(() => hostingFetch(h.app, "%2e%2e/inst_2/credits", { method: "GET" }), /invalid hosting path/);
+    const encTraversal = await owner.get("/api/hosting/a/%2e%2e/%2e%2e/inst_2/credits");
+    assert.ok(encTraversal.status === 404 || encTraversal.status === 502);
+    assert.equal(cp.calls.length, callsBeforeTraversal, "encoded traversal must never reach the control plane");
   } finally {
     await h.close();
     await cp.close();

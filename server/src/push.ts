@@ -7,6 +7,8 @@ import { getSetting, setSetting, json, now } from "./db.ts";
 import { id } from "./crypto.ts";
 import type { Gateway } from "./gateway.ts";
 import { mentions, plainExcerpt, type Services } from "./services.ts";
+import { isBlockedHost } from "./browser/ipfilter.ts";
+import { resolvePinnedHost } from "./watch.ts";
 
 export const MAX_PUSH_SUBS_PER_USER = 10;
 export const MAX_PUSH_FAILS = 10;
@@ -226,6 +228,8 @@ export function validatePushSubscription(input: { endpoint?: unknown; keys?: unk
     throw new Error("Push endpoint must be a valid URL");
   }
   if (u.protocol !== "https:") throw new Error("Push endpoint must use https");
+  if (u.username || u.password) throw new Error("Push endpoint must not include credentials");
+  if (isBlockedHost(u.hostname)) throw new Error("Push endpoint must be a public internet host");
 
   const keys = input.keys && typeof input.keys === "object" ? (input.keys as Record<string, unknown>) : null;
   const p256dh = typeof keys?.p256dh === "string" ? keys.p256dh.trim() : "";
@@ -491,13 +495,18 @@ export class PushService {
           };
           const work = testPushSender
             ? Promise.resolve().then(() => testPushSender!(delivery))
-            : webpush
-                .sendNotification(
+            : (async () => {
+                const u = new URL(r.endpoint);
+                if (u.protocol !== "https:" || u.username || u.password || isBlockedHost(u.hostname)) {
+                  throw new Error("Blocked push endpoint");
+                }
+                await resolvePinnedHost(u.hostname, { allowPrivate: false, requireResolved: true });
+                await webpush.sendNotification(
                   { endpoint: r.endpoint, keys: { p256dh: r.p256dh, auth: r.auth } },
                   JSON.stringify(safePayload),
                   { timeout: PUSH_TIMEOUT_MS, vapidDetails: vapid },
-                )
-                .then(() => undefined);
+                );
+              })();
           // Prevent late rejection if abort/timeout settles the race first.
           void work.catch(() => {});
           await Promise.race([work, aborted]);

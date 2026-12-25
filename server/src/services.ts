@@ -521,6 +521,7 @@ export class Services {
     toTs?: number;
     authors?: { type: "user" | "agent"; id: string }[];
     includeFiles?: boolean;
+    excludeOwnerOnly?: boolean;
     limit?: number;
     scanCap?: number;
   }): Message[] {
@@ -531,6 +532,9 @@ export class Services {
 
     const innerWhere: string[] = [`chat_id IN (${opts.chatIds.map(() => "?").join(",")})`];
     const innerArgs: any[] = [...opts.chatIds];
+    if (opts.excludeOwnerOnly) {
+      innerWhere.push("COALESCE(json_extract(meta, '$.ownerOnly'), 0) != 1");
+    }
     if (opts.kinds?.length) {
       innerWhere.push(`kind IN (${opts.kinds.map(() => "?").join(",")})`);
       innerArgs.push(...opts.kinds);
