@@ -3686,8 +3686,11 @@ export function buildApi(app: App): Hono<Env> {
     return c.json({ triggers: app.triggers.list().filter((t) => seesChat(u, t.chatId, ids)).map(trgOut) });
   });
   api.post("/api/triggers", async (c) => {
-    requireRole(c.get("user"), "builder");
+    const u = c.get("user");
+    requireRole(u, "builder");
     const b = await c.req.json();
+    const chatId = String(need(b.chatId, "chatId"));
+    if (!seesChat(u, chatId)) throw new HttpError(403, "You're not in that chat");
     try {
       const untilTs = b.untilTs !== undefined && b.untilTs !== null && b.untilTs !== "" ? Number(b.untilTs) : 0;
       const runAt = b.runAt !== undefined && b.runAt !== null && b.runAt !== "" ? Number(b.runAt) : 0;
@@ -3702,7 +3705,7 @@ export function buildApi(app: App): Hono<Env> {
         untilTs,
         runAt,
         filter: b.filter ?? {},
-        chatId: need(b.chatId, "chatId"),
+        chatId,
         agentId: svc.agent(need(b.agentId, "agentId"))?.id ?? b.agentId,
         prompt: String(need(b.prompt, "prompt")).slice(0, 4000),
         enabled: b.enabled,
@@ -3714,7 +3717,10 @@ export function buildApi(app: App): Hono<Env> {
     }
   });
   api.patch("/api/triggers/:id", async (c) => {
-    requireRole(c.get("user"), "builder");
+    const u = c.get("user");
+    requireRole(u, "builder");
+    const existing = app.triggers.get(c.req.param("id"));
+    if (!existing || !seesChat(u, existing.chatId)) throw new HttpError(404, "no such trigger");
     const b = await c.req.json();
     const patch: any = {};
     if (b.name !== undefined) patch.name = String(need(b.name, "name")).slice(0, 80);
@@ -3724,13 +3730,17 @@ export function buildApi(app: App): Hono<Env> {
     if (b.untilTs !== undefined) patch.untilTs = b.untilTs === null || b.untilTs === "" ? 0 : Number(b.untilTs);
     if (b.runAt !== undefined) patch.runAt = b.runAt === null || b.runAt === "" ? 0 : Number(b.runAt);
     if (b.filter !== undefined) patch.filter = b.filter;
-    if (b.chatId !== undefined) patch.chatId = String(b.chatId);
+    if (b.chatId !== undefined) {
+      const nextChatId = String(b.chatId);
+      if (!seesChat(u, nextChatId)) throw new HttpError(403, "You're not in that chat");
+      patch.chatId = nextChatId;
+    }
     if (b.agentId !== undefined) patch.agentId = svc.agent(String(b.agentId))?.id ?? String(b.agentId);
     if (b.prompt !== undefined) patch.prompt = String(need(b.prompt, "prompt")).slice(0, 4000);
     if (b.enabled !== undefined) patch.enabled = !!b.enabled;
     if (b.watch !== undefined && b.watch !== null) patch.watch = b.watch;
     try {
-      return c.json({ trigger: trgOut(app.triggers.update(c.req.param("id"), patch)) });
+      return c.json({ trigger: trgOut(app.triggers.update(existing.id, patch)) });
     } catch (e) {
       throw bad((e as Error).message);
     }
@@ -3750,16 +3760,26 @@ export function buildApi(app: App): Hono<Env> {
     return c.json({ result, trigger: latest ? trgOut(latest) : null });
   });
   api.delete("/api/triggers/:id", (c) => {
-    requireRole(c.get("user"), "builder");
-    app.triggers.remove(c.req.param("id"));
+    const u = c.get("user");
+    requireRole(u, "builder");
+    const existing = app.triggers.get(c.req.param("id"));
+    if (!existing || !seesChat(u, existing.chatId)) throw new HttpError(404, "no such trigger");
+    app.triggers.remove(existing.id);
     return c.json({ ok: true });
   });
   api.get("/api/triggers/:id/runs", (c) => {
-    requireRole(c.get("user"), "builder");
-    return c.json({ runs: app.triggers.runs(c.req.param("id"), 50) });
+    const u = c.get("user");
+    requireRole(u, "builder");
+    const existing = app.triggers.get(c.req.param("id"));
+    if (!existing || !seesChat(u, existing.chatId)) throw new HttpError(404, "no such trigger");
+    return c.json({ runs: app.triggers.runs(existing.id, 50) });
   });
   api.post("/api/trigger-runs/:id/replay", (c) => {
-    requireRole(c.get("user"), "builder");
+    const u = c.get("user");
+    requireRole(u, "builder");
+    const run = db.prepare("SELECT trigger_id FROM trigger_runs WHERE id = ?").get(c.req.param("id")) as { trigger_id: string } | undefined;
+    const existing = run ? app.triggers.get(run.trigger_id) : undefined;
+    if (!run || !existing || !seesChat(u, existing.chatId)) throw new HttpError(404, "no such run");
     try {
       app.triggers.replay(c.req.param("id"));
       return c.json({ ok: true });
@@ -4431,7 +4451,7 @@ export function buildApi(app: App): Hono<Env> {
     const visibleIds = visibleChats.map((x: any) => x.id as string);
     const visible = new Set(visibleIds);
     const messages = svc
-      .searchMessages({ chatIds: visibleIds, query: q, includeFiles: true, limit: 30 })
+      .searchMessages({ chatIds: visibleIds, query: q, includeFiles: true, excludeOwnerOnly: !isAdmin(u), limit: 30 })
       .map((m) => {
         const files = Array.isArray(m.meta?.files) ? m.meta.files : [];
         return { id: m.id, chatId: m.chatId, authorType: m.authorType, authorId: m.authorId, body: m.body, ts: m.ts, ...(files.length ? { files } : {}) };
