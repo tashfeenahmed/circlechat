@@ -291,7 +291,7 @@ export class AppEvents {
         run: async (a, ctx) => {
           if (!ctx.chatId) throw new EventError("Events can only be made inside a chat.");
           // text from an email or a guest must not be able to give an agent new standing work
-          if (ctx.requester.type === "trigger" || this.d.gateway.startedOutside(ctx)) throw new EventError("Only a person in this workspace can ask for this.");
+          if (!this.d.gateway.startedByPerson(ctx)) throw new EventError("Only a person in this workspace can ask for this.");
           const c = find(a.app, ctx);
           const t = await this.create({
             name: String(a.name ?? ""),

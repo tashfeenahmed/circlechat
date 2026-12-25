@@ -501,6 +501,42 @@ CREATE TABLE IF NOT EXISTS setup_cards (
   decided_at INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS setup_cards_chat ON setup_cards(chat_id, target_key, state);
+CREATE TABLE IF NOT EXISTS skills (
+  id TEXT PRIMARY KEY,
+  name TEXT NOT NULL UNIQUE,
+  title TEXT NOT NULL,
+  description TEXT NOT NULL,
+  body TEXT NOT NULL,
+  files TEXT NOT NULL DEFAULT '[]',
+  source TEXT NOT NULL DEFAULT 'written' CHECK (source IN ('written','agent','ready','imported')),
+  source_url TEXT NOT NULL DEFAULT '',
+  enabled INTEGER NOT NULL DEFAULT 1,
+  access TEXT NOT NULL DEFAULT 'all' CHECK (access IN ('all','chosen')),
+  agent_ids TEXT NOT NULL DEFAULT '[]',
+  version INTEGER NOT NULL DEFAULT 1,
+  created_by_type TEXT NOT NULL,
+  created_by_id TEXT NOT NULL,
+  updated_by_type TEXT NOT NULL,
+  updated_by_id TEXT NOT NULL,
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL,
+  last_used_at INTEGER,
+  last_used_by TEXT NOT NULL DEFAULT ''
+);
+CREATE TABLE IF NOT EXISTS skill_versions (
+  id TEXT PRIMARY KEY,
+  skill_id TEXT NOT NULL REFERENCES skills(id) ON DELETE CASCADE,
+  n INTEGER NOT NULL,
+  title TEXT NOT NULL,
+  description TEXT NOT NULL,
+  body TEXT NOT NULL,
+  files TEXT NOT NULL DEFAULT '[]',
+  author_type TEXT NOT NULL,
+  author_id TEXT NOT NULL,
+  note TEXT NOT NULL DEFAULT '',
+  ts INTEGER NOT NULL,
+  UNIQUE (skill_id, n)
+);
 `;
 
 // Columns added to existing tables after 2.0. CREATE TABLE IF NOT EXISTS does not change a table that
@@ -540,6 +576,7 @@ const ADDED_COLUMNS: [table: string, column: string, definition: string][] = [
   ["triggers", "event_state", "TEXT NOT NULL DEFAULT '{}'"],
   ["triggers", "event_remote", "TEXT NOT NULL DEFAULT ''"],
   ["catalog_states", "card", "TEXT NOT NULL DEFAULT ''"],
+  ["agent_sessions", "skills_seen", "TEXT NOT NULL DEFAULT ''"],
 ];
 
 function addMissingColumns(db: DB): void {

@@ -548,6 +548,7 @@ export interface ActivityEntry {
   status?: string;
   toolCallId?: string;
   toolKind?: string;
+  skill?: { id: string; title: string };
 }
 export interface Delivery {
   id: string;
@@ -787,4 +788,5 @@ export type BusEvent =
   | { type: "page_comment"; chatId: string; scope: PageScope; pageId: string; comment?: PageComment; commentId?: string; deleted?: boolean }
   | { type: "telegram_link"; chatId: string; botId: string; code?: string; link?: TelegramLink; removedBridgeId?: string }
   | { type: "chat_app"; app: "slack" | "teams" }
+  | { type: "skill"; skillId: string; deleted?: boolean }
   | { type: "mailbox"; chatId: string; agentId: string; mailbox: Mailbox | null };

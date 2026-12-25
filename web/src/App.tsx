@@ -18,6 +18,7 @@ import { SettingsScreen } from "./screens/Settings.tsx";
 import { SearchScreen } from "./screens/Search.tsx";
 import { FilesScreen } from "./screens/Files.tsx";
 import { PagesScreen } from "./screens/Pages.tsx";
+import { SkillsScreen } from "./screens/Skills.tsx";
 import { PublicPageScreen } from "./screens/PublicPage.tsx";
 import { BrowserPip } from "./screens/Browser.tsx";
 
@@ -176,6 +177,11 @@ function Routes() {
       );
       if (b) back = params.get("edit") === "1" || params.get("history") === "1" ? `/pages/${b}` : "/pages";
       break;
+    case "skills":
+      rail = "skills";
+      body = <SkillsScreen id={b} view={params.get("edit") === "1" ? "edit" : params.get("history") === "1" ? "history" : ""} ready={params.get("tab") === "ready"} />;
+      if (b) back = params.get("edit") === "1" || params.get("history") === "1" ? `/skills/${b}` : "/skills";
+      break;
     case "memory":
       rail = "memory";
       body = <MemoryScreen filter={params.get("f") ?? "team"} scopeId={params.get("id") ?? ""} />;
@@ -268,7 +274,7 @@ function Shell({ rail, back, children }: { rail: string; back: string | null; ch
       {badge > 0 && <span className="badge">{badge > 99 ? "99+" : badge}</span>}
     </a>
   );
-  const moreActive = rail === "pages" || rail === "files" || rail === "memory" || rail === "people";
+  const moreActive = rail === "pages" || rail === "skills" || rail === "files" || rail === "memory" || rail === "people";
   return (
     <div className="app-viewport">
       {showHostingBar && (
@@ -302,6 +308,7 @@ function Shell({ rail, back, children }: { rail: string; back: string | null; ch
         {item("tasks", "board", "Tasks", "/tasks")}
         {!phone && item("pages", "doc", "Pages", "/pages")}
         {!phone && item("files", "folder", "Files", "/files")}
+        {!phone && item("skills", "book", "Skills", "/skills")}
         {!phone && item("memory", "memory", "Memory", "/memory")}
         {!phone && item("people", "users", "People and agents", "/people")}
         <div className="bottom">
@@ -332,6 +339,7 @@ function Shell({ rail, back, children }: { rail: string; back: string | null; ch
               [
                 ["pages", "doc", "Pages", "/pages"],
                 ["files", "folder", "Files", "/files"],
+                ["skills", "book", "Skills", "/skills"],
                 ["memory", "memory", "Memory", "/memory"],
                 ["people", "users", "People and agents", "/people"],
               ] as const

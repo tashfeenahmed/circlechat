@@ -252,6 +252,8 @@ const EXPORT_TABLES = [
   "logins",
   "catalog_calls",
   "setup_cards",
+  "skills",
+  "skill_versions",
 ];
 
 /**

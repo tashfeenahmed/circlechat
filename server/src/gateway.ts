@@ -23,6 +23,8 @@ import { WATCH_INTERVALS } from "./watch.ts";
 import { agentDirs } from "./agents/engines.ts";
 import { saveFromAgentHome, readFromAgentHome, maxUploadBytes, formatBytes, MAX_FILES_PER_MESSAGE } from "./files.ts";
 import { replaceMarkdownSection, MAX_PAGE_BODY, type PageStore } from "./pages.ts";
+import type { SkillStore } from "./skills.ts";
+import { skillTools } from "./skillsTools.ts";
 import type { MailboxManager } from "./bridges/mailbox.ts";
 import { hostOfUrl, type BrowserManager } from "./browser/manager.ts";
 import { loginHostMatches, normalizeHost } from "./browser/ipfilter.ts";
@@ -64,6 +66,8 @@ export interface ToolDef {
   policyTool?: string;
   /** Optional provider/tool tags (e.g. destructiveHint, payment) used by workspace always-ask rules. */
   tags?: string[];
+  /** This tool always shows its own card inside run(), so the generic approval card is not needed too. */
+  ownCard?: boolean;
   /** Sanitize arguments before writing to approval cards or tool log on failure/denial. */
   sanitizeArgs?: (args: any, ctx: CallContext) => unknown;
   resource?: { type: "connection" | "mcp" | "mailbox"; id: string; name: string; identity: string };
@@ -104,6 +108,7 @@ export class Gateway {
   agentReachableUrl = ""; // url agents in docker use (host.docker.internal)
   triggers?: Triggers; // wired by App for built-in schedule tools
   pages?: PageStore; // wired by App for built-in page tools
+  skills?: SkillStore; // wired by App for the skills library
   mailboxes?: MailboxManager; // wired by App for agent mailbox tools
   browser?: BrowserManager; // wired by App for per-agent browser tools
   logins?: LoginVault; // wired by App for website logins and 2FA codes
@@ -144,6 +149,10 @@ export class Gateway {
         this.waiters.delete(ap.id);
       }
     });
+  }
+
+  get dataDir(): string {
+    return this.opts.dataDir ?? "";
   }
 
   /** set by the runtime: what the agent is working on right now */
@@ -1199,6 +1208,7 @@ export class Gateway {
         : []),
       ...this.webTools(),
       ...(this.events?.tools() ?? []),
+      ...(this.skills ? skillTools(this, this.skills) : []),
       ...this.browserTools(),
       ...this.loginTools(),
       ...this.catalogMetaTools(),
@@ -2004,6 +2014,17 @@ export class Gateway {
     const first = this.svc.message(this.currentGoal(ctx));
     return !!first && outside(first.authorType, first.authorId);
   }
+  /**
+   * Did a person with an account here ask for this work, also when another agent passed it on? False for
+   * triggers, incoming email, and people who write from Slack, Teams or Telegram.
+   */
+  startedByPerson(ctx: CallContext): boolean {
+    const person = (type: string, uid: string) => type === "user" && !!this.db.prepare("SELECT 1 FROM users WHERE id = ?").get(uid);
+    if (this.startedOutside(ctx)) return false;
+    if (ctx.requester.type === "user") return person("user", ctx.requester.id);
+    const first = ctx.requester.type === "agent" ? this.svc.message(this.currentGoal(ctx)) : undefined;
+    return !!first && person(first.authorType, first.authorId);
+  }
   currentGoal(ctx: CallContext): string {
     const r = this.db
       .prepare("SELECT goal_id FROM deliveries WHERE agent_id = ? AND state = 'injected' ORDER BY updated_at DESC LIMIT 1")
@@ -2074,7 +2095,7 @@ export class Gateway {
       autoEnabled,
       alwaysAskMatched: !!alwaysAskRule,
     });
-    const decision = resolved.action;
+    const decision = t.ownCard && resolved.action === "ask" ? "allow" : resolved.action;
     let approvalNote = resolved.autoBypassed
       ? "auto (works on its own)"
       : decision === "allow"
@@ -2290,14 +2311,21 @@ export class Gateway {
     });
   }
 
-  private askApproval(t: ToolDef, args: any, ctx: CallContext, identity: string, extraDetail: Record<string, any> = {}): Promise<any> {
+  askApproval(
+    t: Pick<ToolDef, "name" | "category" | "resource">,
+    args: any,
+    ctx: CallContext,
+    identity: string,
+    extraDetail: Record<string, any> = {},
+    card: { title?: string; options?: { id: string; label: string }[] } = {},
+  ): Promise<any> {
     const ap = this.svc.createApproval({
       agentId: ctx.agent.id,
       chatId: ctx.chatId,
       source: "gateway",
-      title: `${ctx.agent.name} wants to use ${t.name}`,
+      title: card.title ?? `${ctx.agent.name} wants to use ${t.name}`,
       detail: { tool: t.name, args, identity, resource: t.resource?.name ?? "", category: t.category, requester: ctx.requester, ...extraDetail },
-      options: [
+      options: card.options ?? [
         { id: "allow_once", label: "Approve once" },
         { id: "allow_always", label: "Always in this chat" },
         { id: "deny", label: "Deny" },

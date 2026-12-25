@@ -49,6 +49,10 @@ import { deliverSetupMessages, startFirstTask } from "./firstTask.ts";
 import { builtinApp, connectWay } from "./connectWay.ts";
 import { cardScope, setupRoutes } from "./setupRoutes.ts";
 import type { CardRef } from "./setupCards.ts";
+import { skillRoutes } from "./skillsApi.ts";
+import { saveDraft } from "./skillsTools.ts";
+import { exportLibrary, importLibrary } from "./skillsAgentFile.ts";
+import { SkillError } from "./skills.ts";
 import {
   OAUTH_STATE_TTL_MS,
   buildAuthorizationUrl,
@@ -2134,6 +2138,7 @@ export function buildApi(app: App): Hono<Env> {
       },
       memories,
       skills: sk.skills,
+      librarySkills: exportLibrary(app.skills, a.id),
     };
     return new Response(JSON.stringify(payload, null, 2), {
       headers: {
@@ -2271,9 +2276,12 @@ export function buildApi(app: App): Hono<Env> {
       }
     }
 
+    const library = importLibrary(app.skills, b.librarySkills, aid, u.id);
+    warnings.push(...library.warnings);
+
     return c.json({
       agent: agentOut(svc.agent(aid)),
-      summary: { memories: memsAdded, skills: skillsWritten, skipped, warnings },
+      summary: { memories: memsAdded, skills: skillsWritten + library.added, skipped, warnings },
     });
   });
 
@@ -2588,6 +2596,8 @@ export function buildApi(app: App): Hono<Env> {
       meta.replyTo = replyMeta;
     }
     if (attachedFiles.length) meta.files = attachedFiles.map(toMessageFileMeta);
+    const skill = app.skills.slashMeta(body); // "/refund-replies …"
+    if (skill) meta.skill = skill;
     const m = svc.post({
       chatId: chat.id,
       authorType: "user",
@@ -2676,6 +2686,22 @@ export function buildApi(app: App): Hono<Env> {
     const b = await c.req.json();
     const decision = String(b.decision);
     if (!["allow_once", "allow_always", "deny"].includes(decision)) throw bad("decision must be allow_once, allow_always or deny");
+    if (ap.source === "gateway" && ap.detail?.skill && decision !== "deny") {
+      // a skill changes how every agent works: only a builder may save it, one by one
+      requireRole(u, "builder");
+      if (decision !== "allow_once") throw bad("a skill is saved one at a time");
+      const live = svc.approval(ap.id); // the body took a moment to arrive
+      if (live.state !== "pending") throw new HttpError(409, `already ${live.state}`);
+      if (live.expiresAt < now()) {
+        svc.decideApproval(ap.id, "expired", "", "system");
+        throw new HttpError(409, "This card is too old. Ask the agent again.");
+      }
+      try {
+        saveDraft(db, app.skills, live, b.skill, { type: "user", id: u.id, name: u.name });
+      } catch (e) {
+        throw e instanceof SkillError ? new HttpError(e.status, e.message) : e;
+      }
+    }
     const out = svc.decideApproval(ap.id, decision === "deny" ? "denied" : "approved", decision, u.id, String(b.reason ?? "").slice(0, 500));
     // reflect the answer on the approval card in chat
     const card = db.prepare("SELECT id FROM messages WHERE kind = 'approval' AND json_extract(meta, '$.approvalId') = ?").get(ap.id) as any;
@@ -4725,6 +4751,17 @@ export function buildApi(app: App): Hono<Env> {
       tasks: svc.tasks().filter((t) => visible.has(t.chatId) && t.title.toLowerCase().includes(q.toLowerCase())),
     });
   });
+
+  skillRoutes(
+    api,
+    app,
+    (c) => {
+      const u = c.get("user") as User;
+      requireRole(u, "builder");
+      return u;
+    },
+    (status, message) => new HttpError(status, message),
+  );
 
   return api;
 }

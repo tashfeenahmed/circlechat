@@ -19,6 +19,7 @@ import { hosting, hostingFetch } from "./hosting.ts";
 import { MailboxManager, type MailClientFactory } from "./bridges/mailbox.ts";
 import { maxUploadBytes } from "./files.ts";
 import { PageStore } from "./pages.ts";
+import { SkillStore } from "./skills.ts";
 import { JwksCache } from "./oauth.ts";
 import { BrowserManager } from "./browser/manager.ts";
 import type { BrowserBackend } from "./browser/types.ts";
@@ -80,6 +81,8 @@ export interface AppConfig {
   composioMetaRefreshIntervalMs?: number;
   composioLogoHost?: string;
   composioFetch?: typeof fetch;
+  /** fetch seam for skill imports from GitHub (tests) */
+  skillsFetch?: typeof fetch;
   composioRetryBaseMs?: number;
   composioEnvKey?: () => string;
   /** Test seams for web search. */
@@ -108,6 +111,7 @@ export class App {
   vault: Vault;
   svc: Services;
   pages: PageStore;
+  skills: SkillStore;
   gateway: Gateway;
   runtime: AgentRuntime;
   triggers: Triggers;
@@ -143,12 +147,14 @@ export class App {
     this.vault = new Vault(cfg.masterKey);
     this.svc = new Services(this.db, this.bus);
     this.pages = new PageStore(this.db, this.svc, this.bus);
+    this.skills = new SkillStore(this.db, this.svc, this.bus);
     this.gateway = new Gateway(this.db, this.svc, this.vault, {
       approvalTimeoutMs: cfg.approvalTtlMs,
       dataDir: cfg.dataDir,
       maxUploadBytes: maxUploadBytes(cfg.maxUploadMb),
     });
     this.gateway.pages = this.pages;
+    this.gateway.skills = this.skills;
     this.runtime = new AgentRuntime(this.db, this.svc, this.gateway, this.bus, {
       dataDir: cfg.dataDir,
       idleSleepMs: cfg.idleSleepMs ?? 15 * 60_000,
