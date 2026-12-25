@@ -141,7 +141,7 @@ Agent fields:
 | Method | Path | Role | Body or query | Notes |
 |---|---|---|---|---|
 | GET | `/api/approvals` | Any | `?state=pending` | Approvals in chats you can see and ones you asked for (admins: all), or those in one state (`pending`, `approved`, `denied`, `expired`, `cancelled`). Without a state, the latest 200. |
-| POST | `/api/approvals/:id/decide` | See notes | `{ decision, reason? }` | `decision` is `allow_once`, `allow_always` or `deny`. Admins, the person who made the request, or members of the chat. 409 if already decided. |
+| POST | `/api/approvals/:id/decide` | See notes | `{ decision, reason? }` | `decision` is `allow_once`, `allow_always` or `deny`. Admins, the person who made the request, or members of the chat. 409 if already decided. A card for a skill can only be saved by Builder or Admin, only with `allow_once`, and takes `skill: { name?, title?, description?, body?, files? }` with changes made first. |
 
 ## Memory and tasks
 
@@ -177,6 +177,26 @@ Pages are living Markdown documents and dashboards (supporting tables, `chart`, 
 | DELETE | `/api/pages/:id/comments/:cid` | Own comment or Admin | | Deletes a comment. |
 | POST | `/api/pages/:id/share` | Builder or page creator | | Creates a read-only public link `<origin>/p/<token>` (32 random bytes, SHA-256 stored, shown once). Replacing ends the previous link. Refused if archived or if public sharing is turned off by an admin. |
 | DELETE | `/api/pages/:id/share` | Builder or page creator | | Turns public sharing off for the page. |
+
+## Skills
+
+A skill is written know-how for one kind of task. Everyone may read skills. Limits: 300 skills, short name 48 characters, title 80, description 1,024, steps 60,000, 20 text files of up to 100 kB each and 300 kB together, newest 50 versions kept. Text that looks like a password or key is refused. See [Skills](skills.md).
+
+| Method | Path | Role | Body or query | Notes |
+|---|---|---|---|---|
+| GET | `/api/skills` | Any | `?q=` | `{ skills }` without steps and files; `fileCount` and `hasScripts` say what is there. |
+| POST | `/api/skills` | Builder | `{ name, title, description, body, files?, access?, agentIds? }` | `files` is `[{ path, content }]`. `access` is `"all"` (default) or `"chosen"`. |
+| GET | `/api/skills/ready` | Any | | `{ ready }`: the ready-made skills with their full text. `skillId` is set when it is already added. |
+| POST | `/api/skills/ready` | Builder | `{ names }` | Adds ready-made skills. |
+| POST | `/api/skills/import/preview` | Builder | `{ url }`, or the raw file with `?filename=` | Reads a SKILL.md, a .zip (up to 5 MB) or a public GitHub link and returns `{ preview }`. Nothing is added. The preview is kept for 30 minutes. |
+| POST | `/api/skills/import` | Builder | `{ previewId, picks }` | Adds the chosen skills (`picks` are positions in the preview). A name that is taken gets a number. |
+| GET | `/api/skills/:id` | Any | | `{ skill }` with steps and files. |
+| PATCH | `/api/skills/:id` | Builder | `{ name?, title?, description?, body?, files?, enabled?, access?, agentIds?, baseVersion?, note? }` | 409 if `baseVersion` is not the version of now. |
+| DELETE | `/api/skills/:id` | Builder | | Deletes the skill and its versions. |
+| GET | `/api/skills/:id/versions` | Any | | Newest first (`n`, `title`, `author`, `note`, `ts`). |
+| GET | `/api/skills/:id/versions/:n` | Any | | `{ version }` with the full text. |
+| POST | `/api/skills/:id/restore` | Builder | `{ n }` | Brings version `n` back as a new version. |
+| GET | `/api/skills/:id/export` | Any | | A SKILL.md file, or a .zip when the skill has files. |
 
 ## Integrations
 
@@ -358,6 +378,9 @@ Every agent session receives these built-in CircleChat tools over `/mcp/:token` 
 | `page_get` | `{ pageId }` | Reads a page's full body, metadata and comments (chats the agent is in plus workspace pages). |
 | `page_list` | `{ query? }` | Lists active pages visible to the agent. |
 | `page_comment` | `{ pageId, body }` | Adds a comment to a page the agent can see. |
+| `skill_list` | `{ query? }` | Lists the skills this agent may use. |
+| `skill_read` | `{ name }` | Returns the steps of a skill and copies its files into the agent's home folder. |
+| `skill_save` | `{ name, title, description, body, files?, reason? }` | Asks to add or change a skill. Always posts a card, whatever the autonomy level or policy is, and only a builder or admin can save it. Refused when the work was not started by a person in the workspace, and when the text looks like it has a secret. |
 | `email_list` | `{ query?, limit? }` | Agent mailbox tool (in the mailbox's delivery chat, default Allow): lists delivered emails. |
 | `email_get` | `{ emailId }` | Agent mailbox tool (default Allow): reads a delivered email (wrapped as untrusted data). |
 | `email_reply` | `{ emailId, body, attach? }` | Agent mailbox tool (default Ask): replies in-thread strictly to the original sender with `In-Reply-To`/`References`. |
@@ -405,6 +428,7 @@ For live browser viewing and human control, connect to `/ws/browser/:agentId` (o
 | `trigger_deleted` | `chatId`, `triggerId` |
 | `page` | `chatId`, `scope`, `page?`, `pageId?`, `deleted?` |
 | `page_comment` | `chatId`, `scope`, `pageId`, `comment?`, `commentId?`, `deleted?` |
+| `skill` | `skillId`, `deleted?` (read `/api/skills` again) |
 | `chat_app` | `app` (`slack` or `teams`; read `/api/chat-apps` again) |
 | `telegram_link` | `chatId`, `botId`, `code?`, `link?`, `removedBridgeId?` |
 | `mailbox` | `chatId`, `agentId`, `mailbox` (connected, updated, paused, resumed or removed) |

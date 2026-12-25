@@ -2,6 +2,7 @@
 // Skills outside the Skills page: the "/" picker in the message box, the label on a message, the quiet
 // "Used skill" mark, and the card on which a person accepts a skill that an agent wrote.
 import { useEffect, useId, useMemo, useRef, useState, type KeyboardEvent as RKE, type ReactNode, type RefObject } from "react";
+import { flushSync } from "react-dom";
 import { api, type Agent, type Approval } from "../api.ts";
 import { useBus, useStore } from "../store.tsx";
 import { diffLines } from "./diff.ts";
@@ -171,27 +172,26 @@ export function useSkillPicker({ agents, text, setText, ta }: { agents: Agent[];
     box.current?.querySelector('[aria-selected="true"]')?.scrollIntoView({ block: "nearest" });
   }, [sel, hits]);
 
-  const caretTo = (pos: number) =>
-    requestAnimationFrame(() => {
-      ta.current?.focus();
-      ta.current?.setSelectionRange(pos, pos);
-    });
+  /** Text and caret in one step: a later caret would jump back into what a fast typist wrote meanwhile. */
+  const write = (value: string, caret: number) => {
+    flushSync(() => setText(value));
+    ta.current?.focus();
+    ta.current?.setSelectionRange(caret, caret);
+  };
   const pick = (s: SkillSummary) => {
     const caret = ta.current?.selectionStart ?? text.length;
     const before = SLASH.exec(text.slice(0, caret))?.[1] ?? "";
     const start = `${before}/${s.name} `;
     // the rest of a half-typed name goes too
-    setText(start + text.slice(caret).replace(/^[a-z0-9-]*\s?/i, ""));
+    write(start + text.slice(caret).replace(/^[a-z0-9-]*\s?/i, ""), start.length);
     setQ(null);
-    caretTo(start.length);
   };
   const open = () => {
     const before = /^\s*(?:@[a-z0-9_-]+[,:]?\s+)?/i.exec(text)![0];
     const rest = text.slice(before.length);
-    if (!rest.startsWith("/")) setText(`${before}/${rest && ` ${rest}`}`);
+    write(rest.startsWith("/") ? text : `${before}/${rest && ` ${rest}`}`, before.length + 1);
     setQ("");
     setSel(0);
-    caretTo(before.length + 1);
   };
   const detect = (value: string, caret: number) => {
     const m = SLASH.exec(value.slice(0, caret));
@@ -319,6 +319,7 @@ export function SkillDiff({ from, to }: { from: string; to: string }) {
 export function SkillPlain({ s, before }: { s: SkillText; before?: SkillText }) {
   return (
     <>
+      {hasInvisible(s) && <InvisibleNote />}
       <div className="sk-part">When to use it</div>
       {before && before.description !== s.description ? <SkillDiff from={before.description} to={s.description} /> : <div>{s.description}</div>}
       {before && before.title !== s.title && (
@@ -335,7 +336,6 @@ export function SkillPlain({ s, before }: { s: SkillText; before?: SkillText }) 
           <SkillFiles files={s.files} before={before?.files} />
         </>
       )}
-      {hasInvisible(s) && <InvisibleNote />}
     </>
   );
 }
@@ -517,6 +517,7 @@ export function SkillCard({ ap, open }: { ap: Approval; open?: boolean }) {
       </div>
       <div className="card-b">
         {d.reason && <div className="sk-reason">{d.reason}</div>}
+        {d.files.some(isScript) && <div className="sk-reason">Agents that use this skill can run its scripts: {d.files.filter(isScript).map((f) => f.path).join(", ")}</div>}
         <div className={"sk-text" + (long && !all ? " cut" : "")}>
           <SkillPlain s={d} before={d.before} />
         </div>
