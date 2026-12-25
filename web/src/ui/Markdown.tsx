@@ -22,7 +22,7 @@ function markMentions(src: string): string {
 
 const CALLOUT_LABELS = { info: "Note", good: "Good", warn: "Warning" } as const;
 
-function CalloutBlock({ source }: { source: string }) {
+function CalloutBlock({ source, img }: { source: string; img: Components["img"] }) {
   const { tone, body } = parseCallout(source);
   return (
     <div className={`callout callout-${tone}`} role="note" aria-label={CALLOUT_LABELS[tone]}>
@@ -40,6 +40,7 @@ function CalloutBlock({ source }: { source: string }) {
                   {children}
                 </a>
               ),
+            img,
           }}
         >
           {markMentions(body)}
@@ -73,21 +74,6 @@ const baseComponents: Components = {
       <table>{children}</table>
     </div>
   ),
-  pre: ({ children }) => {
-    const child = isValidElement<{ className?: string; children?: ReactNode }>(children) ? children : null;
-    const cls = child?.props?.className ?? "";
-    const raw = String(child?.props?.children ?? "").replace(/\n$/, "");
-    if (/\blanguage-mermaid\b/i.test(cls)) {
-      return <MermaidBlock source={raw} />;
-    }
-    if (/\blanguage-chart\b/i.test(cls)) {
-      return <ChartBlock source={raw} />;
-    }
-    if (/\blanguage-callout\b/i.test(cls)) {
-      return <CalloutBlock source={raw} />;
-    }
-    return <pre>{children}</pre>;
-  },
 };
 
 const urlTransform = (url: string) => (url.startsWith("mention:") ? url : defaultUrlTransform(url));
@@ -102,35 +88,50 @@ export const Markdown = memo(function Markdown({
   /** When rendering a public shared page, rewrite /api/files/<id> to the scoped public route. */
   publicToken?: string;
 }) {
-  const components = useMemo<Components>(
-    () => ({
-      ...baseComponents,
-      img: ({ src, alt }) => {
-        if (isLocalFileImageSrc(src)) {
-          const name = (alt ?? "").trim() || "Image";
-          if (publicToken) {
-            const fid = src!.slice("/api/files/".length);
-            const pubSrc = `/api/public/pages/${encodeURIComponent(publicToken)}/files/${encodeURIComponent(fid)}`;
-            return <PublicScopedImage src={pubSrc} alt={name} />;
-          }
-          return (
-            <span className="md-img-wrap">
-              <button
-                type="button"
-                className="att-img-btn md-img-btn"
-                aria-label={`View ${name}`}
-                onClick={() => onOpenImage?.({ src: src!, name, downloadUrl: `${src!}?download=1` })}
-              >
-                <img src={src} alt={name} loading="lazy" />
-              </button>
-            </span>
-          );
+  const components = useMemo<Components>(() => {
+    const img: Components["img"] = ({ src, alt }) => {
+      if (isLocalFileImageSrc(src)) {
+        const name = (alt ?? "").trim() || "Image";
+        if (publicToken) {
+          const fid = src!.slice("/api/files/".length);
+          const pubSrc = `/api/public/pages/${encodeURIComponent(publicToken)}/files/${encodeURIComponent(fid)}`;
+          return <PublicScopedImage src={pubSrc} alt={name} />;
         }
-        return <span>{alt}</span>; // no remote images in chat or pages
+        return (
+          <span className="md-img-wrap">
+            <button
+              type="button"
+              className="att-img-btn md-img-btn"
+              aria-label={`View ${name}`}
+              onClick={() => onOpenImage?.({ src: src!, name, downloadUrl: `${src!}?download=1` })}
+            >
+              <img src={src} alt={name} loading="lazy" />
+            </button>
+          </span>
+        );
+      }
+      return <span>{alt}</span>; // no remote images in chat or pages
+    };
+    return {
+      ...baseComponents,
+      img,
+      pre: ({ children }) => {
+        const child = isValidElement<{ className?: string; children?: ReactNode }>(children) ? children : null;
+        const cls = child?.props?.className ?? "";
+        const raw = String(child?.props?.children ?? "").replace(/\n$/, "");
+        if (/\blanguage-mermaid\b/i.test(cls)) {
+          return <MermaidBlock source={raw} />;
+        }
+        if (/\blanguage-chart\b/i.test(cls)) {
+          return <ChartBlock source={raw} />;
+        }
+        if (/\blanguage-callout\b/i.test(cls)) {
+          return <CalloutBlock source={raw} img={img} />;
+        }
+        return <pre>{children}</pre>;
       },
-    }),
-    [onOpenImage, publicToken],
-  );
+    };
+  }, [onOpenImage, publicToken]);
   return (
     <div className="md">
       <ReactMarkdown remarkPlugins={[remarkGfm]} components={components} urlTransform={urlTransform} skipHtml>

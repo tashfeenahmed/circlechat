@@ -55,11 +55,28 @@ export class ModelProxy {
     // providers saved with the address containers use (host.docker.internal) are on this machine
     let base = (provider.baseUrl || DEFAULT_BASE[provider.kind]).replace(/\/+$/, "").replace("//host.docker.internal", "//127.0.0.1");
     if (!base) throw new Error("this provider has no address");
-    if (rest.split("/").some((s) => s === ".." || s === ".")) throw new Error("bad path");
+    if (rest.includes("\\")) throw new Error("bad path");
+    for (const seg of rest.split("/")) {
+      if (!seg) continue;
+      let decoded = seg;
+      try {
+        decoded = decodeURIComponent(seg);
+      } catch {
+        throw new Error("bad path");
+      }
+      if (seg === ".." || seg === "." || decoded === ".." || decoded === "." || /[/\\]/.test(decoded)) {
+        throw new Error("bad path");
+      }
+    }
     // Anthropic clients ask for /v1/messages themselves; a stored base may already end in /v1
     if (flavour === "anthropic" && /\/v1$/.test(base) && rest.startsWith("/v1/")) base = base.slice(0, -3);
+    const baseUrl = new URL(base);
     const url = new URL(base + rest + query);
-    if (url.host !== new URL(base).host) throw new Error("requests must stay on the provider");
+    if (url.origin !== baseUrl.origin) throw new Error("requests must stay on the provider");
+    const basePath = baseUrl.pathname.replace(/\/+$/, "");
+    if (basePath && url.pathname !== basePath && !url.pathname.startsWith(basePath + "/")) {
+      throw new Error("bad path");
+    }
     return url.toString();
   }
 

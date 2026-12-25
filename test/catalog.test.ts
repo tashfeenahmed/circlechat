@@ -1121,6 +1121,33 @@ test("Composio catalog end to end: key, caching, search, logos, Connect Link, no
     const rRun = await agentReply(owner, chat.id, pip.id, mRun.ts);
     assert.match(rRun.body, /Check duplicates first/);
 
+    // 9b. Tools whose policy is set to "off" are hidden from app_tool_search and refused by app_tool_run (never executed)
+    h.app.gateway.setPolicy("connection", pipedriveConnId, "pipedrive_merge_contacts", "off");
+    h.app.gateway.setPolicy("connection", pipedriveConnId, "pipedrive_create_deal", "off");
+    const callsBeforeOff = fake.calls.length;
+    const mSearchOff = (await owner.post(`/api/chats/${chat.id}/messages`, { body: '!tool app_tool_search {"query":"merge","app":"pipedrive"}' })).json.message;
+    const rSearchOff = await agentReply(owner, chat.id, pip.id, mSearchOff.ts);
+    assert.doesNotMatch(rSearchOff.body, /pipedrive_merge_contacts/, "off-policy unloaded tool must not appear in app_tool_search");
+
+    const mRunOffUnloaded = (
+      await owner.post(`/api/chats/${chat.id}/messages`, {
+        body: '!tool app_tool_run {"tool":"pipedrive_merge_contacts","arguments":{"primaryId":"c1","secondaryId":"c2"}}',
+      })
+    ).json.message;
+    const rRunOffUnloaded = await agentReply(owner, chat.id, pip.id, mRunOffUnloaded.ts);
+    assert.match(rRunOffUnloaded.body, /not available|turned off/i);
+
+    const mRunOffEnabled = (
+      await owner.post(`/api/chats/${chat.id}/messages`, {
+        body: '!tool app_tool_run {"tool":"pipedrive_create_deal","arguments":{"title":"Should not run"}}',
+      })
+    ).json.message;
+    const rRunOffEnabled = await agentReply(owner, chat.id, pip.id, mRunOffEnabled.ts);
+    assert.match(rRunOffEnabled.body, /not available|turned off/i);
+    assert.equal(fake.calls.length, callsBeforeOff, "off-policy tools must never execute against Composio via app_tool_run");
+    h.app.gateway.setPolicy("connection", pipedriveConnId, "pipedrive_merge_contacts", "ask");
+    h.app.gateway.setPolicy("connection", pipedriveConnId, "pipedrive_create_deal", "ask");
+
     // 10. 80-tool cap: connect MegaCRM (90 tools), enable all 90, grant to chat -> loaded capped at 80, trimmed tools searchable
     const megaRes = await builder.post("/api/catalog/connect", { slug: "megacrm", identity: "agent" });
     const megaConn = megaRes.json.connection;
