@@ -23,6 +23,7 @@ const GMAIL_TYPES = {
       description: "Triggers when a new message is received in Gmail.",
       config: { properties: { interval: { type: "number", default: 1 }, labelIds: { type: "string", default: "INBOX", description: "label" }, query: { type: "string", description: "search" } } },
     },
+    { slug: "GMAIL_DEV_KEY", name: "Needs a developer key", config: { required: ["developer_api_key"], properties: { developer_api_key: { type: "string" } } } },
     { slug: "GMAIL_NEEDS", name: "Needs a thing", config: { required: ["repo"], properties: { repo: { type: "string", description: "owner/name" }, n: { type: "integer" } } } },
   ],
 };
@@ -112,7 +113,7 @@ test("an agent makes an event by asking, and starts by itself when mail comes in
     assert.match(await x.say("!tool event_types {}"), /Gmail/);
     const types = await x.say('!tool event_types {"app":"gmail"}');
     assert.match(types, /GMAIL_NEW_GMAIL_MESSAGE: New Gmail Message Received/);
-    assert.doesNotMatch(types, /interval/);
+    assert.doesNotMatch(types, /interval|DEV_KEY/);
     assert.match(await x.say('!tool event_create {"name":"a","app":"Gmail","event":"NOPE","prompt":"x"}'), /has no event "NOPE"/);
     assert.match(await x.say('!tool event_create {"name":"a","app":"Gmail","event":"GMAIL_NEEDS","prompt":"x"}'), /"repo" is needed/);
 

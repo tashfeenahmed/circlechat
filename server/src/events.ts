@@ -212,7 +212,9 @@ export class AppEvents {
               ...(Array.isArray(v?.enum) ? { options: v.enum.map(String).slice(0, 30) } : {}),
             })),
         };
-      });
+      })
+      // an event that needs a developer key or a password has no place in a chat
+      .filter((t: EventType) => !t.settings.some((x) => x.required && /api_?key|secret|token|password/i.test(x.key)));
     this.typeCache.set(s.slug, { at: now(), types });
     return types;
   }

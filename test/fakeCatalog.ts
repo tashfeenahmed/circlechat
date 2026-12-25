@@ -118,6 +118,13 @@ export async function startFakeCatalog(): Promise<FakeCatalog> {
         f.accounts.set(caId, { id: caId, toolkit: { slug: body.toolkit }, status: f.outcome === "inactive" ? "FAILED" : "ACTIVE", data: { email: "tash@lumen.test" } });
         return send(201, { link_token: "lk", connected_account_id: caId, redirect_url: `${f.baseUrl}/sign-in?cb=${encodeURIComponent(body.callback_url)}` });
       }
+      if (p === "/triggers_types") {
+        const gmail = { slug: "GMAIL_NEW_GMAIL_MESSAGE", name: "New Gmail Message Received Trigger", description: "Triggers when a new message is received in Gmail.", config: { properties: { interval: { type: "number", default: 1 }, labelIds: { type: "string", default: "INBOX", description: "Filter messages by a single label ID" }, query: { type: "string", description: "Advanced Gmail search query, for example from:x subject:y" } } } };
+        return send(200, { items: u.searchParams.get("toolkit_slugs") === "gmail" ? [gmail] : [] });
+      }
+      if (p === "/webhook_subscriptions") return req.method === "GET" ? send(200, { items: [] }) : send(201, { id: "ws_1", secret: "whsec", webhook_url: body.webhook_url });
+      if (/^\/trigger_instances\/[A-Z_]+\/upsert$/.test(p)) return send(201, { trigger_id: "ti_1" });
+      if (p.startsWith("/trigger_instances/manage/")) return send(200, { status: "success" });
       if (p === "/auth_configs") return req.method === "GET" ? send(200, { items: [] }) : send(201, { auth_config: { id: "ac_1" } });
       if (p === "/connected_accounts") {
         const caId = `ca_${++n}`;
