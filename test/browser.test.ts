@@ -387,7 +387,7 @@ test("browser live view & control: viewer permissions, binary frames, exclusive 
     await outsider.post("/api/login", { email: "m2@lumen.test", password: "member2 password" });
 
     const wren = await mockAgent(owner, "wren");
-    const chat = (await owner.post("/api/chats", { name: "Ops", users: [inChatRes.json.user.id], agents: [wren.id] })).json.chat;
+    const chat = (await owner.post("/api/chats", { name: "Ops", users: [inChatRes.json.user.id, builderRes.json.user.id], agents: [wren.id] })).json.chat;
 
     // Start browser in Ops chat
     await h.app.browser.open(wren.id, chat.id, "https://example.com/");

@@ -7,7 +7,7 @@ import { WebSocketServer, WebSocket } from "ws";
 import { join } from "node:path";
 import { existsSync, readFileSync } from "node:fs";
 import type { App } from "./app.ts";
-import { buildApi, staticHandler, authenticateApiKey, browserStatusFor, canViewAgentBrowser, inChat, statusFor, type Role } from "./api.ts";
+import { buildApi, staticHandler, authenticateApiKey, browserStatusFor, canViewAgentBrowser, HIDDEN_BROWSER, inChat, statusFor, type Role } from "./api.ts";
 import { REPO_ROOT } from "./agents/engines.ts";
 import { resolveListenAddress } from "./hosting.ts";
 import type { BrowserInputEvent, BrowserScreencastMode } from "./browser/types.ts";
@@ -336,18 +336,8 @@ export function createHttpServer(app: App, opts?: { webDistDir?: string }): Http
         return;
       }
       if (e.type === "browser_status" || e.type === "browser_action") {
-        if (role === "member") {
-          if (e.chatId) {
-            if (!visible(e.chatId)) return;
-          } else if (!canViewAgentBrowser(app, { id: uid, role }, e.agentId)) {
-            return;
-          }
-        } else if (e.chatId && !visible(e.chatId)) {
-          // a builder outside the chat may open the live view, but isn't told here which page is open
-          if (e.type === "browser_status") ws.send(JSON.stringify({ type: e.type, agentId: e.agentId, status: browserStatusFor(app, { id: uid }, { ...e.status, chatId: e.chatId }) }));
-          return;
-        }
-        ws.send(JSON.stringify(e));
+        if (e.chatId ? visible(e.chatId) : canViewAgentBrowser(app, { id: uid, role }, e.agentId)) ws.send(JSON.stringify(e));
+        else if (e.type === "browser_status" && builder) ws.send(JSON.stringify({ type: e.type, agentId: e.agentId, status: browserStatusFor(app, { id: uid, role }, e.agentId, { ...e.status, chatId: e.chatId }) }));
         return;
       }
       if (e.type === "approval") {
@@ -413,6 +403,8 @@ export function createHttpServer(app: App, opts?: { webDistDir?: string }): Http
     browserViewersByUser.set(key, (browserViewersByUser.get(key) ?? 0) + 1);
 
     let mode: BrowserScreencastMode = initialMode;
+    // asked again for everything that is sent or done: the agent may go on in another chat while this is open
+    const may = () => canViewAgentBrowser(app, user, agentId);
     let viewerSub: { unsubscribe: () => void; setMode: (next: BrowserScreencastMode) => void } | null = null;
     let subscribing = false;
     const ensureSub = () => {
@@ -424,7 +416,8 @@ export function createHttpServer(app: App, opts?: { webDistDir?: string }): Http
         viewerSub = app.browser.subscribeViewer(
           agentId,
           (jpeg) => {
-            if (ws.readyState !== WebSocket.OPEN) return;
+            if (ws.readyState !== WebSocket.OPEN || !may()) return;
+            if (!app.browser.statusOf(agentId).url) return; // it still shows a page from another chat
             // Drop frames for slow viewers rather than queueing memory
             if (ws.bufferedAmount > MAX_WS_BUFFER) return;
             ws.send(jpeg, { binary: true });
@@ -444,12 +437,15 @@ export function createHttpServer(app: App, opts?: { webDistDir?: string }): Http
         return;
       }
       if (e.type === "browser_action" && e.agentId === agentId) {
-        if (user.role === "member" && !canViewAgentBrowser(app, user, agentId)) return;
+        if (!may()) return;
         ws.send(JSON.stringify({ type: "action", action: e.action }));
         return;
       }
       if (e.type !== "browser_status" || e.agentId !== agentId) return;
-      if (user.role === "member" && e.status.state !== "stopped" && !canViewAgentBrowser(app, user, agentId)) return;
+      if (e.status.state !== "stopped" && !may()) {
+        ws.send(JSON.stringify({ type: "status", status: HIDDEN_BROWSER }));
+        return;
+      }
       if (e.status.state === "stopped") {
         viewerSub?.unsubscribe();
         viewerSub = null;
@@ -471,12 +467,14 @@ export function createHttpServer(app: App, opts?: { webDistDir?: string }): Http
         if (msg.type === "mode") {
           mode = msg.mode === "thumb" ? "thumb" : "panel";
           viewerSub?.setMode(mode);
+        } else if (msg.type !== "release_control" && !may()) {
+          throw new Error("Only people in the chat where this browser was last used can control it.");
         } else if (msg.type === "take_control") {
           const st = app.browser.takeControl(agentId, user.id, user.name);
           ws.send(JSON.stringify({ type: "status", status: st }));
         } else if (msg.type === "release_control") {
           const st = app.browser.releaseControl(agentId, user.id);
-          ws.send(JSON.stringify({ type: "status", status: st }));
+          ws.send(JSON.stringify({ type: "status", status: may() ? st : HIDDEN_BROWSER }));
         } else if (msg.type === "input" && msg.event && typeof msg.event === "object") {
           const ev = sanitizeInputEvent(msg.event);
           if (ev) await app.browser.sendPersonInput(agentId, user.id, ev);

@@ -102,19 +102,15 @@ const STYLES = ["classic", "twin", "curly", "spring", "heart", "leafy", "bulb", 
 const COLOURS = ["coral", "peach", "butter", "mint", "green", "sky", "lilac", "pink", "cloud", "midnight"];
 const RANK: Record<Role, number> = { member: 0, builder: 1, admin: 2, owner: 3 };
 
-/** Builders and up can always view/control an agent's browser; members only while the agent is working in a chat they can see. */
+/**
+ * Who may open, start and control an agent's browser: the people in the chat it was last used in, whatever
+ * their role. When no chat is known, builders, and the people in the chat where the agent works now.
+ */
 export function canViewAgentBrowser(app: App, user: { id: string; role: Role }, agentId: string): boolean {
-  if (RANK[user.role] >= RANK.builder) return true;
-  const activeChats = new Set<string>();
-  const workerChat = app.runtime.statusOf(agentId).chatId;
-  if (workerChat) activeChats.add(workerChat);
-  const bChat = app.browser.statusOf(agentId).chatId;
-  if (bChat) activeChats.add(bChat);
-  for (const cid of activeChats) {
-    const ch = app.svc.chat(cid);
-    if (ch && (ch.kind === "agents" || app.svc.isMember(cid, "user", user.id))) return true;
-  }
-  return false;
+  const chatId = app.browser.chatOf(agentId);
+  if (chatId) return inChat(app, user.id, chatId);
+  const working = app.runtime.statusOf(agentId).chatId;
+  return RANK[user.role] >= RANK.builder || (!!working && inChat(app, user.id, working));
 }
 
 /** The chats a person may read: the ones they are in, and the agents-only chats. Admins get no extra here. */
@@ -129,11 +125,14 @@ export function statusFor(app: App, user: { id: string; role: Role }, s: AgentSt
   return { state: s.state, detail: "", since: s.since, heartbeat: s.since, ...(s.chatId ? { elsewhere: true } : {}) };
 }
 
-/** The same for its browser: builders may still open the live view, but lists and events don't name the page. */
-export function browserStatusFor(app: App, user: { id: string }, s: BrowserStatus): BrowserStatus {
-  if (!s.chatId || inChat(app, user.id, s.chatId)) return s;
+/** The same for its browser: builders outside the chat learn that it runs, because they may stop it. Members learn nothing. */
+export function browserStatusFor(app: App, user: { id: string; role: Role }, agentId: string, s: BrowserStatus): BrowserStatus {
+  if (s.state === "stopped" || (s.chatId ? inChat(app, user.id, s.chatId) : canViewAgentBrowser(app, user, agentId))) return s;
+  if (RANK[user.role] < RANK.builder) return HIDDEN_BROWSER;
   return { state: s.state, url: "", title: "", controlBy: s.controlBy, viewers: s.viewers, lastActiveAt: s.lastActiveAt };
 }
+
+export const HIDDEN_BROWSER: BrowserStatus = { state: "stopped", url: "", title: "", controlBy: null, viewers: 0, lastActiveAt: 0 };
 
 export class HttpError extends Error {
   status: number;
@@ -1692,11 +1691,10 @@ export function buildApi(app: App): Hono<Env> {
   });
 
   // ---------------------------------------------------------------- agents
-  const HIDDEN_BROWSER = { state: "stopped", url: "", title: "", controlBy: null, viewers: 0, lastActiveAt: 0 };
   const agentOut = (a: any, u: User) => ({
     ...a,
     status: statusFor(app, u, app.runtime.statusOf(a.id)),
-    browser: canViewAgentBrowser(app, u, a.id) ? browserStatusFor(app, u, app.browser.statusOf(a.id)) : HIDDEN_BROWSER,
+    browser: browserStatusFor(app, u, a.id, app.browser.statusOf(a.id)),
     monthCostMicros: svc.monthCostMicros(a.id),
   });
   api.get("/api/agent-templates", (c) => c.json({ templates: AGENT_TEMPLATES }));
@@ -1987,11 +1985,12 @@ export function buildApi(app: App): Hono<Env> {
     for (const s of scopes) await app.runtime.worker(a.id).newSession(s);
     return c.json({ ok: true });
   });
+  const BROWSER_OF_OTHERS = "Only people in the chat where this browser was last used can open it.";
   api.get("/api/agents/:id/browser", async (c) => {
     const a = svc.agent(c.req.param("id"));
     if (!a) throw new HttpError(404, "no such agent");
     const u = c.get("user");
-    if (!canViewAgentBrowser(app, u, a.id)) throw new HttpError(403, "You can only view an agent's browser while it is working in one of your chats");
+    if (!canViewAgentBrowser(app, u, a.id)) throw new HttpError(403, BROWSER_OF_OTHERS);
     const availability = await app.browser.availability();
     const logins = app.logins.listForAgent(a.id).map((l) => ({
       id: l.id,
@@ -2007,7 +2006,7 @@ export function buildApi(app: App): Hono<Env> {
     const a = svc.agent(c.req.param("id"));
     if (!a) throw new HttpError(404, "no such agent");
     const u = c.get("user");
-    if (!canViewAgentBrowser(app, u, a.id)) throw new HttpError(403, "Builders and up can start an agent's browser");
+    if (!canViewAgentBrowser(app, u, a.id)) throw new HttpError(403, BROWSER_OF_OTHERS);
     try {
       const status = await app.browser.startForPerson(a.id);
       return c.json({ status });
@@ -2033,12 +2032,13 @@ export function buildApi(app: App): Hono<Env> {
     const a = svc.agent(c.req.param("id"));
     if (!a) throw new HttpError(404, "no such agent");
     const u = c.get("user");
-    if (!canViewAgentBrowser(app, u, a.id)) throw new HttpError(403, "You can't control this agent's browser");
     const b = await c.req.json();
     const action = String(b.action ?? "");
+    const givesBack = action === "release" && app.browser.statusOf(a.id).controlBy?.userId === u.id;
+    if (!givesBack && !canViewAgentBrowser(app, u, a.id)) throw new HttpError(403, BROWSER_OF_OTHERS);
     try {
       if (action === "take") return c.json({ status: app.browser.takeControl(a.id, u.id, u.name) });
-      if (action === "release") return c.json({ status: app.browser.releaseControl(a.id, RANK[u.role] >= RANK.admin ? undefined : u.id) });
+      if (action === "release") return c.json({ status: browserStatusFor(app, u, a.id, app.browser.releaseControl(a.id, RANK[u.role] >= RANK.admin ? undefined : u.id)) });
       throw bad("action must be take or release");
     } catch (e) {
       if (e instanceof HttpError) throw e;

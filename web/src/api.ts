@@ -181,6 +181,8 @@ export interface AgentStatus {
   since: number;
   heartbeat: number;
   chatId?: string;
+  /** it works in a chat you are not in */
+  elsewhere?: boolean;
 }
 export interface AgentTemplate {
   id: string;

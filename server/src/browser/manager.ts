@@ -557,6 +557,14 @@ export class BrowserManager {
     return { state: "stopped", url: "", title: "", controlBy: null, viewers: 0, lastActiveAt: 0 };
   }
 
+  /** The chat this browser was last used in, also when it is stopped. Empty when that is not known. */
+  chatOf(agentId: string): string {
+    const live = this.slots.get(agentId)?.status.chatId;
+    if (live) return live;
+    const r = this.db.prepare("SELECT chat_id FROM tool_calls WHERE agent_id = ? AND chat_id != '' AND tool LIKE 'browser\\_%' ESCAPE '\\' ORDER BY seq DESC LIMIT 1").get(agentId) as { chat_id: string } | undefined;
+    return r && this.svc.chat(r.chat_id) ? r.chat_id : "";
+  }
+
   allStatuses(): Record<string, BrowserStatus> {
     const out: Record<string, BrowserStatus> = {};
     for (const [aid] of this.slots) out[aid] = this.statusOf(aid);
@@ -577,6 +585,18 @@ export class BrowserManager {
       chatId: slot.status.chatId,
       status: { ...slot.status },
     });
+  }
+
+  /** The agent goes on in this chat. What it did in another chat is not for the people here. */
+  private useIn(slot: AgentBrowserSlot, chatId: string | undefined): void {
+    if (!chatId || slot.status.chatId === chatId) return;
+    if (slot.status.chatId) {
+      slot.recentActions = [];
+      slot.status.currentAction = null;
+      slot.status.needsPerson = null;
+      slot.status.url = slot.status.title = ""; // known again after the first action here
+    }
+    slot.status.chatId = chatId;
   }
 
   private recordAction(
@@ -711,7 +731,7 @@ export class BrowserManager {
     if (this.stopped || this.closing) throw new Error("Browser manager is shutting down");
     const existing = this.slots.get(agentId);
     if (existing) {
-      if (chatId) existing.status.chatId = chatId;
+      this.useIn(existing, chatId);
       existing.status.lastActiveAt = now();
       this.armIdle(existing);
       return existing;
@@ -821,7 +841,7 @@ export class BrowserManager {
   }
 
   async startForPerson(agentId: string): Promise<BrowserStatus> {
-    const slot = await this.ensureStarted(agentId);
+    const slot = await this.ensureStarted(agentId, this.chatOf(agentId) || undefined);
     return this.statusOf(slot.agentId);
   }
 
@@ -915,12 +935,13 @@ export class BrowserManager {
         message: `A person (${slot.controlLock.userName}) is using the browser right now. Wait for them to give control back before calling browser tools again.`,
       };
     }
-    if (chatId) slot.status.chatId = chatId;
+    this.useIn(slot, chatId);
     slot.status.state = "browsing";
     slot.status.lastActiveAt = now();
     this.emitStatus(slot);
     try {
       const value = await fn(slot);
+      if (!slot.status.url) await slot.instance.state().then((st) => this.updatePage(slot, st), () => {});
       slot.status.lastActiveAt = now();
       if (!slot.controlLock) slot.status.state = "idle";
       this.armIdle(slot);

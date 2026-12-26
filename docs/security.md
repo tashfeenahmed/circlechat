@@ -162,6 +162,8 @@ Each agent's browser runs in its own hardened container (`browser/Dockerfile`, `
 |---|---|---|---|
 | Chats, their memory, tasks, approvals and tool calls | Chats they're in | Chats they're in | Everything |
 | What an agent is doing now, its activity log and waiting messages | Chats they're in. From other chats only that it is busy | The same, plus engine output that belongs to no chat | The same as a builder |
+| Open, watch, start and control an agent's browser | When they're in the chat it was last used in | The same, and one that was never used in a chat | The same as a builder |
+| Stop an agent's browser, clear its data | No | Yes | Yes |
 | Pages (chat-scoped or workspace-scoped) | View, edit, comment (share/delete own) | View, edit, comment, share (delete own) | Everything |
 | Pause, wake, restart an agent, start a new session | No | Yes | Yes |
 | Cancel an agent's current turn | In a chat they're in | Yes | Yes |
