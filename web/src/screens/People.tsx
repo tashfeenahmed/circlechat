@@ -397,7 +397,7 @@ function RemovePersonModal({ user, openLinks, onClose, onRemoved }: { user: User
     >
       <div className="form">
         <div>{user.name} is signed out everywhere at once and can't sign in again. Their API keys stop working, and so do the invites and reset links they made.</div>
-        <div>Agents stop using their own apps and saved logins. Schedules they asked for are paused until somebody else turns them on.</div>
+        <div>Agents stop using {user.name}'s own apps and saved logins. Schedules they asked for are paused until somebody else turns them on.</div>
         <div>Their messages, files, tasks and pages stay. Apps they connected for the whole team keep working.</div>
         <div className="small muted">
           You can invite them again later.
