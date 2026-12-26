@@ -195,6 +195,9 @@ export class Gateway {
   }
 
   // ------------------------------------------------------------ secrets
+  derivedSecret(purpose: string): string {
+    return this.vault.derive(purpose);
+  }
   putSecret(name: string, value: string): string {
     const sid = id("sec_");
     const box = this.vault.seal(value);

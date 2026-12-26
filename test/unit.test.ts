@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, mkdirSync, writeFileSync } from "node:fs";
+import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { hashPassword, verifyPassword, Vault, hmac, safeEqual } from "../server/src/crypto.ts";
@@ -310,7 +310,7 @@ test("model proxy: engines get a stand-in token, the proxy adds the real key and
   });
   await new Promise<void>((r) => upstream.listen(0, "127.0.0.1", r));
   const up = `http://127.0.0.1:${(upstream.address() as any).port}`;
-  const proxy = new ModelProxy();
+  const proxy = new ModelProxy((id) => `secret-of-the-agent-${id}`);
   const front = createServer(async (req, res) => {
     if (!(await proxy.handle(req, res))) res.writeHead(404).end();
   });
@@ -356,6 +356,16 @@ test("model proxy: engines get a stand-in token, the proxy adds the real key and
   } finally {
     front.close();
     upstream.close();
+  }
+});
+
+test("hermes and openclaw start with the launch script of this version, whatever their image holds", async () => {
+  const { ENGINES } = await import("../server/src/agents/engines.ts");
+  for (const [id, file] of [["hermes", "cc-hermes-acp"], ["openclaw", "cc-openclaw-acp"]]) {
+    const home = mkdtempSync(join(tmpdir(), "cc-launcher-"));
+    const spec = ENGINES.find((e) => e.id === id)!.launch({ agentId: "a", handle: "a", home, work: join(home, "work"), model: "m", sandbox: "docker" });
+    assert.deepEqual([spec.command, ...spec.args], ["sh", "-c", readFileSync(new URL(`../engines/${id}/${file}`, import.meta.url), "utf8")]);
+    rmSync(home, { recursive: true, force: true });
   }
 });
 

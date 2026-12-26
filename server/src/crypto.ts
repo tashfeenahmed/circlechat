@@ -41,6 +41,10 @@ export class Vault {
     d.setAuthTag(Buffer.from(box.tag, "base64url"));
     return Buffer.concat([d.update(Buffer.from(box.data, "base64url")), d.final()]).toString("utf8");
   }
+  /** A secret for one purpose: always the same on this server, and it says nothing about the master key. */
+  derive(purpose: string): string {
+    return createHmac("sha256", this.key).update(purpose).digest("base64url");
+  }
 }
 
 export function sha256(s: string): string {

@@ -577,6 +577,7 @@ const ADDED_COLUMNS: [table: string, column: string, definition: string][] = [
   ["triggers", "event_remote", "TEXT NOT NULL DEFAULT ''"],
   ["catalog_states", "card", "TEXT NOT NULL DEFAULT ''"],
   ["agent_sessions", "skills_seen", "TEXT NOT NULL DEFAULT ''"],
+  ["agent_sessions", "briefed", "TEXT NOT NULL DEFAULT ''"],
   ["chat_app_links", "app_secret_id", "TEXT NOT NULL DEFAULT ''"],
 ];
 

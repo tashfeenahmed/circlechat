@@ -118,7 +118,7 @@ Every tool call is recorded with the agent, chat, tool, arguments, identity, app
 
 ## Model keys
 
-Engines never receive a model provider's key. When an agent starts, CircleChat gives its engine the address of CircleChat's model proxy (`/llm/<token>/v1` for OpenAI-compatible and OpenAI providers, `/llm/<token>/anthropic` for Anthropic) and a stand-in token made for that agent (`server/src/agents/modelproxy.ts`). The proxy swaps the token for the real key and forwards the request to the provider's own address only. The token stops working when the agent stops, so engine config files in an agent's home hold nothing worth stealing. The one exception is Gemini CLI, listed below.
+Engines never receive a model provider's key. When an agent starts, CircleChat gives its engine the address of CircleChat's model proxy (`/llm/<token>/v1` for OpenAI-compatible and OpenAI providers, `/llm/<token>/anthropic` for Anthropic) and a stand-in token made for that agent (`server/src/agents/modelproxy.ts`). The proxy swaps the token for the real key and forwards the request to the provider's own address only. The token works only while the agent runs, so engine config files in an agent's home hold nothing worth stealing. An agent keeps the same token over restarts, because an engine such as Hermes refuses to go on with a conversation when its key has changed. It is derived from the master key and the agent's id, is not stored, and is left out of the activity log. A new master key gives every agent a new token. The one exception is Gemini CLI, listed below.
 
 On a Linux server the proxy is served on the same narrow agent listener as the tool gateway (`CIRCLECHAT_AGENT_LISTEN`).
 

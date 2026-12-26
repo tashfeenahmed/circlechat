@@ -2,10 +2,17 @@
 # Hermes keeps a private control socket in HERMES_HOME (must be mode 600), so its
 # home lives on a Docker volume. CircleChat writes config into the agent folder;
 # copy it in on every start, then hand stdio to the ACP adapter.
+# CircleChat sends this file along when it starts a container (server/src/agents/engines.ts),
+# so a change here also reaches images that were built earlier.
 set -eu
 mkdir -p "$HERMES_HOME"
 chmod 700 "$HERMES_HOME"
 SEED=/home/agent/.hermes
 for f in config.yaml .env SOUL.md; do [ -f "$SEED/$f" ] && cp -f "$SEED/$f" "$HERMES_HOME/$f"; done
 if [ -d "$SEED/skills" ]; then mkdir -p "$HERMES_HOME/skills"; cp -rf "$SEED/skills/." "$HERMES_HOME/skills/"; fi
+# Hermes works in a gateway process of its own. The adapter starts that only when the first conversation
+# opens, which is when somebody waits. Started here, both get ready at the same time, and the adapter finds
+# this one. If it can't start, the adapter starts one itself as before. Stdout belongs to ACP.
+mkdir -p "$HERMES_HOME/logs"
+(cd /opt/hermes && exec hermes gateway run --no-supervise --quiet) </dev/null >>"$HERMES_HOME/logs/gateway-stdio.log" 2>&1 &
 exec hermes-acp

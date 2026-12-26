@@ -53,6 +53,8 @@ export interface EngineDef {
   sessionMcp?: boolean;
   /** false: the engine can only call its vendor directly, so it gets the real key instead of the model proxy */
   modelProxy?: boolean;
+  /** a loaded conversation goes on with the model it began with, until it is told another one */
+  keepsModel?: boolean;
   /** Smallest container memory the engine runs in, e.g. "4g". The sandbox_memory setting can raise it, not lower it. */
   minMemory?: string;
   /** How long a start may take before it counts as failed. Default: DEFAULT_SESSION_OPEN_TIMEOUT_MS (45 s). */
@@ -136,12 +138,19 @@ function openaiBase(p?: ModelProvider): string {
   return (p?.baseUrl ?? "").replace(/\/+$/, "");
 }
 
+/** The launch script of this version, also in an image that was built by an earlier one. */
+function ownLauncher(engine: string, file: string): { command: string; args: string[] } {
+  const path = join(REPO_ROOT, "engines", engine, file);
+  return existsSync(path) ? { command: "sh", args: ["-c", readFileSync(path, "utf8")] } : { command: file, args: [] };
+}
+
 export const ENGINES: EngineDef[] = [
   {
     id: "hermes",
     name: "Hermes Agent",
     vendor: "Nous Research",
     description: "Learns skills, remembers, any model",
+    keepsModel: true,
     image: "circlechat/engine-hermes:latest",
     protocol: "acp",
     providerKinds: ["openai-compatible", "anthropic", "openai"],
@@ -180,7 +189,7 @@ export const ENGINES: EngineDef[] = [
             : `OPENAI_API_KEY=${p.apiKey}\n`
           : "OPENAI_API_KEY=none\n",
       );
-      if (ctx.sandbox === "docker") return { command: "cc-hermes-acp", args: [], env: { HERMES_HOME: "/var/lib/hermes/home" }, cwd: workFor(ctx), volumes: [{ name: "hermes", target: "/var/lib/hermes" }] };
+      if (ctx.sandbox === "docker") return { ...ownLauncher("hermes", "cc-hermes-acp"), env: { HERMES_HOME: "/var/lib/hermes/home" }, cwd: workFor(ctx), volumes: [{ name: "hermes", target: "/var/lib/hermes" }] };
       return { command: "hermes-acp", args: [], env: { HERMES_HOME: join(homeFor(ctx), ".hermes") }, cwd: workFor(ctx) };
     },
   },
@@ -213,10 +222,8 @@ export const ENGINES: EngineDef[] = [
       }
       if (ctx.agentMcpUrl) cfg.mcp = { servers: { circlechat: { url: ctx.agentMcpUrl, transport: "streamable-http", requestTimeoutMs: 24 * 3600 * 1000 } } };
       writeInHome(ctx.home, join(oc, "openclaw.json"), JSON.stringify(cfg, null, 2));
-      const launcher = join(REPO_ROOT, "engines", "openclaw", "cc-openclaw-acp");
       return {
-        // the launcher of this version, also in an image that was built by an earlier one
-        ...(ctx.sandbox === "docker" && existsSync(launcher) ? { command: "sh", args: ["-c", readFileSync(launcher, "utf8")] } : { command: "cc-openclaw-acp", args: [] }),
+        ...(ctx.sandbox === "docker" ? ownLauncher("openclaw", "cc-openclaw-acp") : { command: "cc-openclaw-acp", args: [] }),
         env: {
           OPENCLAW_STATE_DIR: join(homeFor(ctx), ".openclaw"),
           ...(p?.kind === "anthropic" ? { ANTHROPIC_API_KEY: p.apiKey, ...(p.baseUrl ? { ANTHROPIC_BASE_URL: p.baseUrl } : {}) } : {}),
