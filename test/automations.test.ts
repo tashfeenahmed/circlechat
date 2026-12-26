@@ -157,8 +157,15 @@ test("schedules: one date can be left out, and a moved one asks for new words", 
     assert.doesNotMatch(await tool(`schedule_update {"id":"${id}","name":"Lesson"}`), /Not changed/);
 
     await tool(`schedule_update {"id":"${id}","cron":"0 17 * * 3","prompt":"Say: lesson at 5pm today","skip":"${d1}"}`);
+    const soon: string[] = [];
+    h.app.triggers.onSoon = (agentId) => soon.push(agentId);
     const at = (d: string) => new Date(nextRun("0 17 * * 3", "Europe/Dublin", new Date(`${d}T00:00:00Z`))!.getTime() + 1000);
     assert.equal(h.app.triggers.tick(at(d1)), 0, "left out");
+    assert.equal(h.app.triggers.tick(new Date(at(d1).getTime() - 60_000)), 0);
+    h.app.triggers.tick(new Date(at(d2).getTime() - 10 * 60_000));
+    assert.deepEqual(soon, [], "nobody gets ready for a skipped date, or too early");
+    h.app.triggers.tick(new Date(at(d2).getTime() - 2 * 60_000));
+    assert.deepEqual(soon, [pip.id], "the agent wakes up before it is needed");
     assert.equal(h.app.triggers.tick(at(d2)), 1, "the next one runs");
     assert.deepEqual(get().skip, [], "an old date goes away by itself");
   } finally {

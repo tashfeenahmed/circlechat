@@ -25,6 +25,7 @@ All notable changes to CircleChat are listed here. The format follows [Keep a Ch
 - **Webhooks bring their data:** when "What to tell the agent" had no `{{field}}`, the agent got nothing of what was sent. Now it gets all of it, marked as text from outside.
 - **Last day of the month:** schedules can run on the last day of a month, on the last Friday and on the first Monday, by asking and in **Settings, Triggers**. Before, such a reminder ran on four days in a row, and the list showed it as code.
 - **Skip one date:** tell an agent "not this Wednesday" and a repeating schedule leaves out that date only. The schedule says "Skips Wed 30 Dec". Before, an agent could only pause all of it.
+- **Reminders come on time also from a sleeping agent:** it wakes up a few minutes before. An OpenClaw agent could be more than a minute late.
 - **A moved reminder says the new time:** when an agent changes the day or time of a schedule, it now sees the old text again and is told to change that too.
 - **A page watch looks at once:** an agent tells you right away when a page can't be watched. Before, you heard it after five failed checks.
 - **Forget:** ask an agent to forget something and it does. You can bring it back in **Memory**. Looking up notes with several words works too.

@@ -1518,7 +1518,7 @@ export class AgentRuntime {
   private warmQueue: Promise<unknown> = Promise.resolve();
   private warmWaiting = new Set<string>();
   preparing = new Set<Promise<unknown>>();
-  private warmInTurn(agentId: string, chatId: string): Promise<unknown> {
+  warmInTurn(agentId: string, chatId: string): Promise<unknown> {
     const key = `${agentId} ${chatId}`;
     if (this.warmWaiting.has(key)) return this.warmQueue;
     this.warmWaiting.add(key);

@@ -104,6 +104,7 @@ export interface Trigger {
 }
 
 const MAX_SKIPS = 60;
+const GET_READY_MS = 3 * 60_000;
 export const QUIET_MARK = "NOTHING_TO_REPORT";
 const QUIET_RULE = `If there is nothing useful to tell the people here and nothing for you to do, answer with only ${QUIET_MARK} and nothing is posted. Otherwise do the work, then say in a few words what happened and what you did.`;
 /** True when the agent said it has nothing to report. */
@@ -181,6 +182,8 @@ export class Triggers {
   watchDeps: WatchDeps;
   /** events.ts: tell the app side when an event is paused, resumed or removed. */
   onEventChange?: (t: Trigger, what: "on" | "off" | "removed") => void;
+  /** A schedule runs within a few minutes: its agent may be asleep, and some engines need more than a minute to start. */
+  onSoon?: (agentId: string, chatId: string) => void;
   constructor(db: DB, svc: Services, watchDeps: WatchDeps = {}) {
     this.db = db;
     this.svc = svc;
@@ -1074,6 +1077,12 @@ export class Triggers {
     for (const r of rows) this.svc.updateMessageMeta(r.id, { resumed: true });
   }
 
+  private runsSoon(t: Trigger, at: Date): boolean {
+    const until = at.getTime() + GET_READY_MS;
+    if (t.runAt > 0) return t.runAt > at.getTime() && t.runAt <= until;
+    return nextTriggerRunAt({ ...t, untilTs: t.untilTs > 0 ? Math.min(t.untilTs, until) : until }, at) !== null;
+  }
+
   /** Called every 20 s; fires each schedule at most once per wall-clock minute in its zone. */
   tick(at = new Date()): number {
     let fired = 0;
@@ -1086,7 +1095,9 @@ export class Triggers {
         this.refreshScheduleCards(t.id);
         this.emitTrigger(this.get(t.id));
       }
-      if (!t.enabled || t.skip.includes(today)) continue;
+      if (!t.enabled) continue;
+      if (!t.watchUrl && this.runsSoon(t, at)) this.onSoon?.(t.agentId, t.chatId);
+      if (t.skip.includes(today)) continue;
       // One-off reminder: fires once at or after runAt, then marks itself ended.
       if (t.runAt > 0) {
         if (at.getTime() < t.runAt) continue;
