@@ -3,6 +3,7 @@
 // Sessions are per chat and survive restarts (session/load where supported).
 // Messages arrive through a delivery queue and run one turn at a time.
 import { plainDoing, webDoing, type Doing, type WebUse } from "./doing.ts";
+import { HomeFiles } from "./homefiles.ts";
 import { spawn, execFile, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { appendFileSync, readFileSync, existsSync, statSync } from "node:fs";
 import { join } from "node:path";
@@ -116,6 +117,7 @@ export class AgentWorker {
   agentId: string;
 
   private rt: AgentRuntime;
+  private files: HomeFiles;
 
   constructor(agentId: string, rt: AgentRuntime) {
     this.agentId = agentId;
@@ -123,6 +125,7 @@ export class AgentWorker {
     this.rt = rt;
     const { home } = agentDirs(rt.opts.dataDir, agentId);
     this.logPath = join(home, "..", "session.log.jsonl");
+    this.files = new HomeFiles(rt.opts.dataDir, agentId, (name) => this.svc.chatOfSentFile(agentId, name));
   }
 
   private get svc() {
@@ -892,7 +895,15 @@ export class AgentWorker {
     this.turnWeb = { searches: 0, sites: [] };
     this.doing = null;
     this.seenWebCalls.clear();
-    const attachmentNote = this.stageDeliveryFiles(a, d);
+    let attachmentNote = "";
+    let filesError: Error | undefined;
+    try {
+      this.files.open(d.chatId, this.svc.agentChatsOpenIn(a.id, d.chatId));
+      attachmentNote = this.stageDeliveryFiles(a, d);
+    } catch (e) {
+      filesError = e as Error; // better no answer than a private file in the wrong chat
+      this.log({ kind: "error", text: `could not sort the agent's files: ${filesError.message}` }, d.chatId);
+    }
     const text = this.compose(a, d, session, attachmentNote);
     this.log({ kind: "prompt", text: `${this.rt.gateway.authorName(d.fromType === "trigger" ? "system" : d.fromType, d.fromId)}: ${d.text || "(attached files)"}` }, d.chatId);
     session.primed = true;
@@ -902,6 +913,7 @@ export class AgentWorker {
     const gaveUp = engineById(a.engine)?.gaveUp;
     let turnStart = now();
     try {
+      if (filesError) throw new Error("its files could not be opened");
       const turn = conn.prompt(session.sessionId, text);
       void turn.catch(() => {});
       const timeout = new Promise<never>((_, rej) => {
@@ -1022,6 +1034,11 @@ export class AgentWorker {
       this.answerHandoff(a, d, "");
     } finally {
       clearTimeout(timer);
+      try {
+        this.files.close(d.chatId);
+      } catch (e) {
+        this.log({ kind: "error", text: `could not note the agent's new files: ${(e as Error).message}` }, d.chatId);
+      }
       this.flushStream();
       this.said.delete(session.sessionId);
       this.activeSession = undefined;
@@ -1127,7 +1144,7 @@ export class AgentWorker {
         "Rules:",
         "- Chat: what you write after your last tool call is posted as your answer. Put all of it there, without talk about your steps. For work that takes more than about two minutes, first say with chat_post in one sentence what you do and how long it will take. Keep it short, friendly, plain and free of decorative emoji. Say \"you\" to the person who asks, not their name. Never show ids or paths on your computer: give the title or the file name, or attach the file. Only @mention another agent when you need them; never reply just to say thanks or OK.",
         "- Memory & history: look back at this chat first, then use chat_search (scope mine too) / chat_history / page_list before saying you don't know. Use remember / recall / forget for long-term notes, handoff for other agents, and propose_plan / task_* for tasks.",
-        "- Files: attachments people send are copied into your inbox/ folder (paths listed under 'Attached files'). To open any other file of this chat, also one from another agent, call chat_file with its name. Send files from your home or work folder with chat_attach, and give files to another agent with handoff. People can open an attached .html file in the chat as a working page: put styles, scripts and pictures inside that one file, nothing from the web loads there. In Excel files, save the result of every formula with it, or a phone shows 0.",
+        "- Files: attachments people send are copied into your inbox/ folder (paths listed under 'Attached files'). To open any other file of this chat, also one from another agent, call chat_file with its name. Send files from your home or work folder with chat_attach, in a step of its own after you saw that the file was written, and give files to another agent with handoff. Files from a chat that not everybody here can read are not in your folders now: if one is missing, ask for it here. People can open an attached .html file in the chat as a working page: put styles, scripts and pictures inside that one file, nothing from the web loads there. In Excel files, save the result of every formula with it, or a phone shows 0.",
         `- Code: run a project's own tests before and after a change, and say what you ran. ${a.sandbox === "docker" ? (engineById(a.engine)?.codeNote ?? "") : ""}`.trim(),
         '- Pages & visuals: use page_create / page_update / page_append / page_replace_section / page_get / page_list / page_comment for living docs and dashboards. Chat and pages render ```mermaid diagrams, ```callout (info/good/warn), and ```chart JSON (bar, line, area, pie, or stat: {"type":"bar","title":"Sales","x":["Mon"],"series":[{"name":"Rev","data":[12]}],"unit":"$"}).',
         "- Schedules & watches: manage recurring schedules, reminders and page watches with schedule_create / schedule_list / schedule_update / schedule_delete. Omit tz unless asked (defaults to the requester's zone), and confirm changes in one sentence. When a person moves, cancels or corrects something, a note is not enough: also change what you made from it before (schedules, tasks, pages, files), without asking, and say what you changed.",

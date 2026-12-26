@@ -367,6 +367,13 @@ export class Services {
     if (!readers.length) return [chatId];
     return mine.filter((id) => id === chatId || readers.every((r) => this.canRead(r.id, id)));
   }
+  /** The one chat an agent sent a file with this name in, or "" when there is none or more than one. */
+  chatOfSentFile(agentId: string, name: string): string {
+    const r = this.db
+      .prepare("SELECT DISTINCT f.chat_id AS id FROM files f JOIN messages m ON m.id = f.message_id WHERE m.author_type = 'agent' AND m.author_id = ? AND f.name = ? LIMIT 2")
+      .all(agentId, name) as { id: string }[];
+    return r.length === 1 ? r[0].id : "";
+  }
   /** The chats a user can see: their own, and the agents-only chats that belong to them. */
   chatsForUser(uid: string): any[] {
     const rows = this.db
