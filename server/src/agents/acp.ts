@@ -58,7 +58,7 @@ export function errorText(e: unknown): string {
 export function isPreparing(e: unknown): boolean {
   return e instanceof AcpError && e.code === -32603 && /has not completed startup inspection and preparation/i.test(errorText(e));
 }
-const PREPARING_MAX_MS = 120_000;
+export const PREPARING = { maxMs: 120_000, retryMs: 2_000 };
 
 export class AcpConnection extends EventEmitter {
   private nextId = 1;
@@ -66,7 +66,6 @@ export class AcpConnection extends EventEmitter {
   private buf = "";
   private closed = false;
   private cancelled = new Set<string>();
-  preparingRetryMs = 2_000;
   agentCapabilities: any = {};
   agentInfo: any = {};
 
@@ -201,7 +200,7 @@ export class AcpConnection extends EventEmitter {
   }
 
   private async requestWhenReady(method: string, params: any, timeoutMs = 0): Promise<any> {
-    const until = Date.now() + PREPARING_MAX_MS;
+    const until = Date.now() + PREPARING.maxMs;
     let waited = false;
     if (params.sessionId) this.cancelled.delete(params.sessionId);
     for (;;) {
@@ -212,7 +211,7 @@ export class AcpConnection extends EventEmitter {
         if (!waited) this.handlers.onStderr?.(`[circlechat] not ready yet, waiting: ${errorText(e)}`);
         waited = true;
         this.handlers.onPreparing?.(true);
-        await new Promise((r) => setTimeout(r, this.preparingRetryMs));
+        await new Promise((r) => setTimeout(r, PREPARING.retryMs));
         if (this.closed) throw new AcpError("connection closed");
         if (method === "session/prompt" && this.cancelled.has(params.sessionId)) return { stopReason: "cancelled" };
         this.handlers.onPreparing?.(false);

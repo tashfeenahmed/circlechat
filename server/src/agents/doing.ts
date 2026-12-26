@@ -37,7 +37,7 @@ export function webDoing(tool: string, args: any): Doing | null {
 
 const PLAIN: [RegExp, string][] = [
   [/^(terminal|bash|shell|execute|exec|process|write|edit|patch|apply_patch|multiedit|read|ls|glob|grep|(read|write|edit|search|list|find)_files?|execute_code|notebook\w*)$/, "Working on files"],
-  [/^(browser_|vision_|screenshot|computer)/, "Looking at the page"],
+  [/^(browser|vision_|screenshot|computer)/, "Looking at the page"],
   [/^(web_?fetch|web_read|fetch|web_extract)$/, "Reading a web page"],
   [/^web_?search$/, "Searching the web"],
   [/^schedule_(create|update|delete)$/, "Setting a reminder"],

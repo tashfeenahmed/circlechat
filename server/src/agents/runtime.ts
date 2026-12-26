@@ -892,6 +892,7 @@ export class AgentWorker {
       const msg = (e as Error).message;
       this.log({ kind: "error", text: errorText(e) }, d.chatId);
       if (isPreparing(e)) {
+        this.svc.setDeliveryState(d.id, "queued"); // refused before anything ran
         this.dropConnection(conn, this.proc, msg);
         this.brokenStart = true;
         this.setState("crashed", NOT_STARTED);

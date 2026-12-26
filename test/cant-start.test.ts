@@ -7,6 +7,7 @@ import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "no
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DEFAULT_SESSION_OPEN_TIMEOUT_MS } from "../server/src/agents/runtime.ts";
+import { PREPARING } from "../server/src/agents/acp.ts";
 import { ENGINES } from "../server/src/agents/engines.ts";
 import { mockAgent, setupOwner, startApp, waitFor, type Client, type Harness } from "./helpers.ts";
 
@@ -283,6 +284,24 @@ test("an engine that says it is still preparing gets the same prompt again, once
     assert.ok(w.seen.some((s) => s.state === "starting" && s.detail === "Getting ready"));
     assert.match(log(w.h, w.pip.id), /has not completed startup inspection/);
   } finally {
+    await w.close();
+  }
+});
+
+test("an engine that never gets ready: people are told, and the message is kept", async () => {
+  const before = { ...PREPARING };
+  Object.assign(PREPARING, { maxMs: 100, retryMs: 60 });
+  const w = await dmWith({ refusals: 4 });
+  try {
+    await w.c.post(`/api/chats/${w.chat}/messages`, { body: "hello?" });
+    const line = (await waitFor(async () => (await w.all()).find((m) => m.kind === "error"), "the line in the chat")) as any;
+    assert.match(line.body, /^Pip could not start, so there is no answer yet/);
+    assert.equal(w.h.app.svc.queued(w.pip.id).length, 1);
+    Object.assign(PREPARING, before);
+    await restart(w.c, w.pip.id);
+    await waitFor(async () => (await w.all()).some((m) => m.body === "here I am"), "the answer", 10_000);
+  } finally {
+    Object.assign(PREPARING, before);
     await w.close();
   }
 });
