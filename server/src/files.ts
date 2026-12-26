@@ -26,6 +26,15 @@ export const MAX_AVATAR_BYTES = 2 * 1024 * 1024;
 
 /** Only these four image types may ever be served inline (sniffed from magic bytes). */
 export const INLINE_IMAGE_MIMES = new Set(["image/png", "image/jpeg", "image/gif", "image/webp"]);
+/**
+ * A web page that somebody made may run its own code when a person looks at it in the chat, but on its own:
+ * no cookies or data of the workspace (an origin of its own), and nothing from or to the internet.
+ */
+export const HTML_VIEW_CSP =
+  "sandbox allow-scripts allow-forms allow-modals; default-src 'none'; script-src 'unsafe-inline' data: blob:; style-src 'unsafe-inline'; img-src data: blob:; font-src data:; media-src data: blob:; connect-src 'none'; form-action 'none'; base-uri 'none'; frame-ancestors 'self'";
+export const MAX_HTML_VIEW_BYTES = 10 * 1024 * 1024;
+export const isHtmlName = (name: string) => /\.html?$/i.test(name);
+
 export const AVATAR_MIMES = new Set(["image/png", "image/jpeg", "image/webp"]);
 
 export type FileKind = "image" | "document" | "other";

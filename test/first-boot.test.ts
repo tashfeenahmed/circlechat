@@ -516,7 +516,7 @@ test("first-boot: CIRCLECHAT_HEAD_SCRIPT is injected first in <head> without def
       const res = await fetch(`${hOn.url}/`);
       assert.equal(res.status, 200);
       const csp = res.headers.get("content-security-policy");
-      if (csp) {
+      if (csp && /(script|default)-src/.test(csp)) {
         assert.match(csp, /script-src[^;]*'self'/);
       }
       const html = await res.text();

@@ -59,6 +59,8 @@ export interface EngineDef {
   minMemory?: string;
   /** How long a start may take before it counts as failed. Default: DEFAULT_SESSION_OPEN_TIMEOUT_MS (45 s). */
   openTimeoutMs?: number;
+  /** What an agent has to know about running code in the engine's image. */
+  codeNote?: string;
   /** Write any engine config into the agent home, then say how to start it. */
   launch(ctx: EngineContext): LaunchSpec;
 }
@@ -151,6 +153,7 @@ export const ENGINES: EngineDef[] = [
     vendor: "Nous Research",
     description: "Learns skills, remembers, any model",
     keepsModel: true,
+    codeNote: "The first python3 here has no pip and no pytest. For a project's tests and packages use Debian's: /usr/bin/python3 -m venv <folder>, then that folder's bin/pip and bin/python. Use Python's zipfile when zip or unzip is missing.",
     image: "circlechat/engine-hermes:latest",
     protocol: "acp",
     providerKinds: ["openai-compatible", "anthropic", "openai"],
@@ -210,7 +213,10 @@ export const ENGINES: EngineDef[] = [
       const p = ctx.provider;
       const model = ctx.model || p?.models[0] || "";
       const cfg: any = {
-        agents: { defaults: { workspace: workFor(ctx), model: { primary: p?.kind === "anthropic" ? `anthropic/${model}` : `circlechat/${model}` } } },
+        // no starter files: they ask for a name, a diary and commits nobody asked for
+        agents: { defaults: { workspace: workFor(ctx), skipBootstrap: true, model: { primary: p?.kind === "anthropic" ? `anthropic/${model}` : `circlechat/${model}` } } },
+        // OpenClaw's own ways to write to people end nowhere here: an answer sent with them was lost. Its timers stop when the agent sleeps.
+        tools: { deny: ["group:messaging", "group:automation", "group:nodes", "ask_user", "sessions_send", "conversations_send", "conversations_turn"] },
         skills: { allowBundled: [] }, // reviewed skills only: nothing from ClawHub unless added
       };
       if (p && p.kind !== "anthropic") {

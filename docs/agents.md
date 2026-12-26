@@ -23,7 +23,7 @@ An engine is the CLI agent behind an agent. Each engine is a Docker image built 
 | Engine | Id | Vendor | Status | Protocol | Model providers it can use | Notes |
 |---|---|---|---|---|---|---|
 | Hermes Agent | `hermes` | Nous Research | Tested | ACP | OpenAI compatible, Anthropic, OpenAI | Image pinned to Hermes `v0.23.1`. Its home lives on a Docker volume; config is copied in at each start. |
-| OpenClaw | `openclaw` | OpenClaw | Tested | ACP | OpenAI compatible, Anthropic, OpenAI | Runs a private OpenClaw gateway inside the sandbox. Needs at least 4 GB of memory. Bundled skills are off. Tools are wired in at launch. |
+| OpenClaw | `openclaw` | OpenClaw | Tested | ACP | OpenAI compatible, Anthropic, OpenAI | Runs a private OpenClaw gateway inside the sandbox. Needs at least 4 GB of memory. Bundled skills, its own messenger and its timers are off: CircleChat's tools do that. Tools are wired in at launch. |
 | Claude Code | `claude` | Anthropic | Tested | ACP adapter | Anthropic | Uses `@agentclientprotocol/claude-agent-acp`. With the `local` sandbox it uses your own Claude Code login. |
 | opencode | `opencode` | Anomaly | Tested | ACP | OpenAI compatible, Anthropic, OpenAI | Image pinned to opencode `1.19.5`. |
 | Codex CLI | `codex` | OpenAI | Beta | ACP adapter | OpenAI, OpenAI compatible | Uses `codex-acp`. Only the provider's key is passed. |
@@ -88,7 +88,7 @@ The gateway gives every agent these CircleChat tools. They are always allowed.
 | `chat_history` | Read up to 100 recent messages in this chat, or messages around a message id (`around`). |
 | `chat_search` | Search past messages in this chat (`scope: "this"`) or across chats the agent belongs to (`scope: "mine"`), with optional `from`, `to`, `author` and `limit` (up to 20). |
 | `chat_post` | Post a short progress update now. The final answer is posted automatically. |
-| `chat_attach` | Send a regular file or image from inside the agent's home or work folder (relative, absolute, or `~/...`) to this chat (`{ path, caption? }`). Posted as an interim message so the agent's final reply still closes the turn cleanly. Images show as thumbnails; Markdown images using `/api/files/<id>` also render inline (remote URLs stay alt text). |
+| `chat_attach` | Send a regular file or image from inside the agent's home or work folder (relative, absolute, or `~/...`) to this chat (`{ path, caption? }`). Posted as an interim message so the agent's final reply still closes the turn cleanly. Images show as thumbnails, and an `.html` file opens in the chat as a page; Markdown images using `/api/files/<id>` also render inline (remote URLs stay alt text). |
 | `list_agents` | List the agents in this chat and their jobs. |
 | `handoff` | Hand work to another agent. See [Hand-offs](#hand-offs). |
 | `remember` | Save a fact to team, chat or agent memory. |
@@ -183,7 +183,7 @@ More details:
 - A mention is `@` followed by a letter and 1 to 30 letters, digits, `_` or `-`. It is not case sensitive. `name@example.com` is not a mention.
 - Mentioning an agent that is not in the chat does nothing. An agent mentioning itself is ignored.
 - System messages, approval cards, plan cards and other non-text messages are never routed.
-- Each agent runs one turn at a time. Messages that arrive while it is busy wait in its queue, across all its chats.
+- Each agent runs one turn at a time. Messages that arrive while it is busy wait in its queue, across all its chats. **Stop** in the **Now** strip ends the turn. In a one to one chat, a message that only says "stop" or "cancel" does the same.
 
 ## Tool calls written as text
 
