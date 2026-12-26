@@ -3,7 +3,7 @@
 // per-user subscriptions (max 10), send-rule decision logic, and fire-and-forget delivery.
 import * as webpush from "web-push";
 import type { DB } from "./db.ts";
-import { getSetting, setSetting, json, now } from "./db.ts";
+import { getSetting, isActiveUser, setSetting, json, now } from "./db.ts";
 import { id } from "./crypto.ts";
 import type { Gateway } from "./gateway.ts";
 import { mentions, plainExcerpt, type Services } from "./services.ts";
@@ -293,7 +293,7 @@ export class PushService {
         if (ap.state !== "pending") return;
         const chat = ap.chatId ? this.svc.chat(ap.chatId) : undefined;
         const chatUsers = ap.chatId ? this.chatHumanMembers(ap.chatId) : [];
-        const adminRows = this.db.prepare("SELECT id FROM users WHERE role IN ('owner','admin')").all() as { id: string }[];
+        const adminRows = this.db.prepare("SELECT id FROM users WHERE role IN ('owner','admin') AND left_at IS NULL").all() as { id: string }[];
         const agent = ap.agentId ? this.svc.agent(ap.agentId) : undefined;
         const requesterUserId = ap.detail?.requester?.type === "user" ? String(ap.detail.requester.id) : undefined;
         const targets = decidePushTargets({
@@ -369,7 +369,7 @@ export class PushService {
         `SELECT u.id, u.name, u.email
            FROM chat_members m
            JOIN users u ON u.id = m.member_id
-          WHERE m.chat_id = ? AND m.member_type = 'user'`,
+          WHERE m.chat_id = ? AND m.member_type = 'user' AND u.left_at IS NULL`,
       )
       .all(chatId) as { id: string; name: string; email: string }[];
   }
@@ -456,7 +456,7 @@ export class PushService {
 
   // ---------------------------------------------------------------- delivery
   async sendToUser(userId: string, payload: PushPayload): Promise<{ sent: number; failed: number }> {
-    if (this.stopped) return { sent: 0, failed: 0 };
+    if (this.stopped || !isActiveUser(this.db, userId)) return { sent: 0, failed: 0 };
     const rows = this.db
       .prepare("SELECT id, endpoint, p256dh, auth, fail_count FROM push_subscriptions WHERE user_id = ?")
       .all(userId) as { id: string; endpoint: string; p256dh: string; auth: string; fail_count: number }[];

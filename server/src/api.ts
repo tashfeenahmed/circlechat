@@ -6,7 +6,8 @@ import { readFileSync, existsSync, statSync, createReadStream } from "node:fs";
 import { Readable } from "node:stream";
 import { join } from "node:path";
 import type { App } from "./app.ts";
-import { now, getSetting, setSetting, json, type DB } from "./db.ts";
+import { now, getSetting, setSetting, hasLeft, isActiveUser, json, userName, type DB } from "./db.ts";
+import { bringBack, personWhoLeft, removePerson } from "./people.ts";
 import { id, token, hashPassword, verifyPassword, sha256 } from "./crypto.ts";
 import { appendToolCall, verifyChain } from "./toollog.ts";
 import { getAlwaysAskRules, getAutoApprovalsEnabled, resetAlwaysAskRules, saveAlwaysAskRules, setAutoApprovalsEnabled } from "./approvals.ts";
@@ -111,6 +112,7 @@ const RANK: Record<Role, number> = { member: 0, builder: 1, admin: 2, owner: 3 }
  * their role. When no chat is known, builders, and the people in the chat where the agent works now.
  */
 export function canViewAgentBrowser(app: App, user: { id: string; role: Role }, agentId: string): boolean {
+  if (!isActiveUser(app.db, user.id)) return false;
   const chatId = app.browser.chatOf(agentId);
   if (chatId) return inChat(app, user.id, chatId);
   const working = app.runtime.statusOf(agentId).chatId;
@@ -120,7 +122,7 @@ export function canViewAgentBrowser(app: App, user: { id: string; role: Role }, 
 /** The chats a person may read: the ones they are in, and the agents-only chats. Admins get no extra here. */
 export function inChat(app: App, userId: string, chatId: string): boolean {
   const ch = app.svc.chat(chatId);
-  return !!ch && (ch.kind === "agents" || app.svc.isMember(chatId, "user", userId));
+  return !!ch && (ch.kind === "agents" ? isActiveUser(app.db, userId) : app.svc.isMember(chatId, "user", userId));
 }
 
 /** An agent's status for one person. Outside the chat it works in, they only learn that it is busy. */
@@ -209,8 +211,9 @@ export function buildApi(app: App): Hono<Env> {
     (db.prepare("SELECT DISTINCT provider FROM user_identities WHERE user_id = ? ORDER BY provider").all(uid) as { provider: OAuthProviderId }[]).map(
       (r) => r.provider,
     );
+  /** A person who works here now. Somebody who left is not found; for a name next to old work use userName(). */
   const userById = (uid: string): User | undefined => {
-    const r = db.prepare("SELECT id, email, name, role, tz, pass_hash FROM users WHERE id = ?").get(uid) as any;
+    const r = db.prepare("SELECT id, email, name, role, tz, pass_hash FROM users WHERE id = ? AND left_at IS NULL").get(uid) as any;
     if (!r) return undefined;
     return {
       id: r.id,
@@ -251,6 +254,7 @@ export function buildApi(app: App): Hono<Env> {
   };
   const isHttps = (c: Context) => requestIsHttps(c.req.url, (n) => c.req.header(n), !!app.cfg.trustProxy);
   const login = (c: Context, uid: string) => {
+    if (!isActiveUser(db, uid)) throw new HttpError(403, "This account can't sign in here any more");
     const t = token();
     db.prepare("INSERT INTO sessions(token, user_id, expires_at) VALUES(?,?,?)").run(t, uid, now() + 30 * 86400_000);
     setCookie(c, "cc_session", t, { httpOnly: true, sameSite: "Lax", path: "/", maxAge: 30 * 86400, secure: isHttps(c) });
@@ -347,7 +351,7 @@ export function buildApi(app: App): Hono<Env> {
     const keys = [`ip:${clientIp(c)}`, `acct:${email}`];
     const wait = loginLimiter.blocked(keys);
     if (wait) throw new HttpError(429, `Too many wrong tries. Wait ${Math.ceil(wait / 60_000)} minutes and try again.`);
-    const r = db.prepare("SELECT * FROM users WHERE email = ?").get(email) as any;
+    const r = db.prepare("SELECT * FROM users WHERE email = ? AND left_at IS NULL").get(email) as any;
     if (!r || !verifyPassword(String(b.password ?? ""), r.pass_hash)) {
       loginLimiter.fail(keys);
       throw new HttpError(401, "Wrong email or password");
@@ -365,6 +369,7 @@ export function buildApi(app: App): Hono<Env> {
 
   // Public invite routes: rate-limited per IP and return a single generic 404 for any dead token.
   const INVITE_DEAD = "This invite link is no longer valid.";
+  const COME_BACK = "That address belonged to someone who left. Ask an admin for an invite to this address.";
   const lookupInvite = (c: Context) => {
     const ipKey = `ip:${clientIp(c)}`;
     const wait = inviteLimiter.blocked([ipKey]);
@@ -383,10 +388,9 @@ export function buildApi(app: App): Hono<Env> {
   };
   api.get("/api/invites/accept/:token", (c) => {
     const { row } = lookupInvite(c);
-    const inviter = row.created_by ? userById(row.created_by) : undefined;
     const out: Record<string, unknown> = {
       workspace: getSetting(db, "workspace_name") ?? "",
-      invitedBy: inviter?.name ?? "",
+      invitedBy: userName(db, row.created_by),
       role: row.role,
     };
     if (row.name) out.name = row.name;
@@ -403,7 +407,10 @@ export function buildApi(app: App): Hono<Env> {
     const pw = String(b.password ?? "");
     if (pw.length < 8) throw bad("password needs at least 8 characters");
     const passHash = hashPassword(pw);
-    const uid = id("u_");
+    // Somebody who left comes back only with an invite that an admin made for that very address:
+    // a link for anyone does not prove whose email was typed.
+    const former = row.email ? personWhoLeft(db, email) : "";
+    const uid = former || id("u_");
     const ts = now();
     const chatIds = json<string[]>(row.chats, []);
     const joined: string[] = [];
@@ -418,10 +425,11 @@ export function buildApi(app: App): Hono<Env> {
         throw new HttpError(404, INVITE_DEAD);
       }
       try {
-        db.prepare("INSERT INTO users(id, email, name, pass_hash, role, created_at) VALUES(?,?,?,?,?,?)").run(uid, email, name, passHash, row.role, ts);
+        if (former) bringBack(db, former, { name, passHash, role: row.role });
+        else db.prepare("INSERT INTO users(id, email, name, pass_hash, role, created_at) VALUES(?,?,?,?,?,?)").run(uid, email, name, passHash, row.role, ts);
       } catch {
         db.exec("ROLLBACK");
-        throw bad("someone with that email already exists");
+        throw bad(personWhoLeft(db, email) ? COME_BACK : "someone with that email already exists");
       }
       const addMem = db.prepare("INSERT OR IGNORE INTO chat_members(chat_id, member_type, member_id) VALUES(?, 'user', ?)");
       for (const cid of chatIds) {
@@ -438,6 +446,7 @@ export function buildApi(app: App): Hono<Env> {
       } catch {}
       throw e;
     }
+    app.bus.emitEvent({ type: "person", userId: uid, left: false });
     for (const cid of joined) app.bus.emitEvent({ type: "chat", chat: svc.chat(cid) });
     login(c, uid);
     return c.json({ user: userById(uid) });
@@ -698,6 +707,7 @@ export function buildApi(app: App): Hono<Env> {
         const ep = spec.resolveEndpoints(idClaims);
         const ts = now();
         const expiresAt = ts + tok.expiresIn * 1000;
+        if (!isActiveUser(db, signedIn.id)) return c.redirect(oauthErrorRedirect(c, purpose, meta, "unauthorized"), 302);
         try {
           const res = await app.mailboxes.upsertOAuth({
             agentId,
@@ -797,6 +807,8 @@ export function buildApi(app: App): Hono<Env> {
         scopeSummary,
         expiresAt,
       };
+      // removed while the sign-in went on: their account is not saved
+      if (!isActiveUser(db, String(meta.userId ?? ""))) return c.redirect(oauthErrorRedirect(c, purpose, meta, "unauthorized"), 302);
       const reconnectId = typeof meta.reconnectId === "string" ? meta.reconnectId : "";
       const existing = reconnectId
         ? (db.prepare("SELECT * FROM connections WHERE id = ? AND app = 'oauth'").get(reconnectId) as any)
@@ -873,10 +885,13 @@ export function buildApi(app: App): Hono<Env> {
       }
       const existingBySub = db.prepare("SELECT user_id FROM user_identities WHERE provider = ? AND subject = ?").get(pid, claims.subject) as any;
       const existingByEmail = db.prepare("SELECT id FROM users WHERE email = ?").get(claims.email) as any;
-      if (existingBySub || existingByEmail) {
-        return c.redirect(oauthErrorRedirect(c, purpose, meta, "account_exists"), 302);
+      // an invite for this address brings back the person who had it
+      const former = inv.email ? personWhoLeft(db, claims.email) : "";
+      const others = [existingBySub?.user_id, existingByEmail?.id].filter((x) => x && x !== former);
+      if (others.length) {
+        return c.redirect(oauthErrorRedirect(c, purpose, meta, others.some((x) => hasLeft(db, x)) ? "left" : "account_exists"), 302);
       }
-      const uid = id("u_");
+      const uid = former || id("u_");
       const displayName = (inv.name || claims.name || claims.email.split("@")[0]).slice(0, 60);
       const chatIds = json<string[]>(inv.chats, []);
       const joined: string[] = [];
@@ -889,8 +904,9 @@ export function buildApi(app: App): Hono<Env> {
           db.exec("ROLLBACK");
           return c.redirect(oauthErrorRedirect(c, purpose, meta, "invite_invalid"), 302);
         }
-        db.prepare("INSERT INTO users(id, email, name, pass_hash, role, created_at) VALUES(?,?,?,'',?,?)").run(uid, claims.email, displayName, inv.role, ts);
-        db.prepare("INSERT INTO user_identities(user_id, provider, subject, email, created_at) VALUES(?,?,?,?,?)").run(
+        if (former) bringBack(db, former, { name: displayName, passHash: "", role: inv.role });
+        else db.prepare("INSERT INTO users(id, email, name, pass_hash, role, created_at) VALUES(?,?,?,'',?,?)").run(uid, claims.email, displayName, inv.role, ts);
+        db.prepare("INSERT OR IGNORE INTO user_identities(user_id, provider, subject, email, created_at) VALUES(?,?,?,?,?)").run(
           uid,
           pid,
           claims.subject,
@@ -912,6 +928,7 @@ export function buildApi(app: App): Hono<Env> {
         } catch {}
         return c.redirect(oauthErrorRedirect(c, purpose, meta, "account_exists"), 302);
       }
+      app.bus.emitEvent({ type: "person", userId: uid, left: false });
       for (const cid of joined) app.bus.emitEvent({ type: "chat", chat: svc.chat(cid) });
       login(c, uid);
       return c.redirect("/chats", 302);
@@ -919,6 +936,7 @@ export function buildApi(app: App): Hono<Env> {
 
     // Standard login: match by (provider, subject) first
     const bySub = db.prepare("SELECT user_id, email FROM user_identities WHERE provider = ? AND subject = ?").get(pid, claims.subject) as any;
+    if (hasLeft(db, bySub?.user_id) || personWhoLeft(db, claims.email)) return c.redirect(oauthErrorRedirect(c, purpose, meta, "left"), 302);
     if (bySub) {
       const existingUser = userById(bySub.user_id);
       if (existingUser) {
@@ -986,7 +1004,7 @@ export function buildApi(app: App): Hono<Env> {
       .prepare(
         `SELECT r.id, r.user_id, r.expires_at, r.used_at, u.name, u.email
            FROM password_resets r
-           JOIN users u ON u.id = r.user_id
+           JOIN users u ON u.id = r.user_id AND u.left_at IS NULL
           WHERE r.token_hash = ?`,
       )
       .get(sha256(raw)) as any;
@@ -1009,7 +1027,7 @@ export function buildApi(app: App): Hono<Env> {
       email = String(b?.email ?? "").trim().toLowerCase().slice(0, 254);
     } catch {}
     if (email && mailConfigured(db, app.vault)) {
-      const u = db.prepare("SELECT id, email, name FROM users WHERE email = ?").get(email) as { id: string; email: string; name: string } | undefined;
+      const u = db.prepare("SELECT id, email, name FROM users WHERE email = ? AND left_at IS NULL").get(email) as { id: string; email: string; name: string } | undefined;
       if (u) {
         const recent = (
           db.prepare("SELECT COUNT(*) AS n FROM password_resets WHERE user_id = ? AND created_by = '' AND created_at > ?").get(u.id, now() - 3600_000) as any
@@ -1301,6 +1319,7 @@ export function buildApi(app: App): Hono<Env> {
     const accountLabel = (ca.accountLabel.includes("@") ? "" : await app.composio.mailAddress(row.slug, row.composio_user_id, ca.id)) || ca.accountLabel || row.alias || "Connected account";
     const ts = now();
 
+    if (!isActiveUser(db, row.user_id)) return failTo("unauthorized"); // removed while the sign-in went on
     if (row.reconnect_id) {
       const existing = db.prepare("SELECT * FROM connections WHERE id = ? AND app = 'composio'").get(row.reconnect_id) as any;
       if (existing) {
@@ -1403,6 +1422,15 @@ export function buildApi(app: App): Hono<Env> {
     if (!a) throw new HttpError(401, "Please sign in");
     c.set("user", a.user);
     c.set("authKind", a.kind);
+    // The body of a request can arrive long after its sign-in was checked. Removed in between: nothing is done.
+    for (const read of ["json", "text", "formData"] as const) {
+      const body = c.req[read].bind(c.req) as () => Promise<any>;
+      c.req[read] = async () => {
+        const b = await body();
+        if (!isActiveUser(db, a.user.id)) throw new HttpError(401, "Please sign in");
+        return b;
+      };
+    }
     await next();
   });
 
@@ -1521,15 +1549,23 @@ export function buildApi(app: App): Hono<Env> {
   });
 
   // ---------------------------------------------------------------- people
-  api.get("/api/users", (c) => c.json({ users: db.prepare("SELECT id, email, name, role, created_at AS createdAt FROM users ORDER BY created_at").all() }));
+  // `users` are the people who work here now. `former` is only for their names next to old work, never for a choice.
+  api.get("/api/users", (c) =>
+    c.json({
+      users: db.prepare("SELECT id, email, name, role, created_at AS createdAt FROM users WHERE left_at IS NULL ORDER BY created_at").all(),
+      former: db.prepare("SELECT id, email, name, role, created_at AS createdAt, left_at AS leftAt FROM users WHERE left_at IS NOT NULL ORDER BY left_at DESC").all(),
+    }),
+  );
   api.post("/api/users", async (c) => {
     requireRole(c.get("user"), "admin");
     const b = await c.req.json();
     const role: Role = ["admin", "builder", "member"].includes(b.role) ? b.role : "member";
     const pw = b.password || token(9);
-    const uid = id("u_");
+    const former = personWhoLeft(db, String(need(b.email, "email")).toLowerCase());
+    const uid = former || id("u_");
     try {
-      db.prepare("INSERT INTO users(id, email, name, pass_hash, role, created_at) VALUES(?,?,?,?,?,?)").run(
+      if (former) bringBack(db, former, { name: String(need(b.name, "name")), passHash: hashPassword(pw), role });
+      else db.prepare("INSERT INTO users(id, email, name, pass_hash, role, created_at) VALUES(?,?,?,?,?,?)").run(
         uid,
         String(need(b.email, "email")).toLowerCase(),
         need(b.name, "name"),
@@ -1540,6 +1576,7 @@ export function buildApi(app: App): Hono<Env> {
     } catch {
       throw bad("someone with that email already exists");
     }
+    app.bus.emitEvent({ type: "person", userId: uid, left: false });
     return c.json({ user: userById(uid), tempPassword: b.password ? undefined : pw });
   });
   api.patch("/api/users/:id", async (c) => {
@@ -1551,6 +1588,19 @@ export function buildApi(app: App): Hono<Env> {
     if (target.role === "owner") throw bad("the owner's role can't be changed");
     if (b.role && ["admin", "builder", "member"].includes(b.role)) db.prepare("UPDATE users SET role = ? WHERE id = ?").run(b.role, target.id);
     return c.json({ user: userById(target.id) });
+  });
+  api.delete("/api/users/:id", (c) => {
+    requireSession(c);
+    const me = c.get("user");
+    requireRole(me, "admin");
+    const target = userById(c.req.param("id"));
+    if (!target) throw new HttpError(404, "not found");
+    if (target.id === me.id) throw bad("You can't remove yourself");
+    if (target.role === "owner") throw new HttpError(403, "The owner can't be removed");
+    if (RANK[target.role] > RANK[me.role]) throw new HttpError(403, "You can't remove someone with a higher role");
+    const r = removePerson(app, target.id, me.id);
+    if (!r) throw new HttpError(404, "not found");
+    return c.json({ ok: true, paused: r.paused });
   });
   api.get("/api/users/:id/keys", (c) => {
     requireSession(c);
@@ -1596,12 +1646,12 @@ export function buildApi(app: App): Hono<Env> {
       email: r.email,
       chats: json<string[]>(r.chats, []),
       createdBy: r.created_by,
-      createdByName: r.created_by ? (userById(r.created_by)?.name ?? "") : "",
+      createdByName: userName(db, r.created_by),
       createdAt: r.created_at,
       expiresAt: r.expires_at,
       usedAt: r.used_at ?? null,
       usedBy: r.used_by ?? null,
-      usedByName: r.used_by ? (userById(r.used_by)?.name ?? "") : "",
+      usedByName: userName(db, r.used_by ?? ""),
       revokedAt: r.revoked_at ?? null,
       emailedAt: r.emailed_at ?? null,
       status,
@@ -1626,7 +1676,7 @@ export function buildApi(app: App): Hono<Env> {
     const send = b.send === true;
     if (email) {
       if (!/^[^@\s<>,"]+@[^@\s<>,"]+$/.test(email)) throw bad("that email doesn't look right");
-      if (db.prepare("SELECT 1 FROM users WHERE email = ?").get(email)) throw bad("someone with that email already exists");
+      if (db.prepare("SELECT 1 FROM users WHERE email = ? AND left_at IS NULL").get(email)) throw bad("someone with that email already exists");
     }
     if (send) {
       if (!email) throw bad("An email address is required to send an invite email");
@@ -2434,6 +2484,10 @@ export function buildApi(app: App): Hono<Env> {
       if (e instanceof FileTooLargeError) throw new HttpError(413, e.message);
       if (e instanceof HttpError) throw e;
       throw bad((e as Error).message || "upload failed");
+    }
+    if (!isActiveUser(db, u.id)) {
+      removeFileOnDisk(app.cfg.dataDir, fid); // removed while the file was on its way
+      throw new HttpError(401, "Please sign in");
     }
     const name = cleanFileName(rawName);
     const sniffed = sniffFile(saved.head, name);
@@ -3682,6 +3736,7 @@ export function buildApi(app: App): Hono<Env> {
     if (!r) throw new HttpError(404, "not found");
     // a test uses the stored token: builders, or the owner of a personal connection
     if (!(r.identity === "user" && r.owner_user_id === tu.id)) requireRole(tu, "builder");
+    if (r.identity === "user" && hasLeft(db, r.owner_user_id)) throw new HttpError(403, "The person this account belongs to has left, so nobody can use it.");
     const cfg = json<any>(r.config, {});
     try {
       if (r.app === "composio") {
@@ -3772,7 +3827,7 @@ export function buildApi(app: App): Hono<Env> {
         clearTotp: !!b.clearTotp,
         notes: b.notes,
         agents: b.agents,
-      });
+      }, c.get("user").id);
       return c.json({ login });
     } catch (e) {
       throw bad((e as Error).message);
@@ -3932,7 +3987,7 @@ export function buildApi(app: App): Hono<Env> {
     if (b.enabled !== undefined) patch.enabled = !!b.enabled;
     if (b.quiet !== undefined) patch.quiet = !!b.quiet;
     try {
-      return c.json({ schedule: trgOut(app.triggers.update(tid, patch)) });
+      return c.json({ schedule: trgOut(app.triggers.update(tid, patch, u.id)) });
     } catch (e) {
       throw bad((e as Error).message);
     }
@@ -3984,6 +4039,7 @@ export function buildApi(app: App): Hono<Env> {
         prompt: String(need(b.prompt, "prompt")).slice(0, 4000),
         enabled: b.enabled,
         watch: hasWatch ? b.watch : undefined,
+        createdById: u.id,
       });
       return c.json({ trigger: trgOut(t) });
     } catch (e) {
@@ -4015,7 +4071,7 @@ export function buildApi(app: App): Hono<Env> {
     if (b.quiet !== undefined) patch.quiet = !!b.quiet;
     if (b.watch !== undefined && b.watch !== null) patch.watch = b.watch;
     try {
-      return c.json({ trigger: trgOut(app.triggers.update(existing.id, patch)) });
+      return c.json({ trigger: trgOut(app.triggers.update(existing.id, patch, u.id)) });
     } catch (e) {
       throw bad((e as Error).message);
     }

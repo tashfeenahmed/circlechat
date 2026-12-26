@@ -95,6 +95,7 @@ export function Logins() {
                   <div className="small muted ellip" style={{ marginTop: 2 }}>
                     {l.username} · {l.lastUsedAt ? `last used ${ago(l.lastUsedAt)}` : "never used"}
                   </div>
+                  {l.leftBy && <div className="small muted" style={{ marginTop: 2 }}>Saved by {l.leftBy}, who left. Enter the password again to use it.</div>}
                   <div className="login-meta">
                     {allowed.length === 0 ? (
                       <span className="small muted">No agents allowed</span>

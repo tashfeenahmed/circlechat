@@ -3,7 +3,7 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type FormEvent, type KeyboardEvent as RKE } from "react";
 import { api, type Agent, type Task, type TaskComment, type TaskPriority } from "../api.ts";
 import { useBus, useStore } from "../store.tsx";
-import { AgentAv, Empty, Icon, PriorityMark, UserAv, WorkingMark, dayLabel } from "../ui/ui.tsx";
+import { AgentAv, Empty, Icon, PriorityMark, UserAv, WorkingMark, dayLabel, personName } from "../ui/ui.tsx";
 import { Markdown } from "../ui/Markdown.tsx";
 import { MentionPopover, TaskBox, chatTitle, detectMentionQuery, filterMentionAgents, mentionAria, type MentionQuery } from "./Chats.tsx";
 
@@ -522,6 +522,7 @@ function TaskDetailPanel({ taskId, onClose }: { taskId: string; onClose: () => v
                   {m.type === "agent" ? agent(m.id)?.name : user(m.id)?.name}
                 </option>
               ))}
+              {task.assigneeType === "user" && user(task.assigneeId)?.leftAt && <option value={assigneeVal}>{personName(user(task.assigneeId))}</option>}
             </select>
           </div>
         </div>

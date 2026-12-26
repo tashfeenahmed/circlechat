@@ -30,6 +30,8 @@ function readBody(req: IncomingMessage, limit = 2_000_000): Promise<string> {
   });
 }
 
+/** Close code for a person who was removed. The web app then shows the sign-in page. */
+const WS_SIGNED_OUT = 4001;
 const MCP_ROUTE = /^\/mcp\/([A-Za-z0-9_-]+)\/?(\?.*)?$/;
 
 /** Serve the agents' MCP endpoint. Returns false when the url is not an MCP url. */
@@ -278,7 +280,7 @@ export function createHttpServer(app: App, opts?: { webDistDir?: string }): Http
       if (s && s.expires_at >= Date.now()) userId = s.user_id;
     }
     if (!userId) return null;
-    const u = app.db.prepare("SELECT id, name, role FROM users WHERE id = ?").get(userId) as { id: string; name: string; role: Role } | undefined;
+    const u = app.db.prepare("SELECT id, name, role FROM users WHERE id = ? AND left_at IS NULL").get(userId) as { id: string; name: string; role: Role } | undefined;
     return u ?? null;
   };
 
@@ -310,17 +312,23 @@ export function createHttpServer(app: App, opts?: { webDistDir?: string }): Http
     wss.handleUpgrade(req, socket, head, (ws) => attach(ws, user));
   });
 
+  /** Somebody was removed: say so and hang up, and do not wait for an answer. */
+  const hangUp = (ws: WebSocket) => {
+    ws.close(WS_SIGNED_OUT, "signed out");
+    setTimeout(() => ws.terminate(), 1000).unref();
+  };
   let nextConnId = 1;
   const attach = (ws: WebSocket, user: { id: string; name: string; role: Role }) => {
     const connId = `ws_${nextConnId++}`;
     const uid = user.id;
     const visible = (chatId: string) => inChat(app, uid, chatId);
     const currentRole = (): Role | null => {
-      const r = app.db.prepare("SELECT role FROM users WHERE id = ?").get(uid) as { role: Role } | undefined;
+      const r = app.db.prepare("SELECT role FROM users WHERE id = ? AND left_at IS NULL").get(uid) as { role: Role } | undefined;
       return r?.role ?? null;
     };
     const off = app.bus.onEvent((e) => {
       if (app.isStopped || ws.readyState !== WebSocket.OPEN) return;
+      if (e.type === "person" && e.left && e.userId === uid) return hangUp(ws);
       const role = currentRole();
       if (!role) return;
       const admin = role === "owner" || role === "admin";
@@ -437,6 +445,7 @@ export function createHttpServer(app: App, opts?: { webDistDir?: string }): Http
     ensureSub();
     const offBus = app.bus.onEvent((e) => {
       if (app.isStopped || ws.readyState !== WebSocket.OPEN) return;
+      if (e.type === "person" && e.left && e.userId === user.id) return hangUp(ws);
       if (e.type === "browser_image") {
         ws.send(JSON.stringify({ type: "image", image: e.image }));
         return;

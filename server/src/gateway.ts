@@ -12,7 +12,7 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import type { DB } from "./db.ts";
-import { getSetting, json, now } from "./db.ts";
+import { getSetting, hasLeft, isActiveUser, json, now } from "./db.ts";
 import { id, token, Vault } from "./crypto.ts";
 import { appendToolCall } from "./toollog.ts";
 import { connectionHeaders, formEncode, preset, isOAuthAppPreset } from "./apps.ts";
@@ -411,6 +411,7 @@ export class Gateway {
    */
   private personalOk(c: any, ctx: CallContext): boolean {
     if (c.identity !== "user") return true;
+    if (!isActiveUser(this.db, c.owner_user_id)) return false; // they left: nobody uses their account
     if (ctx.requester.type === "user") return ctx.requester.id === c.owner_user_id;
     if ((ctx.requester.type as string) !== "trigger" || !c.owner_user_id) return false;
     const r = this.db
@@ -420,6 +421,10 @@ export class Gateway {
       )
       .get(ctx.agent.id) as { cfg: string; who: string } | undefined;
     return !!r?.cfg && r.who === c.owner_user_id && json<{ connectionId?: string }>(r.cfg, {}).connectionId === c.id;
+  }
+
+  private ownerOf(connId: string): string {
+    return (this.db.prepare("SELECT owner_user_id AS id FROM connections WHERE id = ?").get(connId) as { id: string } | undefined)?.id ?? "";
   }
 
   private collectCatalogTools(
@@ -1070,6 +1075,8 @@ export class Gateway {
                         ? "ended"
                         : t.pausedReason === "failures"
                           ? "paused after 5 failed runs"
+                          : t.pausedReason === "left"
+                            ? "paused, the person who asked for it left"
                           : "paused";
                     const w = watchSummary(t);
                     if (w) {
@@ -1129,7 +1136,7 @@ export class Gateway {
                   until: a.until,
                   enabled: a.enabled,
                   quiet: a.quiet,
-                });
+                }, ctx.requester.type === "user" ? ctx.requester.id : "");
                 const w = watchSummary(t);
                 if (w) {
                   return `Watch ${t.id} updated: "${t.name}" (${w.host}, ${describeTriggerSchedule(t)}, ${t.enabled ? "active" : t.pausedReason || "paused"}).`;
@@ -1979,6 +1986,7 @@ export class Gateway {
           if (meta) meta.logArgs = { loginId: cred.id, loginName: cred.name, host: normalizeHost(u.hostname), submit: !!a.submit };
           const approval = await this.ensureLoginApproval(cred, "browser_fill_login", ctx, "sign in");
           if (!approval.ok) throw new Error(approval.error);
+          lv.openForAgent(loginId, ctx.agent.id); // still allowed? The approval can take a while
           const r = await bm.fillLogin(ctx.agent.id, ctx.chatId, cred.host, cred.username, cred.password, !!a.submit);
           if (!r.ok) return r.message;
           lv.markUsed(cred.id, ctx.agent.id);
@@ -2011,6 +2019,7 @@ export class Gateway {
           if (meta) meta.logArgs = { loginId: cred.id, loginName: cred.name, host: normalizeHost(u.hostname) };
           const approval = await this.ensureLoginApproval(cred, "browser_fill_code", ctx, "enter a 2FA code");
           if (!approval.ok) throw new Error(approval.error);
+          lv.openForAgent(loginId, ctx.agent.id);
           const code = generateTotp({
             key: cred.totp.secret,
             digits: cred.totp.digits,
@@ -2187,7 +2196,7 @@ export class Gateway {
    * triggers, incoming email, and people who write from Slack, Teams or Telegram.
    */
   startedByPerson(ctx: CallContext): boolean {
-    const person = (type: string, uid: string) => type === "user" && !!this.db.prepare("SELECT 1 FROM users WHERE id = ?").get(uid);
+    const person = (type: string, uid: string) => type === "user" && isActiveUser(this.db, uid);
     if (this.startedOutside(ctx)) return false;
     if (ctx.requester.type === "user") return person("user", ctx.requester.id);
     const first = ctx.requester.type === "agent" ? this.svc.message(this.currentGoal(ctx)) : undefined;
@@ -2338,6 +2347,9 @@ export class Gateway {
       const meta: ToolRunMeta = {};
       this.onToolStart(ctx.agent.id, name, safeArgs ?? {});
       try {
+        // an approval can take hours: the owner of a personal account may be gone by now
+        if (t.resource?.identity === "user" && hasLeft(this.db, this.ownerOf(t.resource.id)))
+          throw new Error(`${t.resource.name} can't be used any more: the person it belongs to has left.`);
         const text = await t.run(args ?? {}, ctx, meta);
         const loggedArgs = meta.logArgs !== undefined ? meta.logArgs : safeArgs;
         appendToolCall(this.db, {

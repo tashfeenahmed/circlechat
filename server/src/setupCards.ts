@@ -8,7 +8,7 @@
 //
 // The agent only ever asks. Every change happens in setupRoutes.ts, for a signed-in person with the
 // builder role or higher, whatever the agent's approval mode or the workspace policies say.
-import { json, now, type DB } from "./db.ts";
+import { isActiveUser, json, now, type DB } from "./db.ts";
 import type { Agent, Message, Services } from "./services.ts";
 import { MENTION_ALL } from "./services.ts";
 import type { CallContext, Gateway, ToolDef } from "./gateway.ts";
@@ -192,7 +192,7 @@ export class SetupCards {
   refusal(ctx: CallContext): string {
     const ask = "Tell them that a person must ask for this in a CircleChat chat. Do not try again in this turn.";
     if (this.gateway.startedOutside(ctx)) return `Not possible here: this work was started from Slack or Teams, and guests can't change the workspace. ${ask}`;
-    const isPerson = (type: string, uid: string) => type === "user" && !!this.db.prepare("SELECT 1 FROM users WHERE id = ?").get(uid);
+    const isPerson = (type: string, uid: string) => type === "user" && isActiveUser(this.db, uid);
     let ok = isPerson(ctx.requester.type, ctx.requester.id);
     if (!ok && ctx.requester.type === "agent") {
       const goal = this.gateway.currentGoal(ctx);
@@ -244,7 +244,7 @@ export class SetupCards {
   }
   /** Someone else's personal connection never helps this person. */
   private mine(r: Conn, uid: string): boolean {
-    return r.identity !== "user" || r.owner_user_id === uid;
+    return r.identity !== "user" || (r.owner_user_id === uid && isActiveUser(this.db, uid));
   }
   /** What the agent has of this app, for the person it works for now. */
   private appState(app: AppRef, ctx: CallContext): { state: "here" | "elsewhere" | "reconnect" | "off" | "none"; conn?: Conn } {

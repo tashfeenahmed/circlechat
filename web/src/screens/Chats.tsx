@@ -65,6 +65,7 @@ import {
   vis,
   WorkingMark,
   withMentions,
+  personName,
 } from "../ui/ui.tsx";
 import { WebSteps, WebUsed } from "../ui/webSteps.tsx";
 import { SkillCard, SkillLabel, UsedSkills, useSkillPicker, withoutCommand } from "../ui/skillParts.tsx";
@@ -2444,6 +2445,7 @@ function scheduleStatus(s: { enabled?: boolean; pausedReason?: string; deleted?:
   if (s.enabled) return { cls: "done", label: "Active" };
   if (s.pausedReason === "failures") return { cls: "blocked", label: "Paused after 5 failed runs" };
   if (s.pausedReason === "ended") return { cls: "off", label: "Ended" };
+  if (s.pausedReason === "left") return { cls: "off", label: "Paused, the person left" };
   return { cls: "off", label: "Paused" };
 }
 
@@ -2547,7 +2549,7 @@ function ScheduleCard({ m, dm }: { m: Message; dm: boolean }) {
             <span>{meta.prompt}</span>
           </div>
         )}
-        {requestedBy && <div className="small muted" style={{ marginTop: 8 }}>Asked by {requestedBy === me.id ? "you" : (user(requestedBy)?.name ?? "someone")}</div>}
+        {requestedBy && <div className="small muted" style={{ marginTop: 8 }}>Asked by {requestedBy === me.id ? "you" : personName(user(requestedBy))}</div>}
       </div>
       {canManage && (
         <div className="card-f">

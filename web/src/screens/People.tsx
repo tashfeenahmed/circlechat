@@ -22,7 +22,7 @@ interface InviteSeed {
 }
 
 export function PeopleScreen() {
-  const { agents, users, me, go, isAdmin, isBuilder, fail, reloadUsers, toast } = useStore();
+  const { agents, users, former, me, go, isAdmin, isBuilder, fail, reloadUsers, toast } = useStore();
   const [inviting, setInviting] = useState<InviteSeed | null>(null);
   const [adding, setAdding] = useState(false);
   const [templates, setTemplates] = useState<AgentTemplate[]>([]);
@@ -31,6 +31,7 @@ export function PeopleScreen() {
   const [mailReady, setMailReady] = useState(false);
   const [keysFor, setKeysFor] = useState<User | null>(null);
   const [resetFor, setResetFor] = useState<User | null>(null);
+  const [removing, setRemoving] = useState<User | null>(null);
   const [menu, setMenu] = useState<{ user: User; top: number; right: number } | null>(null);
 
   useEffect(() => {
@@ -49,6 +50,7 @@ export function PeopleScreen() {
     };
   }, [menu]);
 
+  const canRemove = (u: User) => isAdmin && u.role !== "owner" && u.id !== me.id;
   const canResetUser = (u: User) => isAdmin && (me.role === "owner" || u.role !== "owner");
 
   useEffect(() => {
@@ -188,12 +190,31 @@ export function PeopleScreen() {
                           return;
                         }
                         const rect = e.currentTarget.getBoundingClientRect();
-                        const top = Math.min(rect.bottom + 6, window.innerHeight - 110);
+                        const top = Math.min(rect.bottom + 6, window.innerHeight - (canRemove(u) ? 158 : 110));
                         const right = Math.max(10, window.innerWidth - rect.right);
                         setMenu({ user: u, top, right });
                       }}
                     >
                       <Icon n="more" size="sm" />
+                    </button>
+                  )}
+                </div>
+              </div>
+            ))}
+            {former.map((u) => (
+              <div key={u.id} className="it">
+                <UserAv u={u} />
+                <div className="grow muted" style={{ minWidth: 0 }}>
+                  {u.name}
+                  <div className="small ellip">{u.email}</div>
+                </div>
+                <div className="it-actions">
+                  <span className="right" title={u.leftAt ? `Left ${ago(u.leftAt)}` : undefined}>
+                    Left
+                  </span>
+                  {isAdmin && (
+                    <button className="btn sm ghost" onClick={() => setInviting({ role: u.role === "owner" ? "member" : u.role, name: u.name, email: u.email, chats: [] })}>
+                      Invite again
                     </button>
                   )}
                 </div>
@@ -276,6 +297,14 @@ export function PeopleScreen() {
       )}
       {adding && <AddPersonModal onClose={() => setAdding(false)} />}
       {keysFor && <UserKeysModal user={keysFor} onClose={() => setKeysFor(null)} />}
+      {removing && (
+        <RemovePersonModal
+          user={removing}
+          openLinks={pendingInvites.some((i) => !i.email)}
+          onClose={() => setRemoving(null)}
+          onRemoved={loadInvites}
+        />
+      )}
       {resetFor && <ResetLinkModal user={resetFor} onClose={() => setResetFor(null)} />}
       {menu && (
         <div
@@ -312,9 +341,70 @@ export function PeopleScreen() {
               Create reset link
             </button>
           )}
+          {canRemove(menu.user) && (
+            <button
+              type="button"
+              className="row-menu-item danger"
+              role="menuitem"
+              onClick={() => {
+                const target = menu.user;
+                setMenu(null);
+                setRemoving(target);
+              }}
+            >
+              <Icon n="trash" size="sm" />
+              Remove
+            </button>
+          )}
         </div>
       )}
     </div>
+  );
+}
+
+function RemovePersonModal({ user, openLinks, onClose, onRemoved }: { user: User; openLinks: boolean; onClose: () => void; onRemoved: () => void }) {
+  const { fail, toast, reloadUsers } = useStore();
+  const [busy, setBusy] = useState(false);
+  const remove = async () => {
+    setBusy(true);
+    try {
+      await api.del(`/api/users/${user.id}`);
+      await reloadUsers();
+      toast(`${user.name} was removed`);
+      onRemoved();
+      onClose();
+    } catch (e) {
+      fail(e);
+      setBusy(false);
+    }
+  };
+  return (
+    <Modal
+      title={`Remove ${user.name}?`}
+      sub={user.email}
+      onClose={onClose}
+      width={500}
+      footer={
+        <>
+          <button className="btn ghost" style={{ marginLeft: "auto" }} onClick={onClose}>
+            Cancel
+          </button>
+          <button className="btn danger" disabled={busy} onClick={remove}>
+            {busy ? "Removing…" : "Remove"}
+          </button>
+        </>
+      }
+    >
+      <div className="form">
+        <div>{user.name} is signed out everywhere at once and can't sign in again. Their API keys stop working, and so do the invites and reset links they made.</div>
+        <div>Agents stop using {user.name}'s own apps and saved logins. Schedules they asked for are paused until somebody else turns them on.</div>
+        <div>Their messages, files, tasks and pages stay. Apps they connected for the whole team keep working.</div>
+        <div className="small muted">
+          You can invite them again later.
+          {openLinks ? " An invite link that anyone can use is still open. Revoke it if they may have it." : ""}
+        </div>
+      </div>
+    </Modal>
   );
 }
 

@@ -564,6 +564,11 @@ export class AgentWorker {
     this.log({ kind: "lifecycle", text: "new session started, memory kept" }, chatId);
   }
 
+  /** The message it works on now, or gets ready for. */
+  get current(): Delivery | undefined {
+    return this.taken ?? this.activeDelivery;
+  }
+
   cancelTurn(): void {
     if (this.taken) {
       // The engine goes on getting ready, for the next message.
@@ -599,7 +604,7 @@ export class AgentWorker {
         await this.ensureStarted();
         if (this.stopping || this.rt.isShuttingDown) return;
         if (chatId && !this.sessions.has(chatId) && !this.running) {
-          const owner = this.svc.db.prepare("SELECT id FROM users ORDER BY created_at LIMIT 1").get() as any;
+          const owner = this.svc.db.prepare("SELECT id FROM users WHERE left_at IS NULL ORDER BY created_at LIMIT 1").get() as any;
           if (this.stopping || this.rt.isShuttingDown) return;
           await this.sessionFor(chatId, { fromType: "user", fromId: owner?.id ?? "" } as Delivery);
         }
@@ -1414,6 +1419,17 @@ export class AgentRuntime {
     if (state === "crashed") return 5;
     if (this.db.prepare("SELECT 1 FROM agent_sessions WHERE agent_id = ? LIMIT 1").get(a.id)) return RUNNING;
     return engineById(a.engine)?.openTimeoutMs ? 3.5 : 3;
+  }
+  /** Stop the turns that match. Returns which agents were stopped, and in which chat. */
+  cancelTurns(match: (d: Delivery) => boolean): { agentId: string; chatId: string }[] {
+    const out: { agentId: string; chatId: string }[] = [];
+    for (const [agentId, w] of this.workers) {
+      const d = w.current;
+      if (!d || !match(d)) continue;
+      out.push({ agentId, chatId: d.chatId });
+      w.cancelTurn();
+    }
+    return out;
   }
   /** A message waits until the work is done. "stop" can't: it ends the work, and then gets its answer. */
   stopWorkIn(chatId: string): void {

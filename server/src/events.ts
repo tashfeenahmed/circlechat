@@ -12,7 +12,7 @@
 import { createHmac } from "node:crypto";
 import type { ComposioService } from "./composio.ts";
 import type { DB } from "./db.ts";
-import { getSetting, json, now, setSetting } from "./db.ts";
+import { getSetting, isActiveUser, json, now, setSetting } from "./db.ts";
 import { safeEqual } from "./crypto.ts";
 import { preset } from "./apps.ts";
 import type { Gateway, ToolDef } from "./gateway.ts";
@@ -163,7 +163,7 @@ export class AppEvents {
   }
   private mayUse(c: any, agentId: string, chatId: string, userId: string): boolean {
     if (!this.d.gateway.granted("connection", c.id, agentId, chatId)) return false;
-    return c.identity !== "user" || (!!userId && c.owner_user_id === userId);
+    return c.identity !== "user" || (c.owner_user_id === userId && isActiveUser(this.d.db, userId));
   }
 
   async types(connectionId: string): Promise<EventType[]> {

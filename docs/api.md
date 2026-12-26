@@ -50,9 +50,10 @@ These need no session.
 | GET | `/api/keys` | Any (session only) | | Lists your active personal API keys (`id`, `name`, `prefix`, `createdAt`, `lastUsedAt`), never the key value. |
 | POST | `/api/keys` | Any (session only) | `{ name }` | Creates a personal API key (`cc_` + 40 url-safe characters). Returns `{ key, token }` once. Up to 10 active keys per user. |
 | DELETE | `/api/keys/:id` | Any (session only) | | Revokes one of your API keys. |
-| GET | `/api/users` | Any | | Everyone in the workspace, with email and role. |
+| GET | `/api/users` | Any | | `users`: everyone who works here now, with email and role. `former`: people who left (with `leftAt`), only for their names next to old work. |
 | POST | `/api/users` | Admin | `{ email, name, role?, password? }` | `role` is `admin`, `builder` or `member` (default). Without a password, returns a `tempPassword`. |
 | PATCH | `/api/users/:id` | Admin | `{ role }` | The owner's role can't be changed. |
+| DELETE | `/api/users/:id` | Admin (session only) | | Removes a person from the workspace at once: sessions, API keys, live connections, push devices, reset links and the invites they made end, and the schedules they asked for are paused. What they made stays under their name. Not for the owner, yourself or a higher role. An invite to the same address brings the same person back. Returns `{ ok, paused }`. |
 | GET | `/api/users/:id/keys` | Admin (session only) | | Lists a user's active API keys (never the key value). |
 | DELETE | `/api/users/:id/keys/:keyId` | Admin (session only) | | Revokes one of that user's API keys. |
 | POST | `/api/users/:id/reset-link` | Admin (session only) | | Creates a single-use 24-hour password reset link (`/reset/<token>`, works for OAuth-only accounts too) and returns `{ link, expiresAt }` once (cancels older unused links). Admins cannot create a reset link for the owner or a higher role. |

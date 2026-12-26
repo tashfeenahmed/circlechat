@@ -71,7 +71,7 @@ export const SETUP_MESSAGE_LENGTH = 2000;
  * sending the same ones again changes nothing. Returns how many were new.
  */
 export function deliverSetupMessages(db: DB, svc: Services, input: unknown): number {
-  const owner = db.prepare("SELECT id, name FROM users ORDER BY created_at, rowid LIMIT 1").get() as { id: string; name: string } | undefined;
+  const owner = db.prepare("SELECT id, name FROM users WHERE left_at IS NULL ORDER BY created_at, rowid LIMIT 1").get() as { id: string; name: string } | undefined;
   const agent = db.prepare("SELECT id, name FROM agents ORDER BY created_at, rowid LIMIT 1").get() as { id: string; name: string } | undefined;
   if (!owner || !agent || !Array.isArray(input)) return 0;
   const seen = new Set((db.prepare("SELECT json_extract(meta, '$.setupId') AS id FROM messages WHERE json_extract(meta, '$.setupId') IS NOT NULL").all() as { id: string }[]).map((r) => r.id));
