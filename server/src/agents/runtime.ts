@@ -161,7 +161,7 @@ export class AgentWorker {
       return;
     }
     this.flushStream();
-    const e: ActivityEntry = { ts: now(), kind, text };
+    const e: ActivityEntry = { ts: now(), chatId, kind, text };
     this.status.heartbeat = e.ts;
     this.activity.push(e);
     if (this.activity.length > 500) this.activity.splice(0, this.activity.length - 500);
@@ -173,17 +173,17 @@ export class AgentWorker {
     if (!s) return;
     this.streaming = null;
     try {
-      appendFileSync(this.logPath, JSON.stringify({ ...s.e, chatId: s.chatId }) + "\n");
+      appendFileSync(this.logPath, JSON.stringify(s.e) + "\n");
     } catch {}
   }
   private log(entry: Omit<ActivityEntry, "ts">, chatId = this.activeChat ?? ""): void {
     this.flushStream();
-    const e: ActivityEntry = { ts: now(), ...entry, text: entry.text.slice(0, 4000) };
+    const e: ActivityEntry = { ts: now(), chatId, ...entry, text: entry.text.slice(0, 4000) };
     this.status.heartbeat = e.ts;
     this.activity.push(e);
     if (this.activity.length > 500) this.activity.splice(0, this.activity.length - 500);
     try {
-      appendFileSync(this.logPath, JSON.stringify({ ...e, chatId }) + "\n");
+      appendFileSync(this.logPath, JSON.stringify(e) + "\n");
     } catch {}
     this.svc.bus.emitEvent({ type: "agent_activity", agentId: this.agentId, chatId, entry: e });
   }
@@ -713,7 +713,7 @@ export class AgentWorker {
     this.activeSession = session.sessionId;
     this.activeChat = d.chatId;
     this.replyBuf.set(session.sessionId, "");
-    this.setState("working", firstLine(d.text) || "reading attached files", d.chatId);
+    this.setState("working", d.fromType === "user" ? "Reading your message" : d.fromType === "agent" ? "Reading a message" : "Starting", d.chatId);
     this.svc.bus.emitEvent({ type: "typing", chatId: d.chatId, agentId: a.id, on: true });
     this.turnSkills = [];
     this.turnWeb = { searches: 0, sites: [] };

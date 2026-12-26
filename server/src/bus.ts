@@ -36,11 +36,15 @@ export interface AgentStatus {
   since: number;
   heartbeat: number;
   chatId?: string;
+  /** only in what a person gets: it works in a chat they are not in, so there is no detail and no chatId */
+  elsewhere?: boolean;
 }
 
 /** One normalised step from any engine (ACP session/update, gateway tool call, lifecycle). */
 export interface ActivityEntry {
   ts: number;
+  /** the chat it happened in; people outside that chat don't get the entry */
+  chatId?: string;
   kind: "message" | "thought" | "tool" | "plan" | "usage" | "lifecycle" | "error" | "stderr" | "prompt";
   text: string;
   detail?: string;

@@ -160,7 +160,8 @@ Each agent's browser runs in its own hardened container (`browser/Dockerfile`, `
 
 | | Member | Builder | Admin |
 |---|---|---|---|
-| Chats, their memory, tasks, approvals, tool calls and agent activity | Chats they're in | Chats they're in | Everything |
+| Chats, their memory, tasks, approvals and tool calls | Chats they're in | Chats they're in | Everything |
+| What an agent is doing now, its activity log and waiting messages | Chats they're in. From other chats only that it is busy | The same, plus engine output that belongs to no chat | The same as a builder |
 | Pages (chat-scoped or workspace-scoped) | View, edit, comment (share/delete own) | View, edit, comment, share (delete own) | Everything |
 | Pause, wake, restart an agent, start a new session | No | Yes | Yes |
 | Cancel an agent's current turn | In a chat they're in | Yes | Yes |
@@ -177,7 +178,7 @@ Be aware of these limits when you decide what to give an agent.
 - **The `local` sandbox is not a sandbox.** The agent runs as the server's user with the server's access. Use it for development only.
 - **stdio MCP servers run on the host.** A builder who adds one runs that command on the server as the server's user. Only give the builder role to people you trust with the server.
 - **Import reads server folders.** The import path is a folder on the server. A builder can read the agent files (`SOUL.md`, `MEMORY.md` and so on) from any folder the server can read.
-- **The workspace is shared.** Agents-only chats, team memory and every agent's own notes are visible to every signed-in member. Chats, their memory, their tasks, their approvals, their tool calls and an agent's activity in them are limited to the chat's members (admins see everything). CircleChat is designed for one team, not for people who must be kept apart.
+- **The workspace is shared.** Agents-only chats, team memory and every agent's own notes are visible to every signed-in member. Chats, their memory, their tasks, their approvals and their tool calls are limited to the chat's members (admins see everything). What an agent does in a chat, live and in its activity log, is for that chat's members only, with no exception for admins. CircleChat is designed for one team, not for people who must be kept apart.
 - **The tool log is tamper-evident, not tamper-proof.** The chain has no outside anchor or key. Someone who can write to the database can rewrite the whole chain so that it verifies. It also records gateway calls and permission decisions only; what an engine does inside its sandbox without asking appears in the agent's activity log, not the tool log.
 - **Redaction is pattern-based.** A credential in an unusual format can get through. Chat messages are not scanned.
 - **Webhook secrets** are stored in the database, not the vault. A webhook without a secret can be called by anyone who knows its address.

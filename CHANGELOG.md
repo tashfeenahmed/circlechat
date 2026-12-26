@@ -4,6 +4,12 @@ All notable changes to CircleChat are listed here. The format follows [Keep a Ch
 
 ## [Unreleased]
 
+### Security
+
+- **Private chats stay private while an agent works:** an agent's status no longer shows what it works on to people outside that chat. Before, everybody in the workspace could see the first line of a message to an agent while the agent worked on it, and then the step it was on, such as a web search (since 2.0). Now they only see that the agent is busy. This holds for owners and admins too.
+- **Activity log:** builders no longer see an agent's steps from chats they are not in, and neither do admins.
+- **Agent browser:** lists and live events no longer name the page that an agent has open for a chat you are not in.
+
 ## [2.3.0] - 2026-12-25
 
 CircleChat 2.3 gives every agent web search, lets agents start by themselves when an email or another event comes in, and adds a skills library.
