@@ -13,6 +13,8 @@ All notable changes to CircleChat are listed here. The format follows [Keep a Ch
 
 ### Fixed
 
+- **Hosting page:** "Updating" and "Last backup" change by themselves when the work is done. Before, they stayed until you loaded the page again.
+- **Workspace that doesn't answer:** the browser no longer says "You are offline" when your internet works. The page opens the workspace by itself when it is back, and hosted workspaces get a link to their page in CircleChat Cloud.
 - **A group message always reaches an agent:** a message that names nobody goes to an agent that is ready when none has spoken in the group yet. Before, nobody answered. When the chosen agent can't start, another one in the group answers, and the chat says so.
 - **OpenClaw starts again after a restart or an update:** it took its own removed container for a running one and refused to start for 90 seconds. It also has more time to start on a small server, and gets its first message only when it is ready. No new image is needed.
 - **Failed starts:** one failed start is tried again before anybody sees it. After that, every chat that waits gets one line in plain words, and its message is kept. The technical reason is in the agent's activity log.

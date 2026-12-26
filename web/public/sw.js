@@ -79,6 +79,7 @@ const OFFLINE_HTML = `<!doctype html>
     font-weight: 500;
     cursor: pointer;
   }
+  a { color: inherit; }
   button:focus-visible { outline: 2px solid #2F57F5; outline-offset: 2px; }
 </style>
 </head>
@@ -92,7 +93,25 @@ const OFFLINE_HTML = `<!doctype html>
     <p>CircleChat will reconnect when the network is back.</p>
     <button type="button" onclick="location.reload()">Retry</button>
   </main>
-  <script>window.addEventListener("online", function () { location.reload(); });</script>
+  <script>
+    // The network is fine, so it is the server: it restarts, or a hosted workspace is closed.
+    if (navigator.onLine) {
+      document.querySelector("h1").textContent = "This workspace doesn't answer.";
+      var p = document.querySelector("p");
+      p.textContent = "It may be restarting. This page opens it when it is back.";
+      if (/\\.circlechat\\.co$/.test(location.hostname)) {
+        p.append(" Is it closed? See ");
+        var a = document.createElement("a");
+        a.href = "https://cloud.circlechat.co/dashboard";
+        a.textContent = "your workspace page";
+        p.append(a, ".");
+      }
+    }
+    window.addEventListener("online", function () { location.reload(); });
+    setInterval(function () {
+      fetch("/healthz").then(function (r) { if (r.ok) location.reload(); }, function () {});
+    }, 5000);
+  </script>
 </body>
 </html>`;
 

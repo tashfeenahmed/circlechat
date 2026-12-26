@@ -1970,6 +1970,18 @@ function Hosting() {
   useEffect(() => {
     load();
   }, [load]);
+  // The job ends on the server: look again until it is done. An update restarts the app, so a failed look is normal.
+  const running = h?.busy ?? null;
+  useEffect(() => {
+    if (!running) return;
+    const t = setInterval(() => {
+      api.get<HostingInfo>("/api/hosting/").then((info) => {
+        setH(info);
+        syncHostingState(info);
+      }, () => {});
+    }, 3000);
+    return () => clearInterval(t);
+  }, [running, syncHostingState]);
   const act = async (path: string, ok: string, body: unknown = {}) => {
     if (busyRef.current) return undefined;
     busyRef.current = true;
