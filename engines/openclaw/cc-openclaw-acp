@@ -37,11 +37,12 @@ start_gateway() {
 start_gateway
 # /startupz: the port opens before the agent can take work, and a prompt in between is refused
 until node -e "fetch('http://127.0.0.1:$PORT/startupz').then((r)=>process.exit(r.status===503?1:0),()=>process.exit(1))" 2>/dev/null; do
-  if [ "$(date +%s)" -lt "$GIVE_UP" ] && ! kill -0 "$GW" 2>/dev/null && grep -q "owner heartbeat is fresh" "$LOG"; then
+  STOPPED=0; kill -0 "$GW" 2>/dev/null || STOPPED=1
+  if [ "$(date +%s)" -lt "$GIVE_UP" ] && [ "$STOPPED" = 1 ] && grep -q "owner heartbeat is fresh" "$LOG"; then
     echo "openclaw still sees its last gateway as running; trying again in 5 s" >&2
     sleep 5; start_gateway
-  elif [ "$(date +%s)" -ge "$GIVE_UP" ] || ! kill -0 "$GW" 2>/dev/null; then
-    echo "openclaw gateway did not start" >&2; tail -20 "$LOG" >&2; exit 1
+  elif [ "$(date +%s)" -ge "$GIVE_UP" ] || [ "$STOPPED" = 1 ]; then
+    echo "openclaw gateway did not start" >&2; tail -20 "$LOG" >&2; kill "$GW" 2>/dev/null || true; exit 1
   fi
   sleep 0.5
 done

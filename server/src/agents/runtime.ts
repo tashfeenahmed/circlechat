@@ -2,7 +2,7 @@
 // Agent runtime: one long-lived CLI agent process per agent, talked to over ACP.
 // Sessions are per chat and survive restarts (session/load where supported).
 // Messages arrive through a delivery queue and run one turn at a time.
-import { webDoing, type Doing, type WebUse } from "./doing.ts";
+import { plainDoing, webDoing, type Doing, type WebUse } from "./doing.ts";
 import { spawn, execFile, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { appendFileSync, readFileSync, existsSync, statSync } from "node:fs";
 import { join } from "node:path";
@@ -21,6 +21,7 @@ import { appendToolCall } from "../toollog.ts";
 import { getAutoApprovalsEnabled } from "../approvals.ts";
 import { ModelProxy } from "./modelproxy.ts";
 import { egressDockerArgs, type Egress } from "./egress.ts";
+import { answerOf, tidyAnswer, toolName, type Part } from "./answer.ts";
 import { looksLikeTextToolCall, TOOL_CALL_REMINDER } from "./textcall.ts";
 
 const execFileP = promisify(execFile);
@@ -79,7 +80,7 @@ export class AgentWorker {
   private restartTimer?: NodeJS.Timeout;
   private pumpPromise?: Promise<void>;
   private warmPromise?: Promise<void>;
-  private replyBuf = new Map<string, string>(); // sessionId -> reply text
+  private said = new Map<string, Part[]>(); // sessionId -> what it said in this turn, and the tools in between
   private activeSession?: string;
   private activeChat?: string;
   private activeDelivery?: Delivery;
@@ -124,8 +125,21 @@ export class AgentWorker {
 
   // ---------------------------------------------------------------- status + activity
   markWaiting(waiting: boolean, detail: string): void {
-    if (waiting) this.setState("waiting_approval", detail, this.activeChat);
-    else if (this.status.state === "waiting_approval") this.setState("working", detail, this.activeChat);
+    if (waiting) this.setState("waiting_approval", plainDoing(detail), this.activeChat);
+    else if (this.status.state === "waiting_approval") this.setState("working", plainDoing(detail), this.activeChat);
+  }
+  /** A tool call begins. Short plain words for the live status, only when they change. */
+  using(tool: string, kind = ""): void {
+    const text = plainDoing(tool, kind);
+    if (this.status.state === "working" && this.status.detail !== text) this.setState("working", text, this.activeChat);
+  }
+  /**
+   * The gateway knows the name of our tool when the engine hides it behind one of its own. Only the engine
+   * says where the text ends: its text can still be on the way when the gateway gets the call.
+   */
+  noteOwnTool(tool: string): void {
+    const part = this.activeSession ? this.said.get(this.activeSession)?.at(-1) : undefined;
+    if (part?.tools.length) part.tools.push(tool);
   }
   /** Say in the chat what the agent does right now. */
   show(d: Doing): void {
@@ -796,7 +810,7 @@ export class AgentWorker {
     this.currentRequester = { type: d.fromType, id: d.fromId };
     this.activeSession = session.sessionId;
     this.activeChat = d.chatId;
-    this.replyBuf.set(session.sessionId, "");
+    this.said.set(session.sessionId, []);
     this.setState("working", d.fromType === "user" ? "Reading your message" : d.fromType === "agent" ? "Reading a message" : "Starting", d.chatId);
     this.svc.bus.emitEvent({ type: "typing", chatId: d.chatId, agentId: a.id, on: true });
     this.turnSkills = [];
@@ -829,7 +843,7 @@ export class AgentWorker {
       // A tool call written out as text: nothing ran. Ask once more in the same session.
       if (r.stopReason !== "cancelled" && looksLikeTextToolCall(reply)) {
         this.log({ kind: "lifecycle", text: "the reply was a tool call written as text; asked again" }, d.chatId);
-        this.replyBuf.set(session.sessionId, "");
+        this.said.set(session.sessionId, []);
         const retryTurn = conn.prompt(session.sessionId, TOOL_CALL_REMINDER);
         void retryTurn.catch(() => {});
         r = await Promise.race([retryTurn, timeout]);
@@ -855,11 +869,15 @@ export class AgentWorker {
           this.log({ kind: "lifecycle", text: "nothing to report, so nothing was posted" }, d.chatId);
         } else if (reply) {
           if (d.fromType === "trigger") this.rt.gateway.triggers?.reveal(d.id);
+          // a turn that was cut off may have lost its answer, so everything stays
+          const answer = r.stopReason === "end_turn" ? answerOf(this.said.get(session.sessionId) ?? []) : { text: reply, notes: [] };
+          const n = answer.notes.length;
+          if (n) this.log({ kind: "lifecycle", text: `${n} working note${n === 1 ? " was" : "s were"} left out of the answer` }, d.chatId);
           this.svc.post({
             chatId: d.chatId,
             authorType: "agent",
             authorId: a.id,
-            body: reply,
+            body: tidyAnswer(answer.text),
             hop: d.hop,
             goalId: d.goalId,
             meta: { stopReason: r.stopReason, ...(this.turnSkills.length ? { skills: this.turnSkills } : {}), ...(this.turnWeb.searches || this.turnWeb.sites.length ? { web: this.turnWeb } : {}) },
@@ -899,7 +917,7 @@ export class AgentWorker {
     } finally {
       clearTimeout(timer);
       this.flushStream();
-      this.replyBuf.delete(session.sessionId);
+      this.said.delete(session.sessionId);
       this.activeSession = undefined;
       this.activeDelivery = undefined;
       if (!this.stopping && !this.rt.isShuttingDown) {
@@ -969,7 +987,7 @@ export class AgentWorker {
         a.instructions ? `How you work:\n${a.instructions}` : "",
         [
           "Rules:",
-          "- Chat: your final reply is posted to the chat automatically. Keep it short, friendly, plain and free of decorative emoji. Only @mention another agent when you need them; never reply just to say thanks or OK.",
+          "- Chat: what you write after your last tool call is posted as your answer. Put all of it there, without talk about your steps. Keep it short, friendly, plain and free of decorative emoji. Say \"you\" to the person who asks, not their name. Never show ids or paths on your computer: give the title or the file name, or attach the file. Only @mention another agent when you need them; never reply just to say thanks or OK.",
           "- Memory & history: look back at this chat first, then use chat_search / chat_history before saying you don't know. Use remember / recall for long-term notes, handoff for other agents, and propose_plan / task_* for tasks.",
           "- Files: attachments people send are copied into your inbox/ folder (paths listed under 'Attached files'). Send files from your home or work folder with chat_attach.",
           '- Pages & visuals: use page_create / page_update / page_append / page_replace_section / page_get / page_list / page_comment for living docs and dashboards. Chat and pages render ```mermaid diagrams, ```callout (info/good/warn), and ```chart JSON (bar, line, area, pie, or stat: {"type":"bar","title":"Sales","x":["Mon"],"series":[{"name":"Rev","data":[12]}],"unit":"$"}).',
@@ -1027,7 +1045,7 @@ export class AgentWorker {
     const from =
       d.fromType === "trigger"
         ? `trigger "${d.fromId}"`
-        : `${this.svc.authorName(d.fromType, d.fromId, srcMsg?.meta)} (${d.fromType === "agent" ? "an agent" : "a person"})`;
+        : `${this.svc.authorName(d.fromType, d.fromId, srcMsg?.meta)} (${d.fromType === "agent" ? "an agent" : "a person; answer in the language of this message"})`;
     const msgBody = d.text.startsWith("In reply to ") && d.text.includes("\n") ? d.text.slice(d.text.indexOf("\n") + 1) : d.text;
     if (d.fromType === "user" && mentions(msgBody).some((h) => MENTION_ALL.has(h)) && this.svc.chatAgents(d.chatId).length > 1)
       parts.push("This message went to every agent in the chat at once. Answer only the part that fits your job, keep it short, and don't repeat what the others will say.");
@@ -1076,9 +1094,11 @@ export class AgentWorker {
     return d;
   }
 
-  /** What the agent said in this turn, without the engine's own technical lines. */
+  /** Everything the agent said in this turn, without the engine's own technical lines. */
   private replyText(sessionId: string): string {
-    return (this.replyBuf.get(sessionId) ?? "").replace(ENGINE_NOTICE, "").trim();
+    const parts = this.said.get(sessionId) ?? [];
+    for (const p of parts) p.text = p.text.replace(ENGINE_NOTICE, "");
+    return parts.map((p) => p.text).join("").trim();
   }
 
   private onUpdate(sessionId: string, u: any): void {
@@ -1089,7 +1109,10 @@ export class AgentWorker {
         if (u.content?.type === "text") {
           const text = String(u.content.text).replace(ENGINE_NOTICE, "");
           if (!text) break;
-          this.replyBuf.set(sessionId, (this.replyBuf.get(sessionId) ?? "") + text);
+          const parts = this.said.get(sessionId);
+          const part = parts?.at(-1);
+          if (part && !part.tools.length) part.text += text;
+          else parts?.push({ text, tools: [] });
           this.chunk("message", text);
           if (this.doing) this.show({ kind: "write", text: "Writing the answer" });
         }
@@ -1103,8 +1126,10 @@ export class AgentWorker {
         const own = this.engineWeb(u);
         if (text === "chat_search" && u.rawInput?.query) text = `chat_search "${String(u.rawInput.query).slice(0, 80)}"`;
         this.log({ kind: "tool", text, status: u.status ?? "pending", toolCallId: u.toolCallId, toolKind: u.kind });
+        const tool = toolName(text);
+        this.said.get(sessionId)?.at(-1)?.tools.push(tool || String(u.kind ?? "other"));
         if (own) this.show(own);
-        else if (this.status.state === "working" && !/^web_(search|read)\b/.test(text)) this.setState("working", text || this.status.detail, this.activeChat);
+        else if (!/^web_(search|read)$/.test(tool)) this.using(tool, u.kind);
         break;
       }
       case "tool_call_update": {
@@ -1155,7 +1180,7 @@ export class AgentWorker {
       appendToolCall(this.svc.db, { agentId: a.id, chatId, tool: `sandbox.${kind}`, args: { title }, approval: "auto (sandbox)", status: "ok" });
       return { outcome: "selected", optionId: allowOnce.optionId };
     }
-    this.setState("waiting_approval", title, chatId);
+    this.setState("waiting_approval", plainDoing(toolName(title), kind), chatId);
     const ap = this.svc.createApproval({
       agentId: a.id,
       chatId,
@@ -1172,7 +1197,7 @@ export class AgentWorker {
     if (chatId) this.svc.insertMessage({ chatId, authorType: "system", authorId: "", kind: "approval", body: ap.title, meta: { approvalId: ap.id } });
     const decided: any = await this.rt.waitForApproval(ap.id, ap.expiresAt);
     if (this.stopping || this.rt.isShuttingDown) return { outcome: "cancelled" };
-    this.setState("working", title, chatId);
+    this.setState("working", plainDoing(toolName(title), kind), chatId);
     let opt;
     if (decided.state === "approved") opt = decided.decision === "allow_always" ? (pick(["allow_always"]) ?? allowOnce) : allowOnce;
     else opt = pick(["reject_once"]) ?? pick(["reject_always"]);
@@ -1240,8 +1265,11 @@ export class AgentRuntime {
       if (w && w.status.state !== "stopped") w.markWaiting(waiting, detail);
     };
     gateway.onToolStart = (agentId, tool, args) => {
-      const d = this.shuttingDown ? null : webDoing(tool, args);
-      if (d) this.workers.get(agentId)?.show(d);
+      const w = this.shuttingDown ? undefined : this.workers.get(agentId);
+      const d = webDoing(tool, args);
+      w?.noteOwnTool(tool);
+      if (d) w?.show(d);
+      else w?.using(tool);
     };
     gateway.onToolDone = (agentId, _chatId, tool, args, result, isError) => {
       if (this.shuttingDown) return;

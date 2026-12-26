@@ -559,7 +559,7 @@ test("agent page tools: create (with chat card), update, append, replace_section
     })
   ).json.message;
   const r1 = await agentReply(owner, secretChat.id, pip.id, m1.ts);
-  const pageId = /\((pg_[\w-]+)\)/.exec(r1.body)?.[1];
+  const pageId = /pageId (pg_[\w-]+)/.exec(r1.body)?.[1];
   assert.ok(pageId, `expected page id in: ${r1.body}`);
   assert.match(r1.body, new RegExp(`/pages/${pageId}`));
 

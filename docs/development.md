@@ -88,6 +88,8 @@ It reacts to directives in the message:
 | `!crash` | Exits with code 1 in the middle of the turn. |
 | `!usage <cents>` | Reports a usage update with that cost. |
 | `!say <text>` | Replies with exactly that text. |
+| `!note <text>` | Says that text at once, before the next directive. |
+| `!work <title>` | Reports a tool call of the engine itself, with that title. |
 | `!silent` | Ends the turn without a reply. |
 | anything else | Replies `<name> got: <message>`. |
 

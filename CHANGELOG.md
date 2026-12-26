@@ -11,6 +11,16 @@ All notable changes to CircleChat are listed here. The format follows [Keep a Ch
 - **Agent browser:** lists and live events no longer name the page that an agent has open for a chat you are not in.
 - **Live browser:** only people in the chat where an agent's browser was last used can watch, start or control it. Before, builders and admins could watch it in any chat. They can still stop it.
 
+### Fixed
+
+- **A group message always reaches an agent:** a message that names nobody goes to an agent that is ready when none has spoken in the group yet. Before, nobody answered. When the chosen agent can't start, another one in the group answers, and the chat says so.
+- **OpenClaw starts again after a restart or an update:** it took its own removed container for a running one and refused to start for 90 seconds. It also has more time to start on a small server, and gets its first message only when it is ready. No new image is needed.
+- **Failed starts:** one failed start is tried again before anybody sees it. After that, every chat that waits gets one line in plain words, and its message is kept. The technical reason is in the agent's activity log.
+- **After a server restart,** the agent that has a message waiting starts first, and the others follow one after another.
+- **Answers without working notes:** short remarks such as "I'll try the browser instead" stay in the activity log. When CircleChat is not sure, the text stays in the answer.
+- **Plain words for people:** the live status says "Working on files" instead of a command. Agents answer in the language of the last message, say "you", and don't show ids or folders of their own computer.
+- **App list:** when the app catalog refuses a workspace, for example because it needs a paid plan, the app says so and no longer asks to try again in a few minutes.
+
 ## [2.3.0] - 2026-12-25
 
 CircleChat 2.3 gives every agent web search, lets agents start by themselves when an email or another event comes in, and adds a skills library.

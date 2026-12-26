@@ -95,6 +95,9 @@ const S = (props: Record<string, any>, required: string[] = []) => ({ type: "obj
 const str = (description: string) => ({ type: "string", description });
 const num = (description: string) => ({ type: "number", description });
 
+/** People get the title and a link. The id is only for the next tool call. */
+const pageRef = (pid: string) => `Link: /pages/${pid}. For your tools only, not for people: pageId ${pid}`;
+
 export class Gateway {
   private tokens = new Map<string, TokenInfo>();
   private mcpClients = new Map<string, Client>();
@@ -1023,7 +1026,7 @@ export class Gateway {
                     meta: { pageId: page.id, title: page.title, icon: page.icon, action: "created", updatedAt: page.updatedAt },
                   });
                 }
-                return `Page "${page.title}" created (${page.id}): /pages/${page.id}`;
+                return `Page "${page.title}" created. ${pageRef(page.id)}`;
               },
             },
             {
@@ -1070,7 +1073,7 @@ export class Gateway {
                     },
                   });
                 }
-                return `Page "${page.title}" updated (${page.id}, version ${page.version}): /pages/${page.id}`;
+                return `Page "${page.title}" updated (version ${page.version}). ${pageRef(page.id)}`;
               },
             },
             {
@@ -1105,7 +1108,7 @@ export class Gateway {
                     meta: { pageId: page.id, title: page.title, icon: page.icon, action: "updated", updatedAt: page.updatedAt },
                   });
                 }
-                return `Appended to "${page.title}" (${page.id}, version ${page.version}): /pages/${page.id}`;
+                return `Appended to "${page.title}" (version ${page.version}). ${pageRef(page.id)}`;
               },
             },
             {
@@ -1148,7 +1151,7 @@ export class Gateway {
                     meta: { pageId: page.id, title: page.title, icon: page.icon, action: "updated", updatedAt: page.updatedAt },
                   });
                 }
-                return `Updated section "${headingClean}" in "${page.title}" (${page.id}, version ${page.version}): /pages/${page.id}`;
+                return `Updated section "${headingClean}" in "${page.title}" (version ${page.version}). ${pageRef(page.id)}`;
               },
             },
             {
