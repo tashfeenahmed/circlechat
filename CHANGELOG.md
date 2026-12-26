@@ -21,6 +21,22 @@ All notable changes to CircleChat are listed here. The format follows [Keep a Ch
 - **Plain words for people:** the live status says "Working on files" instead of a command. Agents answer in the language of the last message, say "you", and don't show ids or folders of their own computer.
 - **App list:** when the app catalog refuses a workspace, for example because it needs a paid plan, the app says so and no longer asks to try again in a few minutes.
 
+### Chats
+
+- **The chat keeps its place:** a long answer, a picture or a diagram that arrives while you are at the end stays in view, also when another tab was in front. Only your own scrolling stops it. When you read further up you are not moved, and a **New messages** button takes you to the end. What you send yourself is always in view. A lost connection no longer moves you or drops earlier messages you loaded.
+- **Typing is shown when you open a chat in the middle of an answer**, and a typing bubble left over from a lost connection goes away.
+- **The first chat opens on a phone:** a new person with one chat goes straight into it once. Back goes to the list.
+- **No starter tasks under your own words:** messages written on the setup page count as yours.
+- **See why an agent is stuck:** the **Now** strip has **See why**, with the reason and **Try again**.
+- **Previews keep names as they are:** `new_year_plan.pdf` no longer loses its underscores in the chat list.
+
+### Everywhere
+
+- **Keyboard and screen readers:** rows in Chats, Agents, Needs you, Memory, Search and Settings, the agent chips and the mention list can be reached, read out and opened without a mouse. Tab starts inside an open window.
+- **Tasks of a plan are in the plan's order** on the board.
+- **Phones:** the custom domain row in **Settings, Hosting** and the engines list no longer squeeze their text.
+- **Words that are true:** the first words of a new agent, where to attach a file, credits in **Settings, Models and keys**, and the version on the sign-in, invite and password pages.
+
 ## [2.3.0] - 2026-12-25
 
 CircleChat 2.3 gives every agent web search, lets agents start by themselves when an email or another event comes in, and adds a skills library.

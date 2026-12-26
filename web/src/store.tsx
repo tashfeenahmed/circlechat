@@ -366,7 +366,7 @@ export function StoreProvider(props: { me: User; workspace: string; version: str
       }
     }
     if (e.type === "message" || e.type === "chat") {
-      if (e.type === "message" && e.message.authorType === "user" && e.message.authorId === me.id) {
+      if (e.type === "message" && e.message.authorType === "user" && e.message.authorId === me.id && !e.message.meta?.firstTask) {
         setHasSentMessages(true);
       }
       clearTimeout(chatReload.current);

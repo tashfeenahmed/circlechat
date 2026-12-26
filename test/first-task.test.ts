@@ -39,6 +39,7 @@ test("starter helpers: a started task leaves the list, and does not count as the
   assert.deepEqual(startersToShow(["plan-week"]).map((t) => t.id), ["summarise-link", "draft-reply"]);
   assert.equal(startersToShow([]).length, 3);
   assert.equal(isOwnWords({ authorType: "user", authorId: "u1", meta: { firstTask: "plan-week" } }, "u1"), false);
+  assert.equal(isOwnWords({ authorType: "user", authorId: "u1", meta: { firstTask: "own", setupId: "m-1" } }, "u1"), true, "written on the setup page");
   assert.equal(isOwnWords({ authorType: "user", authorId: "u1", meta: {} }, "u1"), true);
   assert.equal(isOwnWords({ authorType: "user", authorId: "u2", meta: {} }, "u1"), false);
 });

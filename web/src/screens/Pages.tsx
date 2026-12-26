@@ -32,7 +32,7 @@ import { Markdown, extractLocalMdImages } from "../ui/Markdown.tsx";
 import { isMarkdownSemanticallyEqual, threeWayMergePage } from "../ui/pageMerge.ts";
 import type { PageBlockEditorHandle } from "../ui/PageBlockEditor.tsx";
 import { AgentAv, Empty, Filters, Icon, Modal, Seg, UserAv, ago, dayLabel } from "../ui/ui.tsx";
-import { MentionPopover, chatTitle, detectMentionQuery, filterMentionAgents, type MentionQuery } from "./Chats.tsx";
+import { MentionPopover, chatTitle, detectMentionQuery, filterMentionAgents, mentionAria, type MentionQuery } from "./Chats.tsx";
 
 const LazyPageBlockEditor = lazy(() =>
   import("../ui/PageBlockEditor.tsx").then((m) => ({ default: m.PageBlockEditor })),
@@ -2057,6 +2057,7 @@ function PageCommentsPanel({
             onKeyDown={onKeyDown}
             placeholder={chatAgents.length ? "Add a comment or @mention" : "Add a comment"}
             aria-label="Add a comment"
+            {...mentionAria(!!mention && mentionMatches.length > 0, sel)}
           />
           <button type="submit" className="round send" aria-label="Send comment" disabled={sending || !text.trim()}>
             <Icon n="send" size="sm" />

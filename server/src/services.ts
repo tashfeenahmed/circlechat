@@ -409,9 +409,11 @@ export class Services {
     this.db.prepare("INSERT OR IGNORE INTO chat_starters_hidden(chat_id, user_id, ts) VALUES(?,?,?)").run(cid, uid, now());
   }
   userHasSentInChat(cid: string, uid: string): boolean {
-    // a first task the workspace started for its owner does not count as the person writing
+    // a first task the workspace started for its owner does not count as the person writing; what they wrote on the setup page does
     return !!this.db
-      .prepare("SELECT 1 FROM messages WHERE chat_id = ? AND author_type = 'user' AND author_id = ? AND json_extract(meta, '$.firstTask') IS NULL LIMIT 1")
+      .prepare(
+        "SELECT 1 FROM messages WHERE chat_id = ? AND author_type = 'user' AND author_id = ? AND (json_extract(meta, '$.firstTask') IS NULL OR json_extract(meta, '$.setupId') IS NOT NULL) LIMIT 1",
+      )
       .get(cid, uid);
   }
   userHasSentAnywhere(uid: string): boolean {
@@ -1293,8 +1295,8 @@ export class Services {
   }
   tasks(chatId?: string): any[] {
     const rows = chatId
-      ? this.db.prepare("SELECT id FROM tasks WHERE chat_id = ? ORDER BY created_at").all(chatId)
-      : this.db.prepare("SELECT id FROM tasks ORDER BY created_at").all();
+      ? this.db.prepare("SELECT id FROM tasks WHERE chat_id = ? ORDER BY created_at, rowid").all(chatId)
+      : this.db.prepare("SELECT id FROM tasks ORDER BY created_at, rowid").all();
     return (rows as any[]).map((r) => this.task(r.id));
   }
   updateTask(tid: string, patch: { status?: string; title?: string; assigneeType?: string; assigneeId?: string; description?: string; priority?: string }): any {
@@ -1396,7 +1398,7 @@ export class Services {
   refreshPlanCard(planId: string): void {
     const msg = this.db.prepare("SELECT id FROM messages WHERE kind = 'plan' AND json_extract(meta, '$.planId') = ?").get(planId) as any;
     if (!msg) return;
-    const steps = (this.db.prepare("SELECT id FROM tasks WHERE plan_id = ? ORDER BY created_at").all(planId) as any[]).map((r) => this.task(r.id));
+    const steps = (this.db.prepare("SELECT id FROM tasks WHERE plan_id = ? ORDER BY created_at, rowid").all(planId) as any[]).map((r) => this.task(r.id));
     this.updateMessageMeta(msg.id, { steps });
   }
 

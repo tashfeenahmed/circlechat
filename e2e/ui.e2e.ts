@@ -2534,7 +2534,7 @@ test("Agent browser: settings, website logins with 2FA, live Browser tab, take c
   await page.type("#lgn-user", "ops@lumen.test");
   await page.type("#lgn-pass", "secret-stripe-pw");
   await page.type("#lgn-totp", "JBSWY3DPEHPK3PXP");
-  const [pipChip] = await page.$$("xpath/.//div[contains(@class,'modal')]//span[contains(@class,'chip') and contains(., 'Pip')]");
+  const [pipChip] = await page.$$("xpath/.//div[contains(@class,'modal')]//button[contains(@class,'chip') and contains(., 'Pip')]");
   assert.ok(pipChip, "Pip chip in login modal");
   await pipChip.click();
   const [submitLogin] = await page.$$("xpath/.//div[contains(@class,'modal')]//button[contains(., 'Add login')]");
