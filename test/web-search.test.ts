@@ -330,8 +330,9 @@ test("Hermes uses CircleChat's search, and its own technical lines stay out of t
     hermes.launch({ agentId: "a", handle: "a", home, work: join(home, "work"), model: "m", sandbox: "docker", webSearch });
     return readFileSync(join(home, ".hermes", "config.yaml"), "utf8");
   };
-  assert.match(config(true), /\nagent:\n {2}disabled_toolsets: \[web, search\]/);
-  assert.doesNotMatch(config(false), /disabled_toolsets/, "with our search off, Hermes keeps its own");
+  // Always off: its own app sign-in (hangs without its window), and search and memory over all chats
+  assert.match(config(true), /\nagent:\n {2}disabled_toolsets: \[connections, session_search, memory, web, search\]/);
+  assert.match(config(false), /disabled_toolsets: \[connections, session_search, memory\]\n/, "with our search off, Hermes keeps its own");
 
   const h = await startApp();
   try {

@@ -212,7 +212,11 @@ export const ENGINES: EngineDef[] = [
           `  cwd: ${JSON.stringify(workFor(ctx))}`,
           "approvals:",
           "  mode: manual",
-          ctx.webSearch ? "agent:\n  disabled_toolsets: [web, search]" : "",
+          // Hermes tools that go around CircleChat. connections: its own app sign-in, which waits for a
+          // window that is not here, so the turn hangs (ours is app_connect). session_search and memory:
+          // they see every chat of the agent, so a private chat could come up in a group
+          // (ours are chat_search, remember and recall).
+          `agent:\n  disabled_toolsets: [connections, session_search, memory${ctx.webSearch ? ", web, search" : ""}]`,
           "",
         ]
           .filter(Boolean)
