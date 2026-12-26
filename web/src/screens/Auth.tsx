@@ -14,6 +14,7 @@ const OAUTH_ERROR_TEXT: Record<string, string> = {
   invite_invalid: "This invite link is no longer valid.",
   email_mismatch: "That account uses a different email address from this invite.",
   account_exists: "An account with that email already exists. Sign in instead.",
+  left: "This account can't sign in here any more. Ask an admin for a new invite.",
   rate_limited: "Too many tries. Wait a few minutes and try again.",
   failed: "Sign-in failed. Please try again.",
 };

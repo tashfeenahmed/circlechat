@@ -473,7 +473,7 @@ export class ChatApps {
   }
 
   private async teamsConnected(tenantId: string, userId: string): Promise<void> {
-    const admin = this.db.prepare("SELECT 1 FROM users WHERE id = ? AND role IN ('owner','admin')").get(userId);
+    const admin = this.db.prepare("SELECT 1 FROM users WHERE id = ? AND role IN ('owner','admin') AND left_at IS NULL").get(userId);
     if (!admin) return void (await this.cloud("/teams", "DELETE"));
     this.save({ app: "teams", external_id: tenantId, name: "Microsoft Teams", secret_id: "", bot_user_id: "", created_by: userId });
   }
@@ -518,7 +518,7 @@ export class ChatApps {
     const agent = this.agentFor(l);
     if (!agent) return "";
     // The admin who connected the app sees the chat; more people can be added there.
-    const owner = this.db.prepare("SELECT id FROM users WHERE id = ?").get(l.created_by) ?? this.db.prepare("SELECT id FROM users WHERE role = 'owner'").get();
+    const owner = this.db.prepare("SELECT id FROM users WHERE id = ? AND left_at IS NULL").get(l.created_by) ?? this.db.prepare("SELECT id FROM users WHERE role = 'owner'").get();
     const ownerId = String((owner as { id?: string } | undefined)?.id ?? "");
     const members: { type: "user" | "agent"; id: string }[] = [{ type: "agent", id: agent.id }];
     if (ownerId) members.push({ type: "user", id: ownerId });

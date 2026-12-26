@@ -89,8 +89,9 @@ function useSocket(enabled: boolean, onOpen: () => void): boolean {
         }
         for (const l of [...listeners]) l(e);
       };
-      ws.onclose = () => {
+      ws.onclose = (ev) => {
         setUp(false);
+        if (ev.code === 4001) window.dispatchEvent(new CustomEvent("cc:signedout")); // removed from the workspace
         if (stop) return;
         timer = window.setTimeout(connect, delay);
         delay = Math.min(delay * 2, 10_000);
@@ -114,7 +115,10 @@ interface Store {
   workspace: string;
   version: string;
   agents: Agent[];
+  /** People who work here now. */
   users: User[];
+  /** People who left. Only for their names next to old work, never as a choice. */
+  former: User[];
   chats: Chat[];
   pending: Approval[];
   online: boolean;
@@ -183,6 +187,7 @@ export function StoreProvider(props: { me: User; workspace: string; version: str
   const [workspace, setWorkspace] = useState(props.workspace);
   const [agents, setAgents] = useState<Agent[]>([]);
   const [users, setUsers] = useState<User[]>([]);
+  const [former, setFormer] = useState<User[]>([]);
   const [chats, setChats] = useState<Chat[]>([]);
   const [pending, setPending] = useState<Approval[]>([]);
   const [toastMsg, setToast] = useState<{ msg: string; bad: boolean } | null>(null);
@@ -310,7 +315,11 @@ export function StoreProvider(props: { me: User; workspace: string; version: str
   const fail = useCallback((e: unknown) => toast(e instanceof Error ? e.message : String(e), true), [toast]);
 
   const reloadAgents = useCallback(async () => setAgents((await api.get("/api/agents")).agents), []);
-  const reloadUsers = useCallback(async () => setUsers((await api.get("/api/users")).users), []);
+  const reloadUsers = useCallback(async () => {
+    const r = await api.get<{ users: User[]; former?: User[] }>("/api/users");
+    setUsers(r.users);
+    setFormer(r.former ?? []);
+  }, []);
   const reloadChats = useCallback(async () => {
     const r = await api.get<{ chats: Chat[]; hasSentMessages?: boolean }>("/api/chats");
     setChats(r.chats);
@@ -355,6 +364,7 @@ export function StoreProvider(props: { me: User; workspace: string; version: str
       setAgents((list) =>
         list.map((a) => (a.id === e.agentId && a.browser ? { ...a, browser: { ...a.browser, currentAction: e.action } } : a)),
       );
+    if (e.type === "person") reloadUsers().catch(() => {});
     if (e.type === "approval") {
       setPending((list) => {
         const rest = list.filter((x) => x.id !== e.approval.id);
@@ -397,6 +407,7 @@ export function StoreProvider(props: { me: User; workspace: string; version: str
       version: props.version,
       agents,
       users,
+      former,
       chats,
       pending,
       online,
@@ -405,7 +416,7 @@ export function StoreProvider(props: { me: User; workspace: string; version: str
       toast,
       fail,
       agent: (id) => agents.find((a) => a.id === id || a.handle === id),
-      user: (id) => users.find((u) => u.id === id),
+      user: (id) => users.find((u) => u.id === id) ?? former.find((u) => u.id === id),
       chat: (id) => chats.find((c) => c.id === id),
       reloadAgents,
       reloadUsers,
@@ -437,7 +448,7 @@ export function StoreProvider(props: { me: User; workspace: string; version: str
       hostingNotices,
       syncHostingState,
     }),
-    [me, isAdmin, workspace, props.version, props.hosted, agents, users, chats, pending, online, path, go, toast, fail, reloadAgents, reloadUsers, reloadChats, reloadPending, openChatId, drafts, typingDraftChatId, setDraft, clearDraft, clearAllDrafts, voiceSettings, updateVoiceSettings, browserPrefs, updateBrowserPrefs, pipBrowser, autoApprovalsEnabled, startersEnabled, hasSentMessages, hostingNotices, syncHostingState],
+    [me, isAdmin, workspace, props.version, props.hosted, agents, users, former, chats, pending, online, path, go, toast, fail, reloadAgents, reloadUsers, reloadChats, reloadPending, openChatId, drafts, typingDraftChatId, setDraft, clearDraft, clearAllDrafts, voiceSettings, updateVoiceSettings, browserPrefs, updateBrowserPrefs, pipBrowser, autoApprovalsEnabled, startersEnabled, hasSentMessages, hostingNotices, syncHostingState],
   );
   return (
     <Ctx.Provider value={value}>

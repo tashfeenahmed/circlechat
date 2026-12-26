@@ -4,6 +4,10 @@ All notable changes to CircleChat are listed here. The format follows [Keep a Ch
 
 ## [Unreleased]
 
+### Added
+
+- **Remove a person:** owners and admins can remove somebody who left the company, in People. That person is signed out everywhere at once and can't come back in with a password, Google, an API key or an old link. Agents stop using their own apps and saved logins, and schedules they asked for are paused until somebody else turns them on. Their messages, files, tasks and pages stay under their name. An invite to the same address brings the same person back.
+
 ### Security
 
 - **Email from a connected Gmail or Outlook asks first, also in "Work on its own":** the always-ask rule for email only knew the workspace mailbox.

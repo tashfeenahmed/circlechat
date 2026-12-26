@@ -2,7 +2,7 @@
 // Website logins and 2FA secrets stored in the encrypted vault.
 // Values are write-only via the API; agents never see passwords or TOTP secrets.
 import type { DB } from "./db.ts";
-import { json, now } from "./db.ts";
+import { hasLeft, json, now, userName } from "./db.ts";
 import { id, type Vault } from "./crypto.ts";
 import { isBlockedHost, normalizeHost } from "./browser/ipfilter.ts";
 import { parseTotpInput, type TotpAlgo } from "./totp.ts";
@@ -22,6 +22,8 @@ export interface LoginSummary {
   updatedAt: number;
   lastUsedAt: number | null;
   lastUsedBy: string;
+  /** Who saved it, when that person has left: no agent can use it until somebody saves the password again. */
+  leftBy?: string;
 }
 
 export interface DecryptedLogin {
@@ -98,16 +100,19 @@ export class LoginVault {
   }
 
   list(): LoginSummary[] {
-    return (this.db.prepare("SELECT * FROM logins ORDER BY name COLLATE NOCASE, created_at").all() as any[]).map(toSummary);
+    return (this.db.prepare("SELECT * FROM logins ORDER BY name COLLATE NOCASE, created_at").all() as any[]).map((r) => this.summary(r));
   }
 
   listForAgent(agentId: string): LoginSummary[] {
-    return this.list().filter((l) => l.agents.includes(agentId));
+    return this.list().filter((l) => l.agents.includes(agentId) && !l.leftBy);
   }
 
   get(loginId: string): LoginSummary | undefined {
     const r = this.db.prepare("SELECT * FROM logins WHERE id = ?").get(loginId) as any;
-    return r ? toSummary(r) : undefined;
+    return r ? this.summary(r) : undefined;
+  }
+  private summary(r: any): LoginSummary {
+    return { ...toSummary(r), ...(hasLeft(this.db, r.created_by) ? { leftBy: userName(this.db, r.created_by) || "Someone" } : {}) };
   }
 
   private sanitizeAgents(raw: unknown): string[] {
@@ -169,6 +174,7 @@ export class LoginVault {
   update(
     loginId: string,
     patch: { name?: string; host?: string; username?: string; password?: string; totpSecret?: string; clearTotp?: boolean; notes?: string; agents?: string[] },
+    userId = "",
   ): LoginSummary {
     const r = this.db.prepare("SELECT * FROM logins WHERE id = ?").get(loginId) as any;
     if (!r) throw new Error("login not found");
@@ -180,9 +186,12 @@ export class LoginVault {
     if (!username) throw new Error("username is required");
 
     let passwordEnc = r.password_enc;
+    let createdBy = r.created_by;
     if (typeof patch.password === "string" && patch.password.length > 0) {
       if (patch.password.length > 1000) throw new Error("password is too long");
       passwordEnc = this.seal(patch.password);
+      // a new password from somebody who works here: the login is theirs now
+      if (userId && hasLeft(this.db, createdBy)) createdBy = userId;
     }
 
     let totpEnc = r.totp_secret_enc;
@@ -208,10 +217,10 @@ export class LoginVault {
     this.db
       .prepare(
         `UPDATE logins
-            SET name = ?, host = ?, username = ?, password_enc = ?, totp_secret_enc = ?, totp_digits = ?, totp_period = ?, totp_algo = ?, notes = ?, agents = ?, updated_at = ?
+            SET name = ?, host = ?, username = ?, password_enc = ?, totp_secret_enc = ?, totp_digits = ?, totp_period = ?, totp_algo = ?, notes = ?, agents = ?, created_by = ?, updated_at = ?
           WHERE id = ?`,
       )
-      .run(name, host, username, passwordEnc, totpEnc, totpDigits, totpPeriod, totpAlgo, notes, JSON.stringify(agents), now(), loginId);
+      .run(name, host, username, passwordEnc, totpEnc, totpDigits, totpPeriod, totpAlgo, notes, JSON.stringify(agents), createdBy, now(), loginId);
     return this.get(loginId)!;
   }
 
@@ -229,6 +238,7 @@ export class LoginVault {
     if (!r) throw new Error("No such saved login");
     const allowed = json<string[]>(r.agents, []);
     if (!allowed.includes(agentId)) throw new Error("You are not allowed to use that login");
+    if (hasLeft(this.db, r.created_by)) throw new Error("The person who saved this login has left, so it can't be used. Ask a builder or an admin to save the password again in Settings, Website logins.");
     const password = this.open(r.password_enc);
     const hasTotp = !!r.totp_secret_enc;
     const totp = hasTotp

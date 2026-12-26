@@ -3,7 +3,7 @@
 //  - webhook: POST /hooks/<id>, optional HMAC signature (GitHub-style), optional filter
 //  - schedule: 5-field cron ("30 8 * * 1-5")
 import type { DB } from "./db.ts";
-import { json, now } from "./db.ts";
+import { hasLeft, isActiveUser, json, now, userName } from "./db.ts";
 import { id, hmac, safeEqual } from "./crypto.ts";
 import type { Services, Delivery } from "./services.ts";
 import {
@@ -26,7 +26,7 @@ import {
 
 import { eventPrompt, eventSummary, type EventConfig } from "./events.ts";
 
-export type PausedReason = "" | "failures" | "ended" | "user";
+export type PausedReason = "" | "failures" | "ended" | "user" | "left";
 export const MAX_FAIL_STREAK = 5;
 export const MAX_AGENT_SCHEDULES_PER_CHAT = 20;
 export const MAX_AGENT_SCHEDULES_PER_WORKSPACE = 100;
@@ -274,6 +274,7 @@ export class Triggers {
     }
     if (!this.svc.agent(t.agentId)) throw new Error("unknown agent");
     if (!this.svc.chat(t.chatId)) throw new Error("unknown chat");
+    if (this.whoLeft({ requestedBy: t.requestedBy ?? "", createdByType: t.createdByType ?? "user", createdById: t.createdById ?? "" })) throw new Error("The person who asked for this has left the workspace");
     if (!this.svc.isMember(t.chatId, "agent", t.agentId)) throw new Error("that agent is not in that chat");
     const pausedReason: PausedReason = t.pausedReason ?? (enabled ? "" : "user");
     const createdByType = t.createdByType === "agent" ? "agent" : "user";
@@ -315,7 +316,42 @@ export class Triggers {
     this.emitTrigger(created);
     return created;
   }
-  update(tid: string, patch: Partial<Trigger> & { watch?: WatchPatch | null }): Trigger {
+  /** The person this one works for, when they have left the workspace. Then it must not run. */
+  whoLeft(t: Pick<Trigger, "requestedBy" | "createdByType" | "createdById">): string {
+    if (hasLeft(this.db, t.requestedBy)) return t.requestedBy;
+    return t.createdByType === "user" && hasLeft(this.db, t.createdById) ? t.createdById : "";
+  }
+  /** Pause everything this person asked for or made. Somebody else can turn it on again, and then it is theirs. */
+  pauseFor(uid: string): number {
+    const mine = this.list().filter((t) => t.enabled && this.whoLeft(t) === uid);
+    for (const t of mine) {
+      this.update(t.id, { enabled: false, pausedReason: "left" });
+      if (!this.svc.chat(t.chatId)?.members.some((m: { type: string }) => m.type === "user")) continue; // nobody there to read it
+      this.svc.insertMessage({
+        chatId: t.chatId,
+        authorType: "system",
+        authorId: "",
+        kind: "system",
+        body: `Paused ${t.name} because ${userName(this.db, uid)} left. Resume it to keep it running.`,
+        meta: { reason: "trigger_paused", triggerId: t.id, triggerName: t.name, resumed: false },
+      });
+    }
+    return mine.length;
+  }
+  /** Somebody turns on what a person who left had asked for: from now on it works for them. */
+  private takeOver(t: Trigger, by: string): void {
+    const gone = this.whoLeft(t);
+    if (!gone) return;
+    const name = userName(this.db, gone);
+    if (!isActiveUser(this.db, by)) throw new Error(`${name} asked for this and has left. Somebody else must turn it on.`);
+    if (t.event) {
+      const c = this.db.prepare("SELECT identity, owner_user_id FROM connections WHERE id = ?").get(t.event.connectionId) as { identity: string; owner_user_id: string } | undefined;
+      if (c?.identity === "user" && c.owner_user_id !== by) throw new Error(`This uses ${name}'s own ${t.event.appName} account, and ${name} has left. Delete it and make a new one with another account.`);
+    }
+    this.db.prepare("UPDATE triggers SET requested_by = ?, created_by_id = CASE WHEN created_by_type = 'user' THEN ? ELSE created_by_id END WHERE id = ?").run(by, by, t.id);
+  }
+  /** `by`: the person who makes this change, if it is one. */
+  update(tid: string, patch: Partial<Trigger> & { watch?: WatchPatch | null }, by = ""): Trigger {
     const t = this.get(tid);
     if (!t) throw new Error("no such trigger");
     const tz = patch.tz !== undefined ? String(patch.tz).trim() : t.tz;
@@ -412,6 +448,7 @@ export class Triggers {
       if (!this.svc.chat(n.chatId)) throw new Error("unknown chat");
       if (!this.svc.isMember(n.chatId, "agent", n.agentId)) throw new Error("that agent is not in that chat");
     }
+    if (enabled && !t.enabled) this.takeOver(t, by);
     const clearLast = patch.schedule !== undefined || patch.tz !== undefined || patch.runAt !== undefined || patch.watch !== undefined;
     this.db
       .prepare(
@@ -578,6 +615,7 @@ export class Triggers {
     chatId: string,
     tid: string,
     input: { name?: string; prompt?: string; cron?: string; at?: string; watch?: WatchPatch; tz?: string; until?: string; enabled?: boolean; quiet?: boolean },
+    by = "",
   ): Trigger {
     const t = this.get(tid);
     if (!t || t.chatId !== chatId || t.createdByType !== "agent" || t.createdById !== agentId) {
@@ -656,7 +694,7 @@ export class Triggers {
       patch.enabled = !!input.enabled;
       if (patch.enabled && !t.enabled) this.checkAgentQuota(chatId, tid);
     }
-    return this.update(tid, patch);
+    return this.update(tid, patch, by);
   }
 
   deleteByAgent(agentId: string, chatId: string, tid: string): Trigger {
@@ -757,6 +795,7 @@ export class Triggers {
     if (!r) throw new Error("no such run");
     const t = this.get(r.trigger_id);
     if (!t) throw new Error("trigger is gone");
+    this.stillAsked(t);
     const payload = json<any>(r.payload, {});
     if (t.event) this.fire(t, payload, true, false, eventPrompt(t, payload), eventSummary(payload));
     else this.fire(t, payload, true);
@@ -811,10 +850,20 @@ export class Triggers {
     this.db.prepare("UPDATE triggers SET event_config = ?, event_remote = ? WHERE id = ?").run(JSON.stringify(event), remote, tid);
   }
 
+  private stillAsked(t: Trigger): void {
+    const gone = this.whoLeft(t);
+    if (gone) throw new Error(`${userName(this.db, gone)} asked for this and has left. Resume it first, then it works for you.`);
+  }
+
   fire(t: Trigger, payload: any, replay = false, isFinal = false, overrideText?: string, overrideSummary?: string): boolean {
     const baseText = overrideText !== undefined ? overrideText : render(t.prompt, payload);
     const text = [baseText, isFinal ? `Note: This is the final scheduled run for "${t.name}".` : "", t.quiet ? QUIET_RULE : ""].filter(Boolean).join("\n\n");
     const summary = overrideSummary !== undefined ? overrideSummary : summarize(payload);
+    // removed while this run was on its way
+    if (this.whoLeft(t)) {
+      this.noteSkipped(t.id, "the person who asked for this has left");
+      return false;
+    }
     // Check target chat and agent before queueing so broken targets fail cleanly with a reason.
     const preErr = !this.svc.chat(t.chatId)
       ? "chat not found"
@@ -850,6 +899,7 @@ export class Triggers {
     if (this.stopped) return { status: "unchanged", checkedAt };
     const t = this.get(tid);
     if (!t || !t.watchUrl || !t.watchConfig) throw new Error("no such page watch");
+    this.stillAsked(t);
     if (this.inFlightWatches.has(tid)) {
       return { status: "error", checkedAt, error: "A check is already running" };
     }

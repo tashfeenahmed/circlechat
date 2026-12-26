@@ -187,6 +187,9 @@ export const CANT_ANSWER = 10;
 
 export type DeliveryListener = (d: Delivery) => void;
 
+/** A person who left may still have a row in chat_members, so they find their own chats when they come back. */
+const STILL_HERE = "NOT EXISTS (SELECT 1 FROM users u WHERE m.member_type = 'user' AND u.id = m.member_id AND u.left_at IS NOT NULL)";
+
 export class Services {
   private deliveryListeners: DeliveryListener[] = [];
   /** How ready an agent is to answer, set by the runtime: lower is better, CANT_ANSWER and up can't. */
@@ -293,13 +296,13 @@ export class Services {
   chat(cid: string): any {
     const c = this.db.prepare("SELECT * FROM chats WHERE id = ?").get(cid) as any;
     if (!c) return undefined;
-    const members = this.db.prepare("SELECT member_type AS type, member_id AS id FROM chat_members WHERE chat_id = ?").all(cid);
+    const members = this.db.prepare(`SELECT m.member_type AS type, m.member_id AS id FROM chat_members m WHERE m.chat_id = ? AND ${STILL_HERE}`).all(cid);
     // "slack" or "teams" when this chat is a thread there (one-click chat apps)
     const source = (this.db.prepare("SELECT app FROM chat_app_threads WHERE chat_id = ?").get(cid) as { app: string } | undefined)?.app;
     return { id: c.id, kind: c.kind, name: c.name, createdAt: c.created_at, members, ...(source ? { source } : {}) };
   }
   isMember(cid: string, type: "user" | "agent", mid: string): boolean {
-    return !!this.db.prepare("SELECT 1 FROM chat_members WHERE chat_id = ? AND member_type = ? AND member_id = ?").get(cid, type, mid);
+    return !!this.db.prepare(`SELECT 1 FROM chat_members m WHERE m.chat_id = ? AND m.member_type = ? AND m.member_id = ? AND ${STILL_HERE}`).get(cid, type, mid);
   }
   addMember(cid: string, type: "user" | "agent", mid: string): void {
     this.db.prepare("INSERT OR IGNORE INTO chat_members(chat_id, member_type, member_id) VALUES(?,?,?)").run(cid, type, mid);

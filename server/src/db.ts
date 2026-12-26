@@ -13,6 +13,7 @@ CREATE TABLE IF NOT EXISTS users (
   id TEXT PRIMARY KEY, email TEXT UNIQUE NOT NULL, name TEXT NOT NULL,
   pass_hash TEXT NOT NULL, role TEXT NOT NULL CHECK (role IN ('owner','admin','builder','member')),
   tz TEXT NOT NULL DEFAULT '',
+  left_at INTEGER, left_by TEXT NOT NULL DEFAULT '', -- set when an admin removed this person (people.ts)
   created_at INTEGER NOT NULL
 );
 CREATE TABLE IF NOT EXISTS sessions (token TEXT PRIMARY KEY, user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE, expires_at INTEGER NOT NULL);
@@ -579,6 +580,8 @@ const ADDED_COLUMNS: [table: string, column: string, definition: string][] = [
   ["agent_sessions", "skills_seen", "TEXT NOT NULL DEFAULT ''"],
   ["agent_sessions", "briefed", "TEXT NOT NULL DEFAULT ''"],
   ["chat_app_links", "app_secret_id", "TEXT NOT NULL DEFAULT ''"],
+  ["users", "left_at", "INTEGER"],
+  ["users", "left_by", "TEXT NOT NULL DEFAULT ''"],
 ];
 
 function addMissingColumns(db: DB): void {
@@ -599,6 +602,18 @@ export function openDb(path: string): DB {
 
 export function now(): number {
   return Date.now();
+}
+
+/** Was this person removed from the workspace? False for ids that are not a person here, like slack:U1. */
+export function hasLeft(db: DB, userId: string): boolean {
+  return !!userId && !!db.prepare("SELECT 1 FROM users WHERE id = ? AND left_at IS NOT NULL").get(userId);
+}
+/** Is this a person who works here now? Ask this, not only "is there a row", before giving somebody a right. */
+export function isActiveUser(db: DB, userId: string): boolean {
+  return !!userId && !!db.prepare("SELECT 1 FROM users WHERE id = ? AND left_at IS NULL").get(userId);
+}
+export function userName(db: DB, userId: string): string {
+  return (db.prepare("SELECT name FROM users WHERE id = ?").get(userId) as { name: string } | undefined)?.name ?? "";
 }
 
 export function getSetting(db: DB, key: string): string | undefined {

@@ -15,7 +15,7 @@ import {
   type WatchSummary,
 } from "../api.ts";
 import { useBus, usePhone, useStore } from "../store.tsx";
-import { AgentAv, Empty, Filters, Icon, Modal, Pagination, Seg, Toggle, Tri, shortWhen, hhmm, dollars, formatCallPrice, type Decision } from "../ui/ui.tsx";
+import { AgentAv, Empty, Filters, Icon, Modal, Pagination, Seg, Toggle, Tri, personName, shortWhen, hhmm, dollars, formatCallPrice, type Decision } from "../ui/ui.tsx";
 import { ChatAvatar, MemberChip, argsSummary, chatTitle } from "./Chats.tsx";
 import { EMPTY_EVENT, EventLogo, EventPicker, QuietToggle, eventSettingsText, type EventDraft } from "./Events.tsx";
 import { ChatAppRow, SlackAndTeams } from "./SlackTeams.tsx";
@@ -642,8 +642,8 @@ export function Apps() {
                 </div>
                 {scopesText && <div className="oauth-scope-list">{scopesText}</div>}
                 <div className="small muted" style={{ marginTop: 2 }}>
-                  as <b>{c.identity === "user" ? (c.ownerUserId === me.id ? "you" : (user(c.ownerUserId)?.name ?? "a person")) : "agents"}</b>
-                  {c.identity === "user" ? " · only on their own requests" : ""} · {grantSummary(c.grants, gname)}
+                  as <b>{c.identity === "user" ? (c.ownerUserId === me.id ? "you" : personName(user(c.ownerUserId), "a person")) : "agents"}</b>
+                  {c.identity === "user" ? (user(c.ownerUserId)?.leftAt ? " · nobody can use it" : " · only on their own requests") : ""} · {grantSummary(c.grants, gname)}
                 </div>
                 {!isComposio && (
                   <div className="badges">
@@ -656,7 +656,7 @@ export function Apps() {
                 {tr && <div className={tr.ok ? "ok-msg" : "err-msg"} style={{ marginTop: 6 }}>{tr.detail}</div>}
               </div>
               <div className="row" style={{ gap: 6, flexWrap: "wrap" }}>
-                {(isOAuth || isComposio) && needsReauth ? (
+                {c.identity === "user" && user(c.ownerUserId)?.leftAt ? null : (isOAuth || isComposio) && needsReauth ? (
                   isBuilder && (
                     <button
                       type="button"
@@ -2262,7 +2262,7 @@ interface Trigger {
   tz: string;
   runAt: number;
   untilTs: number;
-  pausedReason: "" | "failures" | "ended" | "user";
+  pausedReason: "" | "failures" | "ended" | "user" | "left";
   failStreak: number;
   createdByType: "user" | "agent";
   createdById: string;
@@ -2462,6 +2462,7 @@ export function Triggers({ id }: { id?: string }) {
                       {!t.enabled && t.pausedReason === "ended" && <span className="status off">Ended</span>}
                     </>
                   )}
+                  {!t.enabled && t.pausedReason === "left" && <span className="status off">The person who asked for it left</span>}
                   <span className="small muted">
                     {c ? chatTitle(c, agent) : "a chat"} · <b>{agent(t.agentId)?.name ?? "agent"}</b>
                   </span>

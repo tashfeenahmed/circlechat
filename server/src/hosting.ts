@@ -436,7 +436,7 @@ export function useSsoToken(app: App, tok: string): { userId: string } | { error
   } catch {
     return { error: "already used" };
   }
-  const u = app.db.prepare("SELECT id, role FROM users WHERE email = ?").get(String(p.e ?? "").toLowerCase()) as any;
+  const u = app.db.prepare("SELECT id, role FROM users WHERE email = ? AND left_at IS NULL").get(String(p.e ?? "").toLowerCase()) as any;
   if (!u || u.role !== "owner") return { error: "not the owner" };
   return { userId: u.id };
 }

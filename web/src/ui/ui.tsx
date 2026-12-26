@@ -212,6 +212,9 @@ export function PersonAv({ name, id, size = 40, dot = false }: { name: string; i
     </span>
   );
 }
+/** A person's name, with a quiet note when they don't work here any more. */
+export const personName = (u: User | undefined, nobody = "someone"): string => (u ? u.name + (u.leftAt ? " (left)" : "") : nobody);
+
 export function UserAv({ u, size = 40, dot = false }: { u?: User; size?: number; dot?: boolean }) {
   return <PersonAv name={u?.name ?? "?"} id={u?.id ?? "?"} size={size} dot={dot} />;
 }

@@ -125,6 +125,8 @@ export interface User {
   hasPassword?: boolean;
   authProviders?: OAuthProviderId[];
   createdAt?: number;
+  /** set when this person was removed from the workspace */
+  leftAt?: number;
 }
 export interface Invite {
   id: string;
@@ -310,6 +312,8 @@ export interface WebsiteLogin {
   updatedAt?: number;
   lastUsedAt: number | null;
   lastUsedBy?: string;
+  /** who saved it, when they have left: it can't be used until somebody saves the password again */
+  leftBy?: string;
 }
 
 export interface CatalogStatus {
@@ -602,7 +606,7 @@ export interface Schedule {
   tz: string;
   runAt: number;
   untilTs: number;
-  pausedReason: "" | "failures" | "ended" | "user";
+  pausedReason: "" | "failures" | "ended" | "user" | "left";
   failStreak: number;
   chatId: string;
   agentId: string;
@@ -799,4 +803,5 @@ export type BusEvent =
   | { type: "telegram_link"; chatId: string; botId: string; code?: string; link?: TelegramLink; removedBridgeId?: string }
   | { type: "chat_app"; app: "slack" | "teams" }
   | { type: "skill"; skillId: string; deleted?: boolean }
+  | { type: "person"; userId: string; left: boolean }
   | { type: "mailbox"; chatId: string; agentId: string; mailbox: Mailbox | null };

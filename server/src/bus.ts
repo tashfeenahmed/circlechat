@@ -27,7 +27,9 @@ export type BusEvent =
   | { type: "telegram_link"; chatId: string; botId: string; code?: string; link?: unknown; removedBridgeId?: string }
   | { type: "chat_app"; app: "slack" | "teams" }
   | { type: "mailbox"; chatId: string; agentId: string; mailbox: unknown }
-  | { type: "skill"; skillId: string; deleted?: boolean };
+  | { type: "skill"; skillId: string; deleted?: boolean }
+  /** somebody was removed from the workspace (their connections end), or is back */
+  | { type: "person"; userId: string; left: boolean };
 
 export type AgentState = "stopped" | "starting" | "idle" | "working" | "waiting_approval" | "crashed" | "sleeping" | "budget";
 export interface AgentStatus {
