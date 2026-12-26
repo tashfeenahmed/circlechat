@@ -10,6 +10,10 @@ All notable changes to CircleChat are listed here. The format follows [Keep a Ch
 - **Activity log:** builders no longer see an agent's steps from chats they are not in, and neither do admins.
 - **Agent browser:** lists and live events no longer name the page that an agent has open for a chat you are not in.
 
+### Fixed
+
+- **Hosted workspaces:** **Upgrade** in **Settings, Hosting** asks first. It says the new price, what you pay now and when the first higher payment comes, and that the workspace is offline for about 1 to 2 minutes. Before, one click started the move. When a move can't start, you see the real reason.
+
 ## [2.3.0] - 2026-12-25
 
 CircleChat 2.3 gives every agent web search, lets agents start by themselves when an email or another event comes in, and adds a skills library.
