@@ -22,6 +22,8 @@ All notable changes to CircleChat are listed here. The format follows [Keep a Ch
 - **OpenClaw agents answer in the chat:** some answers and files went into OpenClaw's own messenger and never reached the chat. That tool is off now, and new OpenClaw agents no longer get OpenClaw's starter files. No new image is needed.
 - **Python and other usual tools for every engine:** the images now hold Python with pip and pytest, zip, unzip and jq. Before, OpenClaw, Claude Code, opencode, Codex, Gemini and goose agents had no Python at all. What an agent installs is kept. Select **Update** next to an engine in **Settings, Engines** to get them.
 - **The answer comes first:** reports about the work, such as "The page loads. Next I'll try the form", are folded under the answer as **How it got there**. An answer that the agent gave twice in one turn comes once.
+- **An OpenClaw answer that breaks off goes on by itself:** sometimes a model sends a tool call that OpenClaw can't read. OpenClaw then stopped and the chat stayed silent. Now the agent goes on once from where it was, and if that fails too, the chat says so.
+- **Turning a tablet** in a chat with many messages no longer causes an error in the page.
 - **Code in chat has a Copy button.**
 - **Hosting page:** "Updating" and "Last backup" change by themselves when the work is done. Before, they stayed until you loaded the page again.
 - **Every agent in a group can open the files there:** ask one agent about a file you gave to another one, or let an agent check what another agent made. Before, it asked you to send the file again. Agents also give files along when they hand work to each other, and they know the agents who are not in the chat.

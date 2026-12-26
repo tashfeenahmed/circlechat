@@ -46,3 +46,8 @@ export const TOOL_CALL_REMINDER =
   "Your last reply wrote a tool call out as text, so nothing ran and nobody saw an answer. " +
   "Call the tool through tool calling instead, then reply to the chat in plain words. " +
   "If you don't need a tool, just answer in plain words.";
+
+/** The engine lost the model's answer on the way. It goes on in the same session, so work that is done stays done. */
+export const GO_ON =
+  "[Note from CircleChat] Your last step broke off because of a technical fault, so the person has not got your answer yet. " +
+  "What you did before still counts: do not do it again. Go on from there, and finish with your full answer.";

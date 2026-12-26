@@ -113,3 +113,13 @@ test("code has a copy button, and steps of the work are folded under the answer"
   assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), "long code doesn't widen the page");
   await shot("code-phone");
 });
+
+test("turning a tablet in a long chat works: the phone view comes and goes without an error", async () => {
+  for (let i = 0; i < 80; i++) say(`Message number ${i}`);
+  await page.goto(`${h.url}/chats/${chat}`, { waitUntil: "networkidle0" });
+  for (const width of [390, 1360]) {
+    await page.setViewport({ width, height: 850 });
+    await new Promise((r) => setTimeout(r, 400));
+  }
+  assert.deepEqual(errors, []);
+});

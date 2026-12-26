@@ -23,7 +23,7 @@ import { sha256 } from "../crypto.ts";
 import { MODEL_TOKEN, ModelProxy } from "./modelproxy.ts";
 import { egressDockerArgs, type Egress } from "./egress.ts";
 import { answerOf, tidyAnswer, toolName, type Part } from "./answer.ts";
-import { looksLikeTextToolCall, TOOL_CALL_REMINDER } from "./textcall.ts";
+import { GO_ON, looksLikeTextToolCall, TOOL_CALL_REMINDER } from "./textcall.ts";
 
 const execFileP = promisify(execFile);
 
@@ -893,6 +893,8 @@ export class AgentWorker {
     session.lastSeenTs = now();
     let timer: NodeJS.Timeout | undefined;
     let timedOut = false;
+    const gaveUp = engineById(a.engine)?.gaveUp;
+    let turnStart = now();
     try {
       const turn = conn.prompt(session.sessionId, text);
       void turn.catch(() => {});
@@ -919,6 +921,17 @@ export class AgentWorker {
         if (this.stopping || this.rt.isShuttingDown) return "done";
         reply = this.replyText(session.sessionId);
         textCall = looksLikeTextToolCall(reply);
+      }
+      let brokeOff = r.stopReason !== "cancelled" && !!gaveUp?.(agentDirs(this.rt.opts.dataDir, a.id).home, turnStart);
+      if (brokeOff) {
+        this.log({ kind: "lifecycle", text: "the answer broke off; asked to go on" }, d.chatId);
+        turnStart = now();
+        const rest = conn.prompt(session.sessionId, GO_ON);
+        void rest.catch(() => {});
+        r = await Promise.race([rest, timeout]);
+        if (this.stopping || this.rt.isShuttingDown) return "done";
+        reply = this.replyText(session.sessionId);
+        brokeOff = r.stopReason !== "cancelled" && !!gaveUp?.(agentDirs(this.rt.opts.dataDir, a.id).home, turnStart);
       }
       if (r.stopReason === "cancelled") {
         this.svc.setDeliveryState(d.id, "failed", "cancelled");
@@ -953,6 +966,15 @@ export class AgentWorker {
             meta: { stopReason: r.stopReason, ...(answer.steps ? { steps: answer.steps.slice(0, 20).map((s) => tidyAnswer(s)) } : {}), ...(this.turnSkills.length ? { skills: this.turnSkills } : {}), ...(this.turnWeb.searches || this.turnWeb.sites.length ? { web: this.turnWeb } : {}) },
           });
         }
+        if (brokeOff)
+          this.svc.insertMessage({
+            chatId: d.chatId,
+            authorType: "system",
+            authorId: "",
+            kind: "error",
+            body: `${a.name} stopped before finishing, because the answer from the model broke off twice. Write "go on" to try again.`,
+            meta: { agentId: a.id, deliveryId: d.id, reason: "broke_off" },
+          });
         this.svc.setDeliveryState(d.id, "answered");
         if (nothing) this.rt.gateway.triggers?.settledQuiet(d.id);
       }
