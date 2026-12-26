@@ -6,7 +6,7 @@ import { readFileSync, existsSync, statSync, createReadStream } from "node:fs";
 import { Readable } from "node:stream";
 import { join } from "node:path";
 import type { App } from "./app.ts";
-import { now, getSetting, setSetting, hasLeft, isActiveUser, json, userName, type DB } from "./db.ts";
+import { foldText, now, getSetting, setSetting, hasLeft, isActiveUser, json, userName, type DB } from "./db.ts";
 import { bringBack, personWhoLeft, removePerson } from "./people.ts";
 import { id, token, hashPassword, verifyPassword, sha256 } from "./crypto.ts";
 import { appendToolCall, verifyChain } from "./toollog.ts";
@@ -2947,6 +2947,12 @@ export function buildApi(app: App): Hono<Env> {
       throw bad((e as Error).message);
     }
   });
+  api.delete("/api/tasks/:id", (c) => {
+    const t = svc.task(c.req.param("id"));
+    if (!t || !seesChat(c.get("user"), t.chatId)) throw new HttpError(404, "no such task");
+    svc.deleteTask(t.id);
+    return c.json({ ok: true });
+  });
   api.post("/api/tasks/:id/comments", async (c) => {
     const u = c.get("user");
     const t = svc.task(c.req.param("id"));
@@ -4888,10 +4894,11 @@ export function buildApi(app: App): Hono<Env> {
   api.get("/api/search", (c) => {
     const u = c.get("user");
     const q = String(c.req.query("q") ?? "").trim().slice(0, 200);
-    if (q.length < 2) return c.json({ agents: [], chats: [], messages: [], tasks: [] });
+    if (q.length < 2) return c.json({ agents: [], chats: [], pages: [], messages: [], tasks: [] });
     const visibleChats = svc.chatsForUser(u.id);
     const visibleIds = visibleChats.map((x: any) => x.id as string);
     const visible = new Set(visibleIds);
+    const has = (text: string) => foldText(text).includes(foldText(q));
     const messages = svc
       .searchMessages({ chatIds: visibleIds, query: q, includeFiles: true, excludeOwnerOnly: !isAdmin(u), limit: 30 })
       .map((m) => {
@@ -4901,11 +4908,17 @@ export function buildApi(app: App): Hono<Env> {
     return c.json({
       agents: svc
         .agents()
-        .filter((a) => (a.name + " " + a.handle + " " + a.roleTitle).toLowerCase().includes(q.toLowerCase()))
+        .filter((a) => has(a.name + " " + a.handle + " " + a.roleTitle))
         .map((a) => agentOut(a, u)),
-      chats: visibleChats.filter((x: any) => x.name.toLowerCase().includes(q.toLowerCase())),
+      chats: visibleChats.filter((x: any) => has(x.name)),
+      // like the messages: only from chats this person is in, also for an admin
+      pages: pages
+        .list({ query: q })
+        .filter((p) => p.scope === "workspace" || (!!p.chatId && visible.has(p.chatId)))
+        .slice(0, 20)
+        .map((p) => pages.toSummary(p)),
       messages,
-      tasks: svc.tasks().filter((t) => visible.has(t.chatId) && t.title.toLowerCase().includes(q.toLowerCase())),
+      tasks: svc.tasks().filter((t) => visible.has(t.chatId) && has(t.title)),
     });
   });
 

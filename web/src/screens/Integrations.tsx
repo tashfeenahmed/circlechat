@@ -2325,6 +2325,13 @@ export function Triggers({ id }: { id?: string }) {
     load();
   }, [load]);
   const sel = list.find((t) => t.id === id) ?? list[0];
+  // the details are under the list: with a few triggers, or on a phone, a click seemed to do nothing
+  const details = useRef<HTMLDivElement>(null);
+  const picked = !!id && sel?.id === id;
+  useEffect(() => {
+    const el = details.current;
+    if (picked && el && el.getBoundingClientRect().top > window.innerHeight * 0.7) el.scrollIntoView({ block: "center", behavior: "smooth" });
+  }, [picked, id]);
   const loadRuns = useCallback(() => {
     if (sel)
       api
@@ -2469,11 +2476,13 @@ export function Triggers({ id }: { id?: string }) {
                     <>
                       {failedPause && <span className="status blocked">Paused after 5 failed runs</span>}
                       {!t.enabled && t.pausedReason === "ended" && <span className="status off">Ended</span>}
+                      {!t.enabled && t.pausedReason === "user" && <span className="status off">Paused</span>}
                     </>
                   )}
                   {!t.enabled && t.pausedReason === "left" && <span className="status off">The person who asked for it left</span>}
                   <span className="small muted">
-                    {c ? chatTitle(c, agent) : "a chat"} · <b>{agent(t.agentId)?.name ?? "agent"}</b>
+                    {c?.kind !== "dm" && <>{c ? chatTitle(c, agent) : "a chat"} · </>}
+                    <b>{agent(t.agentId)?.name ?? "agent"}</b>
                   </span>
                 </div>
                 <div className="small muted ellip trg-sub" style={{ marginTop: 2 }}>
@@ -2486,7 +2495,7 @@ export function Triggers({ id }: { id?: string }) {
                 )}
                 {t.createdByType === "agent" && (
                   <div className="small muted" style={{ marginTop: 2 }}>
-                    Made by {agent(t.createdById || t.agentId)?.name ?? "agent"} in {c ? chatTitle(c, agent) : "a chat"}
+                    Made by {agent(t.createdById || t.agentId)?.name ?? "agent"} {c?.kind === "dm" ? "in your chat" : `in ${c ? chatTitle(c, agent) : "a chat"}`}
                   </div>
                 )}
               </div>
@@ -2516,6 +2525,7 @@ export function Triggers({ id }: { id?: string }) {
       </div>
       {sel && (
         <>
+          <div ref={details} />
           {!sel.enabled && sel.pausedReason === "failures" && (
             <div className="trg-banner err" style={{ marginTop: 18 }}>
               <Icon n="alert" size="sm" />
@@ -2845,7 +2855,12 @@ function TriggerModal({ existing, onClose, onDone }: { existing: Trigger | null;
   }, [f.kind, f.watchUrl]);
 
   const c = chats.find((x) => x.id === f.chatId);
-  const chatAgents = (c?.members ?? []).filter((m) => m.type === "agent");
+  const agentsIn = (x?: (typeof chats)[number]) => (x?.members ?? []).filter((m) => m.type === "agent" && agent(m.id));
+  const chatAgents = agentsIn(c);
+  const pickChat = (chatId: string) => {
+    const only = agentsIn(chats.find((x) => x.id === chatId));
+    set({ chatId, agentId: only.length === 1 ? only[0].id : "" });
+  };
   let filterErr = "";
   let filter: any = {};
   if (f.kind === "webhook" && f.filter.trim())
@@ -2899,6 +2914,8 @@ function TriggerModal({ existing, onClose, onDone }: { existing: Trigger | null;
         payload.secret = f.secret;
       }
       const r = existing ? await api.patch(`/api/triggers/${existing.id}`, payload) : await api.post("/api/triggers", payload);
+      // look at the page now, so an address that can't be read shows at once
+      if (f.kind === "watch" && !existing) await api.post(`/api/triggers/${r.trigger.id}/check`).catch(() => {});
       onDone(r.trigger.id);
     } catch (e) {
       fail(e);
@@ -2998,10 +3015,10 @@ function TriggerModal({ existing, onClose, onDone }: { existing: Trigger | null;
         <div className="field-row" hidden={!!existing?.event}>
           <div>
             <label className="label">Chat</label>
-            <select className="input sm" value={f.chatId} onChange={(e) => set({ chatId: e.target.value, agentId: "" })}>
+            <select className="input sm" value={f.chatId} onChange={(e) => pickChat(e.target.value)}>
               <option value="">Pick a chat</option>
               {chats
-                .filter((x) => x.members.some((m) => m.type === "agent"))
+                .filter((x) => x.id === f.chatId || agentsIn(x).length > 0)
                 .map((x) => (
                   <option key={x.id} value={x.id}>
                     {chatTitle(x, agent)}
@@ -3159,16 +3176,14 @@ function TriggerModal({ existing, onClose, onDone }: { existing: Trigger | null;
             {picker.mode === "monthly" && (
               <div>
                 <label className="label">On day of month</label>
-                <input
-                  className="input sm num"
-                  style={{ maxWidth: 140 }}
-                  type="number"
-                  min={1}
-                  max={31}
-                  aria-label="Day of month"
-                  value={picker.dom}
-                  onChange={(e) => setP({ dom: Math.max(1, Math.min(31, Number(e.target.value) || 1)) })}
-                />
+                <select className="input sm num" style={{ maxWidth: 140 }} aria-label="Day of month" value={picker.dom} onChange={(e) => setP({ dom: Number(e.target.value) })}>
+                  {Array.from({ length: 31 }, (_, i) => (
+                    <option key={i + 1} value={i + 1}>
+                      {i + 1}
+                    </option>
+                  ))}
+                  <option value={0}>Last day</option>
+                </select>
               </div>
             )}
             {isOnce ? (
@@ -3246,7 +3261,7 @@ function TriggerModal({ existing, onClose, onDone }: { existing: Trigger | null;
                   : "Send the morning brief"
             }
           />
-          {f.kind === "webhook" && <div className="hint">Use {"{{path.to.field}}"} to pull values from the webhook body.</div>}
+          {f.kind === "webhook" && <div className="hint">The agent gets everything the webhook sends. To pick single values, write {"{{path.to.field}}"}.</div>}
         </div>
         {(f.kind === "event" || f.kind === "schedule") && <QuietToggle on={f.quiet} onChange={(quiet) => set({ quiet })} name={agent(f.agentId)?.name ?? "The agent"} />}
       </div>

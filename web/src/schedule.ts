@@ -7,6 +7,11 @@ const pad2 = (n: number) => String(n).padStart(2, "0");
 const WEEKDAYS: Record<string, number> = { Sun: 0, Mon: 1, Tue: 2, Wed: 3, Thu: 4, Fri: 5, Sat: 6 };
 const SHORT_DAYS = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
 const PLURAL_DAYS = ["Sundays", "Mondays", "Tuesdays", "Wednesdays", "Thursdays", "Fridays", "Saturdays"];
+const MONTH_NAMES = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];
+/** In the day field: "L", the last day of the month. */
+const LAST = 0;
+/** In the weekday field: "5L", the last Friday of the month, is kept as 10 + 5. */
+const LAST_WEEKDAY = 10;
 const dtfCache = new Map<string, Intl.DateTimeFormat>();
 
 export function browserTimeZone(): string {
@@ -48,6 +53,15 @@ export function parseCron(expr: string): Cron {
     const [lo, hi] = ranges[i];
     const set = new Set<number>();
     for (const part of field.split(",")) {
+      // the last day of the month, or the last Friday of it
+      if (i === 2 && /^L$/i.test(part)) {
+        set.add(LAST);
+        continue;
+      }
+      if (i === 4 && /^[0-7]L$/i.test(part)) {
+        set.add(LAST_WEEKDAY + (Number(part[0]) % 7));
+        continue;
+      }
       const [base, stepS] = part.split("/");
       const step = stepS ? Number(stepS) : 1;
       if (!Number.isInteger(step) || step < 1) throw new Error(`Bad step in "${part}"`);
@@ -118,6 +132,14 @@ function wallKey(p: ZonedParts): string {
   return `${p.year}-${pad2(p.month)}-${pad2(p.day)}T${pad2(p.hour)}:${pad2(p.minute)}`;
 }
 
+/** Does this day fit the day, month and weekday fields? */
+function dayFits(c: Cron, p: ZonedParts): boolean {
+  if (!c[3].has(p.month)) return false;
+  const lastDay = new Date(Date.UTC(p.year, p.month, 0)).getUTCDate();
+  if (!c[2].has(p.day) && !(c[2].has(LAST) && p.day === lastDay)) return false;
+  return c[4].has(p.weekday) || (c[4].has(LAST_WEEKDAY + p.weekday) && p.day > lastDay - 7);
+}
+
 export function nextRun(expr: string, tz = "", after: Date = new Date(), untilTs = 0): Date | null {
   const c = parseCron(expr);
   let t = Math.floor(after.getTime() / 60_000) * 60_000 + 60_000;
@@ -125,7 +147,7 @@ export function nextRun(expr: string, tz = "", after: Date = new Date(), untilTs
   const limit = untilTs > 0 ? Math.min(untilTs, maxLimit) : maxLimit;
   while (t <= limit) {
     const p = zonedParts(new Date(t), tz);
-    if (!c[3].has(p.month) || !c[2].has(p.day) || !c[4].has(p.weekday)) {
+    if (!dayFits(c, p)) {
       t += (p.hour < 22 ? (22 - p.hour) * 60 - p.minute : 60 - p.minute) * 60_000;
       continue;
     }
@@ -148,30 +170,45 @@ export function nextRun(expr: string, tz = "", after: Date = new Date(), untilTs
   return null;
 }
 
+/** A cron schedule in words, or "" when there is no short way to say it. */
+function cronWords(expr: string): string {
+  const [minF, hourF, domF, monF, dowF] = expr.trim().split(/\s+/);
+  const c = parseCron(expr);
+  const every = /^(?:\*|0)\/(\d+)$/;
+  const anyDay = domF === "*" && monF === "*" && dowF === "*";
+  if (anyDay && hourF === "*" && every.test(minF)) return 60 % Number(every.exec(minF)![1]) ? "" : `Every ${every.exec(minF)![1]} minutes`;
+  if (!/^\d+$/.test(minF)) return "";
+  const minute = pad2(Number(minF));
+  if (anyDay && hourF === "*") return `Every hour at :${minute}`;
+  if (anyDay && every.test(hourF) && Number(minF) === 0) return 24 % Number(every.exec(hourF)![1]) ? "" : `Every ${every.exec(hourF)![1]} hours`;
+  if (hourF === "*" || c[1].size > 6) return "";
+  const time = [...c[1]].sort((a, b) => a - b).map((h) => `${pad2(h)}:${minute}`).join(", ");
+  if (/^\d+$/.test(monF) && /^\d+$/.test(domF) && dowF === "*") return `Every year on ${Number(domF)} ${MONTH_NAMES[Number(monF) - 1]} at ${time}`;
+  if (monF !== "*") return "";
+  if (dowF === "*") {
+    if (domF === "*") return `Every day at ${time}`;
+    if (c[2].size === 1 && c[2].has(LAST)) return `Last day of every month at ${time}`;
+    return /^\d+$/.test(domF) ? `Monthly on day ${Number(domF)} at ${time}` : "";
+  }
+  const days = [1, 2, 3, 4, 5, 6, 0].filter((d) => c[4].has(d));
+  const last = [1, 2, 3, 4, 5, 6, 0].filter((d) => c[4].has(LAST_WEEKDAY + d));
+  if (last.length) return domF === "*" && last.length === 1 && !days.length ? `Last ${PLURAL_DAYS[last[0]].slice(0, -1)} of every month at ${time}` : "";
+  const nth = ["1-7", "8-14", "15-21", "22-28"].indexOf(domF);
+  if (nth >= 0 && days.length === 1) return `${["First", "Second", "Third", "Fourth"][nth]} ${PLURAL_DAYS[days[0]].slice(0, -1)} of every month at ${time}`;
+  if (domF !== "*") return "";
+  if (days.length === 7) return `Every day at ${time}`;
+  if (days.length === 5 && !c[4].has(0) && !c[4].has(6)) return `Weekdays at ${time}`;
+  if (days.length === 1) return `${PLURAL_DAYS[days[0]]} at ${time}`;
+  return `${days.map((d) => SHORT_DAYS[d]).join(", ")} at ${time}`;
+}
+
+/** Plain-English summary of a 5-field cron schedule, optionally with time zone. */
 export function describeCron(expr: string, tz = ""): string {
-  const f = expr.trim().split(/\s+/);
-  let words = expr.trim();
+  let words = "";
   try {
-    const c = parseCron(expr);
-    if (f.length === 5) {
-      const [minF, hourF, domF, monF, dowF] = f;
-      if (/^\d+$/.test(minF) && hourF === "*" && domF === "*" && monF === "*" && dowF === "*") {
-        words = `Every hour at :${pad2(Number(minF))}`;
-      } else if (/^\d+$/.test(minF) && /^\d+$/.test(hourF) && monF === "*") {
-        const time = `${pad2(Number(hourF))}:${pad2(Number(minF))}`;
-        if (domF === "*" && dowF === "*") words = `Every day at ${time}`;
-        else if (domF === "*" && dowF !== "*") {
-          const days = [1, 2, 3, 4, 5, 6, 0].filter((d) => c[4].has(d));
-          if (days.length === 5 && [1, 2, 3, 4, 5].every((d) => c[4].has(d))) words = `Weekdays at ${time}`;
-          else if (days.length === 1) words = `${PLURAL_DAYS[days[0]]} at ${time}`;
-          else words = `${days.map((d) => SHORT_DAYS[d]).join(", ")} at ${time}`;
-        } else if (/^\d+$/.test(domF) && dowF === "*") {
-          words = `Monthly on day ${Number(domF)} at ${time}`;
-        }
-      }
-    }
+    words = cronWords(expr);
   } catch {}
-  return tz ? `${words}, ${tz}` : `${words}, server time`;
+  return `${words || expr.trim()}, ${tz || "server time"}`;
 }
 
 export function formatInZone(ts: number, tz = ""): string {
@@ -240,7 +277,7 @@ export interface PickerState {
   minute: number;
   time: string; // "HH:MM"
   days: number[]; // 0-6 (Sun=0)
-  dom: number; // 1-31
+  dom: number; // 1-31, 0 = the last day
   custom: string;
 }
 
@@ -301,6 +338,7 @@ export function cronToPicker(expr: string): PickerState {
         }
         return { mode: "weekly", minute, time, days: days.length ? days : [1], dom: 1, custom: expr };
       }
+      if (/^L$/i.test(domF) && dowF === "*") return { mode: "monthly", minute, time, days: [1], dom: LAST, custom: expr };
       if (/^\d+$/.test(domF) && dowF === "*") {
         return { mode: "monthly", minute, time, days: [1], dom: Number(domF), custom: expr };
       }
@@ -328,7 +366,7 @@ export function pickerToCron(p: PickerState): string {
     }
     case "monthly": {
       const dom = Math.max(1, Math.min(31, Number(p.dom) || 1));
-      return `${m} ${h} ${dom} * *`;
+      return `${m} ${h} ${p.dom === LAST ? "L" : dom} * *`;
     }
     case "custom":
       return p.custom;

@@ -31,11 +31,23 @@ All notable changes to CircleChat are listed here. The format follows [Keep a Ch
 - **Work that agents hand to each other comes back:** an agent in the same group answers in the group. The answer of any other agent, and its files, go to the agent that asked. Before, the result stayed in a side chat, and agents asked each other again and again until CircleChat stopped them.
 - **Agents let people talk:** in a group with several people, an agent can stay quiet when a message is not for it. Before, one answered nearly every line.
 - **The answer is in your language** also for short messages in Arabic, Cyrillic, Chinese and other scripts.
-- **"@" lists the people of the group too,** and names such as Łukasz work. Search finds capital letters with accents.
+- **"@" lists the people of the group too,** and names such as Łukasz work.
 - **Somebody new sees who to ask** instead of an empty page. A new chat needs no name.
 - **Groups say who joined, was added, was removed or left.** Old messages are not unread for a new person, and somebody who was removed sees that at once.
 - **New roles and names work at once,** without loading the page again.
 - **No connection:** a line at the top says so, and CircleChat is back the moment the internet is. Before, only "Failed to fetch" came up.
+- **Agents fill in our tools correctly:** some engines show a model the name of a tool without its fields, so it guessed them. OpenClaw agents could then save an empty page, or a memory with only the word "undefined", and say it was done. Now a guess that can only mean one thing is understood, and any other mistake goes back to the agent.
+- **Webhooks bring their data:** when "What to tell the agent" had no `{{field}}`, the agent got nothing of what was sent. Now it gets all of it, marked as text from outside.
+- **Last day of the month:** schedules can run on the last day of a month, on the last Friday and on the first Monday, by asking and in **Settings, Triggers**. Before, such a reminder ran on four days in a row, and the list showed it as code.
+- **Skip one date:** tell an agent "not this Wednesday" and a repeating schedule leaves out that date only. The schedule says "Skips Wed 30 Dec". Before, an agent could only pause all of it.
+- **Reminders come on time also from a sleeping agent:** it wakes up a few minutes before. An OpenClaw agent could be more than a minute late.
+- **A moved reminder says the new time:** when an agent changes the day or time of a schedule, it now sees the old text again and is told to change that too.
+- **A page watch looks at once:** an agent tells you right away when a page can't be watched. Before, you heard it after five failed checks.
+- **Forget:** ask an agent to forget something and it does. You can bring it back in **Memory**. Looking up notes with several words works too.
+- **Tasks:** agents can give a task to you or to anybody in the chat, and delete one when you ask. A task can also be deleted on the board. An unknown name is no longer dropped without a word.
+- **Search finds pages,** and names like "Żurek" or "Émile", with or without the marks on the letters.
+- **An answer that a model wrote twice in a row comes once,** and a page no longer shows its title twice.
+- **Triggers:** a paused schedule says so, a chat with one agent chooses that agent, and a click on a trigger shows its details also when the list is long.
 - **The agent's browser starts again after a restart:** the browser was always closed the hard way, so its profile stayed locked and every later start failed after a 30 second wait. It now closes properly, clears an old lock when it starts, and keeps the newest sign-ins. If it does fail, the agent hears that right away.
 - **Web sites open in the browser you can watch:** Hermes agents sometimes used a hidden browser of their own. They are told to use the one you can see and take over.
 - **Connecting an app from the chat:** a Hermes agent sometimes used Hermes' own app sign-in, which waits for a window that CircleChat doesn't have. The agent then said nothing for minutes. Now you always get the **Connect** card.

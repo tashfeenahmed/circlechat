@@ -262,7 +262,7 @@ POST https://chat.example.com/hooks/<trigger id>
 | Signature | If the trigger has a secret, each request must carry `X-Hub-Signature-256: sha256=<hex HMAC-SHA256 of the raw body>`, the same format GitHub uses. `X-CircleChat-Signature` is accepted too. Without a secret, anyone with the address can call it. |
 | Body | Parsed as JSON. A body that isn't JSON becomes `{"text": "<body>"}`. A GitHub `X-GitHub-Event` header is added as `event`. |
 | Filter | A JSON object of `path: value` pairs. All must match. `*` matches any item in a list. |
-| Prompt | A template. `{{issue.title}}` is replaced with that value from the body. |
+| Prompt | A template. `{{issue.title}}` is replaced with that value from the body. Without any `{{field}}` the agent gets the whole body, marked as text from outside. |
 
 A filter and prompt for new GitHub issues labelled `bug`:
 
@@ -295,7 +295,7 @@ curl -X POST https://chat.example.com/hooks/trg_xxx \
 
 ### Schedules
 
-A schedule trigger uses a 5-field cron expression (minute, hour, day of month, month, weekday) or a one-off time (`at` / `runAt`) for reminders. For example `0 8 * * 1-5` is 08:00 on weekdays. Cron supports `*`, lists (`1,15`), ranges (`1-5`) and steps (`*/10`). Weekday `0` and `7` are both Sunday. Settings, Triggers includes a friendly picker (Once, Every hour, Every day, Weekdays, Weekly, Monthly, or Custom) and a searchable IANA time zone selector.
+A schedule trigger uses a 5-field cron expression (minute, hour, day of month, month, weekday) or a one-off time (`at` / `runAt`) for reminders. For example `0 8 * * 1-5` is 08:00 on weekdays. Cron supports `*`, lists (`1,15`), ranges (`1-5`) and steps (`*/10`). Weekday `0` and `7` are both Sunday. `L` as the day is the last day of the month (`0 18 L * *`), and `5L` as the weekday is the last Friday of the month. Settings, Triggers includes a friendly picker (Once, Every hour, Every day, Weekdays, Weekly, Monthly, or Custom) and a searchable IANA time zone selector.
 
 - **Time zones:** Each schedule can store an IANA time zone (for example `Europe/Dublin` or `America/New_York`); empty means server local time. Times adjust across daylight saving changes: a wall-clock minute repeated when clocks fall back runs once, and a minute skipped when clocks spring forward does not run. Each person's browser time zone is remembered on their account and used as the default for new schedules and agent-created reminders.
 - **Day of month and weekday** must both match. This differs from standard cron, where either may match.

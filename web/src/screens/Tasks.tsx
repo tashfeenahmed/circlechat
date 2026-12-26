@@ -50,6 +50,7 @@ export function TasksScreen({ chatId, taskId }: { chatId?: string; taskId?: stri
   }, [fail]);
 
   useBus((e) => {
+    if (e.type === "task_deleted") setTasks((l) => l.filter((t) => t.id !== e.taskId));
     if (e.type === "task") {
       setTasks((l) => (l.some((t) => t.id === e.task.id) ? l.map((t) => (t.id === e.task.id ? e.task : t)) : [...l, e.task]));
     }
@@ -258,6 +259,7 @@ function TaskDetailPanel({ taskId, onClose }: { taskId: string; onClose: () => v
   }, [load]);
 
   useBus((e) => {
+    if (e.type === "task_deleted" && e.taskId === taskId) onClose();
     if (e.type === "task" && e.task.id === taskId) {
       setTask(e.task);
       setTitleDraft((cur) => (document.activeElement?.id === "task-title-input" ? cur : e.task.title));
@@ -310,6 +312,16 @@ function TaskDetailPanel({ taskId, onClose }: { taskId: string; onClose: () => v
     try {
       const r = await api.patch<{ task: Task }>(`/api/tasks/${task.id}`, patch);
       setTask(r.task);
+    } catch (e) {
+      fail(e);
+    }
+  };
+
+  const removeTask = async () => {
+    if (!task || !confirm(`Delete "${task.title}"?`)) return;
+    try {
+      await api.del(`/api/tasks/${task.id}`);
+      onClose();
     } catch (e) {
       fail(e);
     }
@@ -452,7 +464,10 @@ function TaskDetailPanel({ taskId, onClose }: { taskId: string; onClose: () => v
           <Icon n="chat" size="sm" />
           Open chat
         </a>
-        <button className="btn icon ghost task-detail-close" style={{ marginLeft: "auto" }} aria-label="Close" onClick={onClose}>
+        <button className="btn icon ghost danger" style={{ marginLeft: "auto" }} aria-label="Delete task" title="Delete task" onClick={() => void removeTask()}>
+          <Icon n="trash" />
+        </button>
+        <button className="btn icon ghost task-detail-close" aria-label="Close" onClick={onClose}>
           <Icon n="x" />
         </button>
       </div>

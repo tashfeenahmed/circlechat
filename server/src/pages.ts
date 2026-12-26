@@ -265,7 +265,7 @@ export class PageStore {
     const terms = searchTerms(opts.query ?? "");
     for (const t of terms) {
       const pat = `%${escapeLike(t)}%`;
-      where.push("(lower_all(title) LIKE ? ESCAPE '\\' OR lower_all(body) LIKE ? ESCAPE '\\')");
+      where.push("(FOLD(title) LIKE ? ESCAPE '\\' OR FOLD(body) LIKE ? ESCAPE '\\')");
       args.push(pat, pat);
     }
     const sql = `SELECT * FROM pages ${where.length ? "WHERE " + where.join(" AND ") : ""} ORDER BY updated_at DESC, rowid DESC LIMIT 500`;

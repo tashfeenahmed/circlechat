@@ -795,6 +795,7 @@ export type BusEvent =
   | { type: "typing"; chatId: string; agentId: string; on: boolean; doing?: Doing }
   | { type: "approval"; approval: Approval }
   | { type: "task"; chatId: string; task: Task }
+  | { type: "task_deleted"; chatId: string; taskId: string }
   | { type: "task_comment"; chatId: string; taskId: string; comment?: TaskComment; commentId?: string; deleted?: boolean }
   | { type: "memory"; memory: Memory }
   | { type: "chat"; chat: Chat }
