@@ -1934,6 +1934,10 @@ interface HostingInfo {
   billingInterval?: string;
   plans: { id: string; label: string; monthly: number; totalCents?: number; perMonthCents?: number; maxAgents: number; vcpu: number; memoryGb: number }[];
   trialEndsAt: string | null;
+  /** "€23.20 a month, billed yearly (€278.40)": what this customer really pays. */
+  priceDisplay?: string;
+  /** "Your plan ends on ...", once the customer cancelled. */
+  cancelScheduledNotice?: string | null;
   region: string;
   customDomain: string | null;
   lastBackupAt: string | null;
@@ -2000,7 +2004,8 @@ function Hosting() {
   };
   const openBilling = async () => {
     const r = await act("portal", "Opening billing");
-    if (r?.url) window.open(r.url, "_blank", "noopener");
+    // In this tab: phones block a new window that opens after a wait.
+    if (r?.url) location.href = r.url;
   };
   const planFailed = (e: unknown) => {
     if (!(e instanceof ApiError && e.status === 409)) return fail(e);
@@ -2036,7 +2041,7 @@ function Hosting() {
       await load();
     } catch (e) {
       // a yearly plan without a price: the answer is the address of the billing page
-      if (e instanceof ApiError && e.data?.url) window.open(e.data.url, "_blank", "noopener");
+      if (e instanceof ApiError && e.data?.url) location.href = e.data.url;
       planFailed(e);
     } finally {
       setUpgrade(null);
@@ -2104,8 +2109,11 @@ function Hosting() {
         <div className="it">
           <span className="ic"><Icon n="dollar" /></span>
           <div className="grow">
-            {h.planLabel}, €{h.monthly} a month
-            <div className="small muted">{h.trialEndsAt ? `Free trial until ${day(h.trialEndsAt)}` : "Billed monthly"}</div>
+            {h.planLabel}, {h.billingInterval === "year" && h.priceDisplay ? h.priceDisplay : `€${h.monthly} a month`}
+            <div className="small muted">
+              {h.cancelScheduledNotice ||
+                `${h.trialEndsAt ? `Free trial until ${day(h.trialEndsAt)}.` : h.billingInterval === "year" ? "Billed yearly." : "Billed monthly."} You can cancel in Payment and invoices.`}
+            </div>
           </div>
           <button type="button" className="btn sm" disabled={!!busy} onClick={openBilling}>
             Payment and invoices

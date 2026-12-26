@@ -961,7 +961,7 @@ select.input { appearance: none; background-image: url("data:image/svg+xml,%3Csv
 .modal-f { display: flex; align-items: center; gap: 8px; padding: 14px 22px; border-top: 1px solid var(--line); background: var(--raised); }
 .modal-f .grow { min-width: 0; }
 
-.toast { position: fixed; left: 50%; bottom: 28px; transform: translateX(-50%); background: var(--ink); color: #fff; padding: 11px 18px; border-radius: 99px; font-size: 14px; z-index: 200; box-shadow: 0 12px 30px -10px rgba(0,0,0,.45); max-width: 80vw; }
+.toast { width: max-content; max-width: min(520px, calc(100vw - 32px)); line-height: 20px; position: fixed; left: 50%; bottom: 28px; transform: translateX(-50%); background: var(--ink); color: #fff; padding: 11px 18px; border-radius: 21px; font-size: 14px; z-index: 200; box-shadow: 0 12px 30px -10px rgba(0,0,0,.45); }
 .toast.bad { background: var(--blocked); }
 
 .pickbox { display: flex; flex-wrap: wrap; gap: 6px; }

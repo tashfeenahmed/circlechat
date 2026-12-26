@@ -4,7 +4,7 @@
 // bearer token; only reachable by CircleChat server over the internal control relay.
 import http from "node:http";
 import { timingSafeEqual, randomBytes } from "node:crypto";
-import { existsSync, mkdirSync, writeFileSync, unlinkSync, renameSync, readdirSync, statSync } from "node:fs";
+import { existsSync, mkdirSync, writeFileSync, unlinkSync, renameSync, readdirSync, rmSync, statSync } from "node:fs";
 import { join, basename } from "node:path";
 import puppeteer from "puppeteer-core";
 import { loginHostMatches, normalizeHost, validateNavUrl } from "./ipfilter.mjs";
@@ -148,7 +148,17 @@ function uniqueDownloadName(name) {
   return `${Date.now()}-${name}`;
 }
 
+/**
+ * A browser that was killed (server restart, power loss) leaves its lock in the profile, with the name of
+ * its container. Chromium then refuses to start in every later container: "in use on another computer".
+ * Only one container at a time gets this profile, so an old lock is always stale.
+ */
+function clearStaleLock() {
+  for (const f of ["SingletonLock", "SingletonCookie", "SingletonSocket"]) rmSync(join(PROFILE_DIR, f), { force: true });
+}
+
 async function launchBrowser() {
+  clearStaleLock();
   const baseArgs = [
     `--proxy-server=${PROXY_URL}`,
     "--proxy-bypass-list=<-loopback>",
@@ -170,6 +180,10 @@ async function launchBrowser() {
       executablePath: CHROMIUM_PATH,
       headless: "new",
       userDataDir: PROFILE_DIR,
+      // Our own shutdown closes it; Puppeteer would kill it and lose the newest sign-ins
+      handleSIGINT: false,
+      handleSIGTERM: false,
+      handleSIGHUP: false,
       acceptInsecureCerts: TEST_IGNORE_HTTPS_ERRORS,
       args: baseArgs,
     });
@@ -181,6 +195,10 @@ async function launchBrowser() {
         executablePath: CHROMIUM_PATH,
         headless: "new",
         userDataDir: PROFILE_DIR,
+        // Our own shutdown closes it; Puppeteer would kill it and lose the newest sign-ins
+        handleSIGINT: false,
+        handleSIGTERM: false,
+        handleSIGHUP: false,
         acceptInsecureCerts: TEST_IGNORE_HTTPS_ERRORS,
         args: [...baseArgs, "--no-sandbox"],
       });

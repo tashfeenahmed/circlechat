@@ -311,7 +311,7 @@ export function StoreProvider(props: { me: User; workspace: string; version: str
   const toast = useCallback((msg: string, bad = false) => {
     setToast({ msg, bad });
     clearTimeout(toastTimer.current);
-    toastTimer.current = window.setTimeout(() => setToast(null), bad ? 4500 : 2400);
+    toastTimer.current = window.setTimeout(() => setToast(null), Math.max(bad ? 4500 : 2400, msg.length * 60)); // long ones need time to read
   }, []);
   const fail = useCallback((e: unknown) => toast(e instanceof Error ? e.message : String(e), true), [toast]);
 
