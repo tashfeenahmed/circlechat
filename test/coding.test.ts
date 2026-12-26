@@ -2,7 +2,7 @@
 // Work with code and web pages in a chat: open a page, stop the work, tools in the engine images.
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, readdirSync } from "node:fs";
+import { mkdtempSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { engineById, REPO_ROOT } from "../server/src/agents/engines.ts";
@@ -12,7 +12,9 @@ import { Client, mockAgent, setupOwner, startApp, waitFor } from "./helpers.ts";
 const PAGE = "<!doctype html><title>Book</title><button onclick=\"this.textContent='booked'\">Book</button>";
 
 test("a web page from the chat can be opened, on its own: no session, no network, only for people in the chat", async () => {
-  const h = await startApp();
+  const webDistDir = mkdtempSync(join(tmpdir(), "cc-web-"));
+  writeFileSync(join(webDistDir, "index.html"), "<!doctype html><title>CircleChat</title>");
+  const h = await startApp({ webDistDir });
   try {
     const c = await setupOwner(h);
     const pip = await mockAgent(c, "pip");
