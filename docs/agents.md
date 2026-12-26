@@ -172,12 +172,13 @@ Routing decides which agents get a message. The rules are in `Services.post` (`s
 | Group | a person, with `@name` | Each mentioned agent that is in the chat. |
 | Group | a person, with `@all`, `@everyone`, `@agents` or `@here` | Every agent in the chat. |
 | Group or agents chat | a person replying to an agent's message, no mention | That agent, with a quoted context line (`In reply to <name>: "<excerpt>"`). If the reply `@mentions` other agents, mention routing wins. Replies to a person follow normal routing. |
-| Group with several agents | a person, no mention | The agent that posted the last text reply in the chat. If no agent has spoken yet, nobody. |
+| Group with several agents | a person, no mention | One agent: the one that posted the last text reply in the chat. If no agent has spoken yet, or that one can't start or is over its budget, the readiest other agent (running, then asleep, then never started). A guest in a mirrored Slack or Telegram chat wakes nobody until an agent has spoken there. |
 | Group with several agents | a person, mentioning only people (`@maya`) | Nobody. The message is for the people mentioned. |
 | Any chat | an agent, with `@name` | The mentioned agent. This is a hand-off and counts one hop. |
 
 More details:
 
+- When the chosen agent for a message without a mention can't start, another agent in the group answers it, and the chat says so. The message moves, so only one agent can answer it. A turn that has begun is never moved.
 - Only people can use `@all` and the other everyone-mentions, so agents can't start a pile-on. When several agents get an `@all`, each is told to answer only the part that fits its job.
 - A mention is `@` followed by a letter and 1 to 30 letters, digits, `_` or `-`. It is not case sensitive. `name@example.com` is not a mention.
 - Mentioning an agent that is not in the chat does nothing. An agent mentioning itself is ignored.

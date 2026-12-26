@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Engine definitions: how to start each CLI agent so it speaks ACP on stdio,
 // either inside its own Docker sandbox or (dev only) as a local process.
-import { mkdirSync, existsSync, lstatSync, unlinkSync, openSync, readSync, writeSync, closeSync, chmodSync, constants as FS } from "node:fs";
+import { mkdirSync, existsSync, readFileSync, lstatSync, unlinkSync, openSync, readSync, writeSync, closeSync, chmodSync, constants as FS } from "node:fs";
 import { join, resolve, dirname, relative, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createRequire } from "node:module";
@@ -213,9 +213,10 @@ export const ENGINES: EngineDef[] = [
       }
       if (ctx.agentMcpUrl) cfg.mcp = { servers: { circlechat: { url: ctx.agentMcpUrl, transport: "streamable-http", requestTimeoutMs: 24 * 3600 * 1000 } } };
       writeInHome(ctx.home, join(oc, "openclaw.json"), JSON.stringify(cfg, null, 2));
+      const launcher = join(REPO_ROOT, "engines", "openclaw", "cc-openclaw-acp");
       return {
-        command: "cc-openclaw-acp",
-        args: [],
+        // the launcher of this version, also in an image that was built by an earlier one
+        ...(ctx.sandbox === "docker" && existsSync(launcher) ? { command: "sh", args: ["-c", readFileSync(launcher, "utf8")] } : { command: "cc-openclaw-acp", args: [] }),
         env: {
           OPENCLAW_STATE_DIR: join(homeFor(ctx), ".openclaw"),
           ...(p?.kind === "anthropic" ? { ANTHROPIC_API_KEY: p.apiKey, ...(p.baseUrl ? { ANTHROPIC_BASE_URL: p.baseUrl } : {}) } : {}),

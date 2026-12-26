@@ -9,7 +9,7 @@ import { join } from "node:path";
 import { promisify } from "node:util";
 import type { DB } from "../db.ts";
 import { now, getSetting, json } from "../db.ts";
-import { AcpConnection, DEFAULT_SESSION_OPEN_TIMEOUT_MS, type PermissionRequest, type PermissionOutcome } from "./acp.ts";
+import { AcpConnection, DEFAULT_SESSION_OPEN_TIMEOUT_MS, errorText, isPreparing, type PermissionRequest, type PermissionOutcome } from "./acp.ts";
 import { engineById, agentDirs, copyFileInHome, sandboxMemory, type EngineContext, type LaunchSpec, type ModelProvider } from "./engines.ts";
 import type { Services, Agent, Delivery } from "../services.ts";
 import { CANT_ANSWER, MENTION_ALL, mentions } from "../services.ts";
@@ -48,6 +48,18 @@ interface SessionInfo {
 /** Readiness below this: the agent runs and can answer without a start. See AgentRuntime.readiness. */
 const RUNNING = 2;
 
+/** What people read when an agent fails. The technical text is in its activity log. */
+const NOT_STARTED = "Could not start. A new message or a restart tries again";
+const DIED = "Stopped unexpectedly";
+/** The engine's own reason when it says something to a person, else nothing. */
+function plainReason(e: Error): string {
+  if (/took too long/.test(e.message)) return "it took too long";
+  return /exited \(|process error|connection closed|timed out after|^(internal )?error$/i.test(e.message.trim()) ? "" : e.message;
+}
+/** An engine that could not start twice in a row. */
+class StartFailed extends Error {}
+const START_RETRY_MS = 500;
+
 const AUTO_KINDS = new Set(["read", "search", "think", "fetch", "switch_mode"]);
 const SANDBOX_KINDS = new Set(["edit", "execute", "move", "other"]);
 
@@ -70,6 +82,7 @@ export class AgentWorker {
   private replyBuf = new Map<string, string>(); // sessionId -> reply text
   private activeSession?: string;
   private activeChat?: string;
+  private activeDelivery?: Delivery;
   private activity: ActivityEntry[] = [];
   private restarts = 0;
   private containerName = "";
@@ -214,8 +227,28 @@ export class AgentWorker {
   // ---------------------------------------------------------------- process lifecycle
   async ensureStarted(): Promise<void> {
     if (this.conn && !this.conn.isClosed) return;
-    if (!this.starting) this.starting = this.start().finally(() => (this.starting = undefined));
+    if (!this.starting) this.starting = this.startTwice().finally(() => (this.starting = undefined));
     return this.starting;
+  }
+
+  /** A start that fails at once is tried once more before anybody sees it. One that took the whole time is not: callers decide. */
+  private async startTwice(): Promise<void> {
+    for (let again = false; ; again = true) {
+      try {
+        return await this.start();
+      } catch (e) {
+        if (this.stopping || this.rt.isShuttingDown) throw e;
+        this.brokenStart = true;
+        const slow = /timed out/.test((e as Error).message);
+        this.log({ kind: "error", text: `could not start: ${errorText(e)}${again || slow ? "" : ". Trying once more."}` });
+        if (again || slow) {
+          this.setState("crashed", NOT_STARTED);
+          throw again ? new StartFailed((e as Error).message) : e;
+        }
+        await new Promise((r) => setTimeout(r, START_RETRY_MS));
+        if (this.stopping || this.rt.isShuttingDown) throw e;
+      }
+    }
   }
 
   private async start(): Promise<void> {
@@ -251,8 +284,10 @@ export class AgentWorker {
       if (this.rt.egressError) throw new Error(`agent network limits aren't working: ${this.rt.egressError}`);
       for (let i = 0; this.rt.egressPending && i < 600; i++) await new Promise((r) => setTimeout(r, 1000));
       if (this.rt.egressPending) throw new Error("agent network limits are still being set up");
+      const alone = await this.rt.removeContainers(a.id);
+      if (this.stopping || this.rt.isShuttingDown) throw new Error("agent stopped");
       this.containerName = `cc-${a.handle}-${Math.random().toString(36).slice(2, 7)}`;
-      const envArgs = Object.entries({ HOME: "/home/agent", ...spec.env }).flatMap(([k, v]) => ["-e", `${k}=${v}`]);
+      const envArgs = Object.entries({ HOME: "/home/agent", ...(alone ? { CC_ONLY_CONTAINER: "1" } : {}), ...spec.env }).flatMap(([k, v]) => ["-e", `${k}=${v}`]);
       const args = [
         "run",
         "-i",
@@ -305,6 +340,11 @@ export class AgentWorker {
       onUpdate: (sid, u) => this.onUpdate(sid, u),
       onPermission: (req) => this.onPermission(req),
       onStderr: (line) => this.log({ kind: "stderr", text: line }),
+      onPreparing: (on) => {
+        // no turn runs yet: the message still waits, also when the server stops now
+        if (this.activeDelivery) this.svc.setDeliveryState(this.activeDelivery.id, on ? "queued" : "injected");
+        if (on && this.status.state !== "starting") this.setState("starting", "Getting ready", this.activeChat);
+      },
     });
     this.conn = conn;
     conn.on("close", (err: Error) => this.onClosed(conn, err));
@@ -313,10 +353,7 @@ export class AgentWorker {
       await conn.initialize(openTimeoutMs);
     } catch (e) {
       if (!this.stopping && !this.rt.isShuttingDown) {
-        this.log({ kind: "error", text: `could not start: ${(e as Error).message}` });
         this.dropConnection(conn, proc, (e as Error).message);
-        this.brokenStart = true;
-        this.setState("crashed", (e as Error).message);
       } else {
         this.terminateProcess(proc);
       }
@@ -363,8 +400,9 @@ export class AgentWorker {
       if (!this.rt.isShuttingDown) this.setState(this.status.state === "sleeping" ? "sleeping" : "stopped");
       return;
     }
+    if (this.starting || this.opening.size) return; // reported there, after the second try
     this.log({ kind: "error", text: `engine stopped: ${err.message}` });
-    this.setState("crashed", err.message);
+    this.setState("crashed", DIED);
     // restart only when there is work waiting; back off on repeated crashes
     const delay = Math.min(60_000, 1000 * 2 ** this.restarts++);
     clearTimeout(this.restartTimer);
@@ -510,9 +548,13 @@ export class AgentWorker {
           await this.sessionFor(chatId, { fromType: "user", fromId: owner?.id ?? "" } as Delivery);
         }
       } catch {
+        if (!this.running && !this.stopping && !this.rt.isShuttingDown && !this.starting) this.setState("crashed", NOT_STARTED);
         return; // a real message will retry and report the error in the chat
       }
-      if (!this.running && !this.stopping && !this.rt.isShuttingDown) this.armIdle();
+      if (!this.running && !this.stopping && !this.rt.isShuttingDown) {
+        if (this.status.state === "starting") this.setState("idle");
+        this.armIdle();
+      }
     })();
     this.warmPromise = p.finally(() => {
       if (this.warmPromise === p) this.warmPromise = undefined;
@@ -591,11 +633,10 @@ export class AgentWorker {
       this.rt.gateway.revoke(tok);
       if (!this.stopping && !this.rt.isShuttingDown) {
         const msg = (e as Error).message;
-        this.log({ kind: "error", text: `could not open session: ${msg}` }, chatId);
+        this.log({ kind: "error", text: `could not open session: ${errorText(e)}` }, chatId);
         // Kill and clear the wedged process/container so the retry or next delivery starts fresh.
         this.dropConnection(conn, proc, msg);
         this.brokenStart = true;
-        this.setState("crashed", msg);
       }
       throw e;
     }
@@ -627,17 +668,10 @@ export class AgentWorker {
       if (this.stopping || this.rt.isShuttingDown) return null;
       const firstMsg = (firstErr as Error).message;
       if (this.conn) this.dropConnection(this.conn, this.proc, firstMsg);
-      // an agent that is running answers sooner than a second start
-      if (this.handOver(a, d.chatId, RUNNING)) return "moved";
-      this.svc.insertMessage({
-        chatId: d.chatId,
-        authorType: "system",
-        authorId: "",
-        kind: "system",
-        body: `${a.name} could not start. Trying again.`,
-        meta: { agentId: a.id, reason: "start_retry" },
-      });
+      // the person has waited long already, and an agent that is running answers sooner than a second start
+      if (/timed out/.test(firstMsg) && this.handOver(a, d.chatId, RUNNING)) return "moved";
       try {
+        if (firstErr instanceof StartFailed) throw firstErr;
         return await attempt();
       } catch (secondErr) {
         if (this.stopping || this.rt.isShuttingDown) return null;
@@ -645,7 +679,7 @@ export class AgentWorker {
         if (this.conn) this.dropConnection(this.conn, this.proc, secondMsg);
         clearTimeout(this.restartTimer);
         this.restartTimer = undefined;
-        this.setState("crashed", secondMsg);
+        this.setState("crashed", NOT_STARTED);
         this.tellCouldNotStart(a, d, secondMsg);
         return null;
       }
@@ -750,12 +784,15 @@ export class AgentWorker {
       this.setState("budget", "spending limit reached");
       return "done";
     }
-    const prepared = await this.prepareSession(d, a);
+    const preparing = this.prepareSession(d, a);
+    this.rt.preparing.add(preparing);
+    const prepared = await preparing.finally(() => this.rt.preparing.delete(preparing));
     if (!prepared) return "unhealthy";
     if (prepared === "moved") return "done";
     const { conn, session } = prepared;
     if (this.stopping || this.rt.isShuttingDown) return "done";
     this.svc.setDeliveryState(d.id, "injected");
+    this.activeDelivery = d;
     this.currentRequester = { type: d.fromType, id: d.fromId };
     this.activeSession = session.sessionId;
     this.activeChat = d.chatId;
@@ -835,10 +872,18 @@ export class AgentWorker {
     } catch (e) {
       if (this.stopping || this.rt.isShuttingDown) return "done";
       const msg = (e as Error).message;
+      this.log({ kind: "error", text: errorText(e) }, d.chatId);
+      if (isPreparing(e)) {
+        this.dropConnection(conn, this.proc, msg);
+        this.brokenStart = true;
+        this.setState("crashed", NOT_STARTED);
+        this.tellCouldNotStart(a, d, errorText(e));
+        return "unhealthy";
+      }
       if (timedOut && this.conn === conn) {
         // Kill and drop a timed-out engine process so a wedged session cannot block later deliveries.
         this.dropConnection(conn, this.proc, msg);
-        this.setState("stopped", msg);
+        this.setState("stopped", "The last answer took too long");
       }
       this.svc.setDeliveryState(d.id, "failed", msg);
       if (d.fromType === "trigger") this.rt.gateway.triggers?.reveal(d.id);
@@ -848,7 +893,7 @@ export class AgentWorker {
         authorType: "system",
         authorId: "",
         kind: "error",
-        body: `${a.name} stopped before finishing (${msg}). Nothing was retried automatically. Ask again to retry.`,
+        body: `${a.name} stopped before finishing${plainReason(e as Error) && ` (${plainReason(e as Error)})`}. Nothing was retried automatically. Ask again to retry.`,
         meta: { agentId: a.id, deliveryId: d.id },
       });
     } finally {
@@ -856,6 +901,7 @@ export class AgentWorker {
       this.flushStream();
       this.replyBuf.delete(session.sessionId);
       this.activeSession = undefined;
+      this.activeDelivery = undefined;
       if (!this.stopping && !this.rt.isShuttingDown) {
         this.svc.bus.emitEvent({ type: "typing", chatId: d.chatId, agentId: a.id, on: false });
         if (this.conn && !this.conn.isClosed) this.setState("idle");
@@ -1037,6 +1083,7 @@ export class AgentWorker {
 
   private onUpdate(sessionId: string, u: any): void {
     if (!u) return;
+    if (this.activeDelivery && this.status.state === "starting") this.setState("working", "Reading your message", this.activeChat);
     switch (u.sessionUpdate) {
       case "agent_message_chunk":
         if (u.content?.type === "text") {
@@ -1291,6 +1338,19 @@ export class AgentRuntime {
     return ids.length;
   }
 
+  /** Remove what is left of this agent's earlier containers. True when it is certain that none runs. */
+  async removeContainers(agentId: string): Promise<boolean> {
+    const list = async () => (await execFileP("docker", ["ps", "-aq", "--filter", `label=circlechat.agent=${agentId}`], { timeout: 15_000 })).stdout.split(/\s+/).filter(Boolean);
+    try {
+      const ids = await list();
+      if (!ids.length) return true;
+      await execFileP("docker", ["rm", "-f", ...ids], { timeout: 60_000 }).catch(() => {}); // one may be on its way out already
+      return !(await list()).length;
+    } catch {
+      return false;
+    }
+  }
+
   /** On boot: pick up anything that was queued or in flight when the server stopped. */
   resume(): void {
     if (this.shuttingDown) return;
@@ -1303,10 +1363,36 @@ export class AgentRuntime {
     }
   }
 
-  /** Warm every agent in a chat (called when someone opens or starts typing in it). */
+  /**
+   * Agents get ready one after another, and only when no agent with a waiting message is starting: on a small
+   * server, starts at the same moment slow each other down, and the person who waits pays for it.
+   */
+  private warmQueue: Promise<unknown> = Promise.resolve();
+  private warmWaiting = new Set<string>();
+  preparing = new Set<Promise<unknown>>();
+  private warmInTurn(agentId: string, chatId: string): Promise<unknown> {
+    const key = `${agentId} ${chatId}`;
+    if (this.warmWaiting.has(key)) return this.warmQueue;
+    this.warmWaiting.add(key);
+    this.warmQueue = this.warmQueue.then(async () => {
+      while (this.preparing.size) await Promise.allSettled([...this.preparing]);
+      this.warmWaiting.delete(key);
+      if (this.shuttingDown || !this.svc.agent(agentId)) return;
+      // a slow engine doesn't hold up the others for its whole start
+      let timer: NodeJS.Timeout | undefined;
+      await Promise.race([this.worker(agentId).warm(chatId).catch(() => {}), new Promise((r) => (timer = setTimeout(r, 20_000)).unref())]);
+      clearTimeout(timer);
+    });
+    return this.warmQueue;
+  }
+
+  /** Warm every agent in a chat (called when someone opens or starts typing in it), the one that will answer first. */
   warmChat(chatId: string): void {
     if (this.shuttingDown) return;
-    for (const a of this.svc.chatAgents(chatId)) void this.worker(a.id).warm(chatId).catch(() => {});
+    const agents = this.svc.chatAgents(chatId);
+    const last = this.svc.lastSpeaker(chatId, agents)?.id;
+    const rank = new Map(agents.map((a) => [a.id, a.id === last ? -1 : this.readiness(a)]));
+    for (const a of agents.sort((x, y) => rank.get(x.id)! - rank.get(y.id)!)) void this.warmInTurn(a.id, chatId);
   }
 
   /**
@@ -1325,8 +1411,7 @@ export class AgentRuntime {
       .all(max) as any[];
     for (const r of rows) {
       if (this.shuttingDown) return;
-      if (!this.svc.agent(r.agent_id)) continue;
-      await this.worker(r.agent_id).warm(r.chat_id);
+      await this.warmInTurn(r.agent_id, r.chat_id);
     }
   }
 

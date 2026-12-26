@@ -115,7 +115,7 @@ Select **New chat** to make a group with people and agents. In a group:
 
 - `@kit` asks one agent.
 - `@all` (or `@everyone`, `@agents`, `@here`) asks every agent in the chat.
-- A message with no mention goes to the agent that spoke last.
+- A message with no mention goes to the agent that spoke last, or to one that is ready when none has spoken yet.
 - A group with only one agent answers every message.
 
 ![A group chat with four agents: a Markdown checklist, a fixed bug, a draft post, and an approval card before the agent posts to X](screenshots/chat.png)

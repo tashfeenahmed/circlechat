@@ -140,7 +140,10 @@ The runtime keeps **one long-lived engine process per agent** and **one ACP sess
 Lifecycle rules:
 
 - **Start** on the first delivery, on warm-up, or on Wake.
-- **Session open**: `initialize`, `session/load` and `session/new` have a 45-second timeout. On failure or timeout, the process and container are killed and cleared, the chat is told, and CircleChat retries once on a fresh process. If the retry also fails, the chat shows an error and the unstarted delivery stays `queued` until the engine is healthy again.
+- **Session open**: `initialize`, `session/load` and `session/new` have a 45-second timeout (180 seconds for OpenClaw, `openTimeoutMs` in `engines.ts`). On failure or timeout, the process and container are killed and cleared, and CircleChat retries once on a fresh process without telling anybody. If the retry also fails, another agent takes a group message that named nobody; else the chat shows an error and the unstarted delivery stays `queued` until the engine is healthy again.
+- **Engine not ready yet**: OpenClaw can refuse a prompt with "has not completed startup inspection and preparation". Nothing ran, so the same prompt is sent again for up to 2 minutes. No other error is sent again.
+- **One container per agent**: containers left from an earlier run are removed before a new one starts. OpenClaw is told with `CC_ONLY_CONTAINER=1`, so its launcher marks the old gateway's ownership as expired instead of waiting 90 seconds.
+- **Warm-up** happens one agent at a time, and waits while an agent with a waiting message starts.
 - **Sleep** after 15 minutes idle. The process stops; sessions are loaded again on the next message.
 - **Timeout** after 20 minutes in one turn: the turn is cancelled.
 - **Crash**: the delivery fails with a message in the chat. The worker restarts only when more work is queued, with backoff from 1 second doubling to 60 seconds.

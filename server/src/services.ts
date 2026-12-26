@@ -1044,14 +1044,20 @@ export class Services {
    * can't answer now. Then, or when no agent has spoken yet, the readiest one.
    */
   private oneAgentFor(msg: Message, agentsHere: Agent[]): Agent | undefined {
-    const last = this.db
-      .prepare("SELECT author_id FROM messages WHERE chat_id = ? AND author_type = 'agent' AND kind = 'text' AND id != ? ORDER BY ts DESC LIMIT 1")
-      .get(msg.chatId, msg.id) as { author_id: string } | undefined;
-    const speaker = last && agentsHere.find((x) => x.id === last.author_id);
+    const last = this.lastAuthor(msg.chatId);
+    const speaker = this.lastSpeaker(msg.chatId, agentsHere);
     if (speaker && this.readiness(speaker) < CANT_ANSWER) return speaker;
     // people who talk in a mirrored Slack or Telegram chat don't start an agent until one was called there
     if (!last && msg.authorId.includes(":")) return undefined;
     return this.readiest(agentsHere) ?? speaker ?? agentsHere[0];
+  }
+  private lastAuthor(chatId: string): string | undefined {
+    const r = this.db.prepare("SELECT author_id FROM messages WHERE chat_id = ? AND author_type = 'agent' AND kind = 'text' ORDER BY ts DESC LIMIT 1").get(chatId) as { author_id: string } | undefined;
+    return r?.author_id;
+  }
+  lastSpeaker(chatId: string, agentsHere: Agent[]): Agent | undefined {
+    const last = this.lastAuthor(chatId);
+    return agentsHere.find((a) => a.id === last);
   }
   private readiest(agents: Agent[], below = CANT_ANSWER): Agent | undefined {
     return agents

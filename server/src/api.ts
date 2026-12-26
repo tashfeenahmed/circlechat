@@ -1965,13 +1965,17 @@ export function buildApi(app: App): Hono<Env> {
     if (!inThatChat) requireRole(u, "builder");
     if (action === "pause") await w.stop();
     if (action === "cancel") w.cancelTurn();
+    const start = () =>
+      w.ensureStarted().catch(() => {
+        throw new HttpError(502, `${a.name} could not start. The reason is in its activity log.`);
+      });
     if (action === "wake") {
-      await w.ensureStarted();
+      await start();
       if (svc.queued(a.id).length) void w.pump().catch(() => {});
     }
     if (action === "restart") {
       await w.stop();
-      await w.ensureStarted();
+      await start();
       if (svc.queued(a.id).length) void w.pump().catch(() => {});
     }
     return c.json({ status: statusFor(app, u, app.runtime.statusOf(a.id)) });

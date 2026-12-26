@@ -150,10 +150,7 @@ test("wedged session/new during warm-up is killed, retried on a fresh process, a
     await waitFor(() => !isPidAlive(wedgedPid), "wedged first process was killed", 3_000);
 
     const msgs = (await c.get(`/api/chats/${chat.id}/messages`)).json.messages as any[];
-    assert.ok(
-      msgs.some((m) => m.kind === "system" && m.body === "Pip could not start. Trying again."),
-      "person sees retry notice",
-    );
+    assert.ok(!msgs.some((m) => m.authorType === "system"), "one failed start is nobody's business");
     const spawns = readLog(fake.logFile).filter((e) => e.ev === "spawn");
     assert.equal(spawns.length, 2, "retried once on a fresh process");
     assert.notEqual(spawns[0].pid, spawns[1].pid);
@@ -179,7 +176,7 @@ test("rejected session/new kills the broken process and succeeds on automatic re
     assert.equal(spawns.length, 2);
     await waitFor(() => !isPidAlive(spawns[0].pid), "rejected first process was killed", 3_000);
     const msgs = (await c.get(`/api/chats/${chat.id}/messages`)).json.messages as any[];
-    assert.ok(msgs.some((m) => m.kind === "system" && m.body === "Pip could not start. Trying again."));
+    assert.ok(!msgs.some((m) => m.authorType === "system"), "one failed start is nobody's business");
   } finally {
     await h.close();
     fake.cleanup();
@@ -198,7 +195,7 @@ test("process dying during initialize recovers automatically on retry when the n
     const reply = await agentReply(c, chat.id, pip.id, sent.ts, 10_000);
     assert.equal(reply.body, "fake got: hello after init crash");
     const msgs = (await c.get(`/api/chats/${chat.id}/messages`)).json.messages as any[];
-    assert.ok(msgs.some((m) => m.kind === "system" && m.body === "Pip could not start. Trying again."));
+    assert.ok(!msgs.some((m) => m.authorType === "system"), "one failed start is nobody's business");
     assert.equal(readLog(fake.logFile).filter((e) => e.ev === "spawn").length, 2);
   } finally {
     await h.close();
@@ -227,7 +224,6 @@ test("process dying during initialize does not wedge worker, retries cleanly, an
     );
 
     const msgsAfterFail = (await c.get(`/api/chats/${chat.id}/messages`)).json.messages as any[];
-    assert.ok(msgsAfterFail.some((m) => m.kind === "system" && m.body === "Pip could not start. Trying again."));
     assert.ok(msgsAfterFail.some((m) => m.kind === "error" && m.body === COULD_NOT_START));
 
     // Delivery stays queued (never ran) and does not spin
