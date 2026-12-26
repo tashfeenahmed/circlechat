@@ -66,6 +66,7 @@ export class AcpConnection extends EventEmitter {
   private buf = "";
   private closed = false;
   private cancelled = new Set<string>();
+  private loading = new Set<string>();
   agentCapabilities: any = {};
   agentInfo: any = {};
 
@@ -152,6 +153,8 @@ export class AcpConnection extends EventEmitter {
 
   private handleNotification(msg: any): void {
     if (msg.method === "session/update") {
+      // the engine repeats the old conversation while it loads it: nothing of that happens now
+      if (this.loading.has(msg.params?.sessionId)) return;
       try {
         this.handlers.onUpdate(msg.params?.sessionId, msg.params?.update);
       } catch (e) {
@@ -243,16 +246,24 @@ export class AcpConnection extends EventEmitter {
     return r.sessionId;
   }
 
-  async loadSession(sessionId: string, cwd: string, mcpServers: unknown[], timeoutMs = DEFAULT_SESSION_OPEN_TIMEOUT_MS): Promise<boolean> {
-    if (!this.agentCapabilities?.loadSession) return false;
+  /** `why` is there when the engine refused: the conversation can't go on in this session. */
+  async loadSession(sessionId: string, cwd: string, mcpServers: unknown[], timeoutMs = DEFAULT_SESSION_OPEN_TIMEOUT_MS): Promise<{ why?: string; model?: string }> {
+    if (!this.agentCapabilities?.loadSession) return { why: "this engine can't load a session" };
+    this.loading.add(sessionId);
     try {
-      await this.requestWhenReady("session/load", { sessionId, cwd, mcpServers }, timeoutMs);
-      return true;
+      const r = await this.requestWhenReady("session/load", { sessionId, cwd, mcpServers }, timeoutMs);
+      return { model: typeof r?.models?.currentModelId === "string" ? r.models.currentModelId : undefined };
     } catch (e) {
       // Transport/process failure or timeout means the connection itself is wedged or dead: propagate so it is reset.
       if (this.closed || isPreparing(e) || (e instanceof AcpError && /timed out|connection closed|exited|process error/i.test(e.message))) throw e;
-      return false;
+      return { why: errorText(e) };
+    } finally {
+      this.loading.delete(sessionId);
     }
+  }
+
+  setModel(sessionId: string, modelId: string, timeoutMs = DEFAULT_SESSION_OPEN_TIMEOUT_MS): Promise<unknown> {
+    return this.request("session/set_model", { sessionId, modelId }, timeoutMs);
   }
 
   prompt(sessionId: string, text: string): Promise<{ stopReason: string; usage?: any }> {

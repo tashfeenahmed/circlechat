@@ -53,6 +53,8 @@ export interface EngineDef {
   sessionMcp?: boolean;
   /** false: the engine can only call its vendor directly, so it gets the real key instead of the model proxy */
   modelProxy?: boolean;
+  /** a loaded conversation goes on with the model it began with, until it is told another one */
+  keepsModel?: boolean;
   /** Smallest container memory the engine runs in, e.g. "4g". The sandbox_memory setting can raise it, not lower it. */
   minMemory?: string;
   /** How long a start may take before it counts as failed. Default: DEFAULT_SESSION_OPEN_TIMEOUT_MS (45 s). */
@@ -142,6 +144,7 @@ export const ENGINES: EngineDef[] = [
     name: "Hermes Agent",
     vendor: "Nous Research",
     description: "Learns skills, remembers, any model",
+    keepsModel: true,
     image: "circlechat/engine-hermes:latest",
     protocol: "acp",
     providerKinds: ["openai-compatible", "anthropic", "openai"],

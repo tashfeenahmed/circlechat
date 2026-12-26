@@ -1,12 +1,11 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Model proxy: agents call their model through CircleChat, so provider keys never
-// enter a sandbox. Each running agent gets its own token; the engine is pointed at
+// enter a sandbox. Each agent has its own token, valid while it runs; the engine is pointed at
 //   <base>/llm/<token>/v1/...         OpenAI-compatible and OpenAI providers
 //   <base>/llm/<token>/anthropic/...  Anthropic
 // and this proxy adds the real key and forwards to the provider's own address only.
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { Readable } from "node:stream";
-import { randomBytes } from "node:crypto";
 import type { ModelProvider } from "./engines.ts";
 
 interface Grant {
@@ -22,28 +21,37 @@ const DEFAULT_BASE: Record<ModelProvider["kind"], string> = {
 // never forwarded upstream: the agent's stand-in token, hop-by-hop headers, and anything that names this server
 const DROP = new Set(["authorization", "x-api-key", "api-key", "host", "connection", "content-length", "accept-encoding", "cookie", "forwarded", "x-forwarded-for", "x-forwarded-host", "x-forwarded-proto", "x-real-ip"]);
 const DROP_BACK = new Set(["content-encoding", "content-length", "transfer-encoding", "connection", "set-cookie"]);
+/** The stand-in token, for keeping it out of logs. */
+export const MODEL_TOKEN = /ccm_[A-Za-z0-9_-]{20,}/g;
 export const LLM_ROUTE = /^\/llm\/([A-Za-z0-9_-]{20,})\/(v1|anthropic)(\/[^?#]*)?(\?[^#]*)?$/;
 
 export class ModelProxy {
   private grants = new Map<string, Grant>();
+  private secretOf: (agentId: string) => string;
 
-  /** The provider an engine should see: same models, our address, a stand-in token. */
-  wrap(agentId: string, provider: ModelProvider, base: string): { provider: ModelProvider; token: string } {
-    const token = "ccm_" + randomBytes(24).toString("base64url");
-    this.grants.set(token, { agentId, provider });
+  /** `secretOf` must stay the same for an agent: Hermes refuses to resume a conversation whose key or address changed. */
+  constructor(secretOf: (agentId: string) => string) {
+    this.secretOf = secretOf;
+  }
+
+  /** The provider an engine should see: same models, our address, a stand-in token. `release` ends its use. */
+  wrap(agentId: string, provider: ModelProvider, base: string): { provider: ModelProvider; token: string; release: () => void } {
+    const token = "ccm_" + this.secretOf(agentId);
+    const grant: Grant = { agentId, provider };
+    this.grants.set(token, grant);
     const root = `${base.replace(/\/+$/, "")}/llm/${token}`;
     return {
       token,
+      // the next process of this agent has the same token: an old one that ends late must not take it away
+      release: () => {
+        if (this.grants.get(token) === grant) this.grants.delete(token);
+      },
       provider: {
         ...provider,
         apiKey: token,
         baseUrl: provider.kind === "anthropic" ? `${root}/anthropic` : `${root}/v1`,
       },
     };
-  }
-
-  revoke(token: string | undefined): void {
-    if (token) this.grants.delete(token);
   }
 
   revokeAgent(agentId: string): void {

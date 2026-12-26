@@ -310,7 +310,7 @@ test("model proxy: engines get a stand-in token, the proxy adds the real key and
   });
   await new Promise<void>((r) => upstream.listen(0, "127.0.0.1", r));
   const up = `http://127.0.0.1:${(upstream.address() as any).port}`;
-  const proxy = new ModelProxy();
+  const proxy = new ModelProxy((id) => `secret-of-the-agent-${id}`);
   const front = createServer(async (req, res) => {
     if (!(await proxy.handle(req, res))) res.writeHead(404).end();
   });

@@ -152,7 +152,7 @@ Lifecycle rules:
 
 ## Model calls
 
-Engines call their model through CircleChat's model proxy (`server/src/agents/modelproxy.ts`), not the provider directly. When the runtime starts an engine it creates a stand-in token for that agent and gives the engine `<base>/llm/<token>/v1` (OpenAI-compatible and OpenAI) or `<base>/llm/<token>/anthropic` (Anthropic) as its model address. The proxy adds the real key, forwards to the provider's own address only, and streams the answer back. The token is revoked when the engine stops. Gemini CLI is the exception: it only talks to Google, so it gets the key itself.
+Engines call their model through CircleChat's model proxy (`server/src/agents/modelproxy.ts`), not the provider directly. When the runtime starts an engine it turns on a stand-in token for that agent, the same one at every start, and gives the engine `<base>/llm/<token>/v1` (OpenAI-compatible and OpenAI) or `<base>/llm/<token>/anthropic` (Anthropic) as its model address. The proxy adds the real key, forwards to the provider's own address only, and streams the answer back. The token is revoked when the engine stops. Gemini CLI is the exception: it only talks to Google, so it gets the key itself.
 
 ## The database
 
