@@ -129,6 +129,10 @@ svg.i.lg { width: 22px; height: 22px; }
 .m > .av { --s: 34px; margin-bottom: 2px; }
 .m .spacer { width: 34px; flex: none; }
 .m .stackm { display: flex; flex-direction: column; gap: 3px; align-items: flex-start; min-width: 0; }
+/* a card needs more air than one bubble after the other */
+.m:has(.setup-card, .ap-card) { margin: 6px 0; }
+.m .stackm > :is(.setup-card, .ap-card):not(:first-child, .name + *) { margin-top: 6px; }
+.m .stackm > :is(.setup-card, .ap-card):not(:last-child) { margin-bottom: 6px; }
 .m .name { font-size: 12.5px; font-weight: 600; margin-left: 12px; color: var(--nm, var(--ink-3)); }
 .bub { background: var(--them); border-radius: 20px; padding: 9px 14px; font-size: 15px; max-width: 560px; }
 .bub.agent { background: var(--tint, var(--them)); }
@@ -2625,6 +2629,11 @@ mark { background: #FFF1B8; border-radius: 3px; color: inherit; }
 .ap-card { border: 0; background: var(--raised); box-shadow: var(--sh-1); max-width: 560px; width: 100%; container-type: inline-size; container-name: ap-card; }
 .ap-card.pending { background: #FFFBF2; }
 .ap-code { background: rgba(28, 32, 52, .045); border-radius: 14px; padding: 10px 12px; overflow-wrap: anywhere; }
+.ap-words { display: flex; flex-direction: column; gap: 5px; }
+.ap-line { overflow-wrap: anywhere; }
+/* all of the text: nobody should say yes to words they did not see */
+.ap-words .email-ap-body { max-height: none; }
+.ap-raw summary { cursor: pointer; font-size: 13px; color: var(--ink-3); }
 .ap-meta { display: flex; align-items: baseline; gap: 10px; margin-top: 8px; }
 .ap-meta-text { flex: 1; min-width: 0; }
 .ap-details { flex: none; margin: -2px -6px -2px auto; padding: 2px 6px; border-radius: 8px; font-size: 13px; font-weight: 500; color: var(--ink-2); white-space: nowrap; }

@@ -32,7 +32,7 @@ export async function startSignIn(o: { way: ConnectWay; appId: string; identity?
 }
 
 /** Settings, Apps: an app with both a one-tap sign-in and a token form. Sign-in first, token as the other way. */
-export function OneTapModal({ app, busy, onSignIn, onToken, onClose }: { app: CatalogApp; busy: boolean; onSignIn: () => void; onToken: () => void; onClose: () => void }) {
+export function OneTapModal({ app, busy, onSignIn, onToken, onClose }: { app: CatalogApp; busy: boolean; onSignIn: () => void; onToken?: () => void; onClose: () => void }) {
   return (
     <Modal
       title={`Connect ${app.name}`}
@@ -42,9 +42,11 @@ export function OneTapModal({ app, busy, onSignIn, onToken, onClose }: { app: Ca
       width={460}
       footer={
         <>
-          <button type="button" className="btn ghost" onClick={onToken}>
-            Use a token instead
-          </button>
+          {onToken && (
+            <button type="button" className="btn ghost" onClick={onToken}>
+              Use a token instead
+            </button>
+          )}
           <button type="button" className="btn primary" style={{ marginLeft: "auto" }} disabled={busy} autoFocus onClick={onSignIn}>
             {busy ? "Opening…" : "Sign in"}
           </button>
@@ -52,6 +54,11 @@ export function OneTapModal({ app, busy, onSignIn, onToken, onClose }: { app: Ca
       }
     >
       <p style={{ margin: 0 }}>Sign in to {app.name} and allow access. You come back here and choose which agents can use it.</p>
+      {app.connect?.note && (
+        <p className="muted" style={{ margin: "10px 0 0" }}>
+          {app.connect.note}
+        </p>
+      )}
     </Modal>
   );
 }
@@ -219,7 +226,7 @@ function ConnectAppCard({ m }: { m: Message }) {
   const { isAdmin, go } = useStore();
   const { ag, by, state, open, isBuilder, busy, setBusy, decline, fail, toast } = useCard(m);
   const meta = m.meta;
-  const target = meta.target as { app: string; name: string; source: "builtin" | "catalog"; mode: "connect" | "allow" | "reconnect"; connectionId?: string };
+  const target = meta.target as { app: string; name: string; source: "builtin" | "catalog"; mode: "connect" | "allow" | "reconnect"; connectionId?: string; another?: boolean };
   const name = target.name;
   const agentName = ag?.name ?? "the agent";
   const [scope, setScope] = useState<CardScope>("chat");
@@ -291,7 +298,7 @@ function ConnectAppCard({ m }: { m: Message }) {
             : null;
   const oneTap = step?.way === "builtin_oauth" || step?.way === "catalog";
   const blocked = step?.way === "needs_admin";
-  const title = allow && state !== "connected" ? `Let ${agentName} use ${name} here` : target.mode === "reconnect" && open ? `Sign in to ${name} again` : `Connect ${name}`;
+  const title = allow && state !== "connected" ? `Let ${agentName} use ${name} here` : target.mode === "reconnect" && open ? `Sign in to ${name} again` : target.another && open ? `Connect another ${name} account` : `Connect ${name}`;
   return (
     <>
       <CardShell
@@ -344,6 +351,7 @@ function ConnectAppCard({ m }: { m: Message }) {
                 {meta.error}
               </p>
             )}
+            {step?.note && !allow && isBuilder && <p className="muted">{step.note}</p>}
             {blocked && isBuilder && <p>{step?.text}</p>}
             {isBuilder && !blocked && (
               <div className="setup-picks">

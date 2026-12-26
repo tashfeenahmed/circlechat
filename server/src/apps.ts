@@ -102,10 +102,24 @@ function safeRelPath(raw: unknown, name: string): string {
 /** Encode an RFC 2822 plain-text email into Gmail's base64url raw format. */
 function encodeRawEmail(opts: { to: string; subject: string; body: string; cc?: string }): string {
   const cleanHeader = (v: string) => v.replace(/[\r\n]+/g, " ").trim();
+  // "Café" in a subject must be sent as an encoded word (RFC 2047), in pieces of at most 75 characters
+  const words = (v: string) => {
+    if (/^[\x20-\x7e]*$/.test(v)) return v;
+    const parts: string[] = [];
+    let part = "";
+    for (const ch of v) {
+      if (Buffer.byteLength(part + ch) > 42) {
+        parts.push(part);
+        part = "";
+      }
+      part += ch;
+    }
+    return [...parts, part].map((p) => `=?UTF-8?B?${Buffer.from(p, "utf8").toString("base64")}?=`).join("\r\n ");
+  };
   const lines = [
     `To: ${cleanHeader(opts.to)}`,
     ...(opts.cc ? [`Cc: ${cleanHeader(opts.cc)}`] : []),
-    `Subject: ${cleanHeader(opts.subject)}`,
+    `Subject: ${words(cleanHeader(opts.subject))}`,
     "MIME-Version: 1.0",
     'Content-Type: text/plain; charset="UTF-8"',
     "",

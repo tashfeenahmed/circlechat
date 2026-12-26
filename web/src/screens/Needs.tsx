@@ -5,6 +5,7 @@ import { api, type Approval } from "../api.ts";
 import { useBus, useStore, isPhone } from "../store.tsx";
 import { AgentAv, Empty, Filters, Icon, shortWhen, hhmm, ago, pressable } from "../ui/ui.tsx";
 import { SkillCard } from "../ui/skillParts.tsx";
+import { ApprovalWords, canApprove } from "../ui/approvalParts.tsx";
 import { decide, decisionText, chatTitle } from "./Chats.tsx";
 
 export function NeedsScreen({ id }: { id?: string }) {
@@ -60,7 +61,7 @@ export function NeedsScreen({ id }: { id?: string }) {
                 <AgentAv a={a} />
                 <div className="mid">
                   <div className="t">
-                    <b>{(ap.detail?.skill ? `Skill: ${ap.detail.skill.title}` : ap.detail?.tool) ?? ap.detail?.title ?? ap.title}</b>
+                    <b>{(ap.detail?.skill ? `Skill: ${ap.detail.skill.title}` : ap.detail?.words ? cap(ap.detail.words.action) : ap.detail?.tool) ?? ap.detail?.title ?? ap.title}</b>
                     <time>{shortWhen(ap.createdAt)}</time>
                   </div>
                   <div className="b">
@@ -89,8 +90,10 @@ export function NeedsScreen({ id }: { id?: string }) {
   );
 }
 
+const cap = (s: string) => s.charAt(0).toUpperCase() + s.slice(1);
+
 function Detail({ ap }: { ap: Approval }) {
-  const { agent, chat, user, go, fail, toast } = useStore();
+  const { me, agent, chat, user, go, fail, toast } = useStore();
   const [busy, setBusy] = useState(false);
   const a = agent(ap.agentId);
   const c = chat(ap.chatId);
@@ -106,6 +109,7 @@ function Detail({ ap }: { ap: Approval }) {
       setBusy(false);
     }
   };
+  const mayApprove = canApprove(ap, me.id);
   const requester = d.requester?.type === "user" ? user(d.requester.id)?.name : d.requester?.type === "agent" ? agent(d.requester.id)?.name : "";
   const msLeft = Math.max(0, ap.expiresAt - Date.now());
   const hoursLeft = Math.round(msLeft / 3600_000);
@@ -135,47 +139,49 @@ function Detail({ ap }: { ap: Approval }) {
         </div>
       ) : (
         <>
-      <div className="group" style={{ marginTop: 22, padding: "12px 14px" }}>
-        <div className="small muted" style={{ marginBottom: 6 }}>
-          Exact action
+      {(d.emailPreview || d.words) && (
+        <div style={{ marginTop: 22 }}>
+          <ApprovalWords detail={d} />
         </div>
-        <code className="tool" style={{ background: "none", padding: 0, fontSize: 14 }}>
-          {d.tool ?? (d.kind ? `sandbox.${d.kind}` : "action")}
-        </code>
-        {d.emailPreview ? (
-          <div className="email-ap-box" style={{ marginTop: 10 }}>
-            <div className="small">
-              <span className="muted">To:</span> {(d.emailPreview.to ?? []).join(", ")}
-            </div>
-            <div className="small">
-              <span className="muted">Subject:</span> <b>{d.emailPreview.subject}</b>
-            </div>
-            {d.emailPreview.attachments?.length > 0 && (
-              <div className="small">
-                <span className="muted">Attachments:</span> {d.emailPreview.attachments.join(", ")}
-              </div>
-            )}
-            <div className="email-ap-body">{d.emailPreview.body}</div>
-          </div>
-        ) : d.tool ? (
+      )}
+      {d.emailPreview || d.words ? (
+        <details className="ap-raw" style={{ marginTop: 12 }}>
+          <summary>Technical details</summary>
+          <code className="tool" style={{ background: "none", padding: 0 }}>
+            {d.tool}
+          </code>
           <pre className="json" style={{ marginTop: 10 }}>
             {JSON.stringify(d.args ?? {}, null, 2)}
           </pre>
-        ) : d.rawInput ? (
-          <pre className="json" style={{ marginTop: 10 }}>
-            {JSON.stringify(d.rawInput, null, 2)}
-          </pre>
-        ) : d.title ? (
-          <div style={{ marginTop: 8 }}>{d.title}</div>
-        ) : null}
-      </div>
+        </details>
+      ) : (
+        <div className="group" style={{ marginTop: 22, padding: "12px 14px" }}>
+          <div className="small muted" style={{ marginBottom: 6 }}>
+            Exact action
+          </div>
+          <code className="tool" style={{ background: "none", padding: 0, fontSize: 14 }}>
+            {d.tool ?? (d.kind ? `sandbox.${d.kind}` : "action")}
+          </code>
+          {d.tool ? (
+            <pre className="json" style={{ marginTop: 10 }}>
+              {JSON.stringify(d.args ?? {}, null, 2)}
+            </pre>
+          ) : d.rawInput ? (
+            <pre className="json" style={{ marginTop: 10 }}>
+              {JSON.stringify(d.rawInput, null, 2)}
+            </pre>
+          ) : d.title ? (
+            <div style={{ marginTop: 8 }}>{d.title}</div>
+          ) : null}
+        </div>
+      )}
       <div className="group" style={{ marginTop: 12 }}>
         <div className="it">
           <span className="ic">
             <Icon n="key" />
           </span>
           Acts as
-          <span className="right">{d.identity || (d.sandbox ? `${a?.name ?? "agent"} in its ${d.sandbox} sandbox` : "the agent")}</span>
+          <span className="right">{(d.onlyUser ? user(d.onlyUser)?.name : d.words ? d.words.account || d.resource : d.identity) || (d.sandbox ? `${a?.name ?? "agent"} in its ${d.sandbox} sandbox` : "the agent")}</span>
         </div>
         {d.resource && (
           <div className="it">
@@ -206,23 +212,28 @@ function Detail({ ap }: { ap: Approval }) {
       {ap.state === "pending" ? (
         <>
           <div className="row" style={{ gap: 10, marginTop: 22 }}>
-            <button className="btn primary lg grow" disabled={busy} onClick={() => act("allow_once")}>
-              Approve once
-            </button>
+            {mayApprove && (
+              <button className="btn primary lg grow" disabled={busy} onClick={() => act("allow_once")}>
+                Approve once
+              </button>
+            )}
+            {mayApprove && (
             <button className="btn lg grow" disabled={busy} onClick={() => act("allow_always")}>
               {ap.source === "acp" ? "Always for this agent" : c ? `Always in ${chatTitle(c, agent)}` : "Always in this chat"}
             </button>
+            )}
             <button className="btn lg ghost" disabled={busy} onClick={() => act("deny")}>
               Deny
             </button>
           </div>
           <div className="row small" style={{ gap: 10, marginTop: 14, color: "var(--ink-2)" }}>
+            {!mayApprove && `This uses ${user(d.onlyUser)?.name ?? "another person"}'s own account. Only they can approve it. `}
             No answer in {timeLeft} means no. {a?.name ?? "The agent"} will be told.
           </div>
         </>
       ) : (
         <div style={{ marginTop: 22 }}>
-          <span className={`status ${ap.state === "approved" ? "done" : ap.state === "denied" ? "blocked" : "sleeping"}`}>
+          <span className={`status ${ap.state === "approved" ? "done" : ap.state === "denied" ? "blocked" : "off"}`}>
             <Icon n={ap.state === "approved" ? "check" : "x"} />
             {decisionText(ap, (id) => user(id)?.name ?? "someone")}
           </span>

@@ -1294,7 +1294,7 @@ export function buildApi(app: App): Hono<Env> {
     }
     const cachedApp = app.composio.getCachedApp(row.slug);
     const appName = cachedApp?.name ?? row.slug;
-    const accountLabel = ca.accountLabel || row.alias || "Connected account";
+    const accountLabel = (ca.accountLabel.includes("@") ? "" : await app.composio.mailAddress(row.slug, row.composio_user_id, ca.id)) || ca.accountLabel || row.alias || "Connected account";
     const ts = now();
 
     if (row.reconnect_id) {
@@ -2712,6 +2712,9 @@ export function buildApi(app: App): Hono<Env> {
       throw new HttpError(403, "You can't answer this one");
     const b = await c.req.json();
     const decision = String(b.decision);
+    // a personal account speaks for its owner: others can stop it, only the owner can say yes
+    if (ap.detail?.onlyUser && ap.detail.onlyUser !== u.id && decision !== "deny")
+      throw new HttpError(403, `This uses ${app.gateway.authorName("user", ap.detail.onlyUser)}'s own account. Only they can approve it.`);
     if (!["allow_once", "allow_always", "deny"].includes(decision)) throw bad("decision must be allow_once, allow_always or deny");
     if (ap.source === "gateway" && ap.detail?.skill && decision !== "deny") {
       // a skill changes how every agent works: only a builder may save it, one by one
@@ -2730,9 +2733,6 @@ export function buildApi(app: App): Hono<Env> {
       }
     }
     const out = svc.decideApproval(ap.id, decision === "deny" ? "denied" : "approved", decision, u.id, String(b.reason ?? "").slice(0, 500));
-    // reflect the answer on the approval card in chat
-    const card = db.prepare("SELECT id FROM messages WHERE kind = 'approval' AND json_extract(meta, '$.approvalId') = ?").get(ap.id) as any;
-    if (card) svc.updateMessageMeta(card.id, { state: out.state, decidedBy: u.id, decision });
     return c.json({ approval: out });
   });
 
@@ -3203,6 +3203,7 @@ export function buildApi(app: App): Hono<Env> {
       if (!existingReconnect || json<any>(existingReconnect.config, {}).slug !== rawSlug) {
         throw new HttpError(404, "Connection not found");
       }
+      if (existingReconnect.identity === "user" && existingReconnect.owner_user_id !== u.id) throw new HttpError(403, "Only the owner of this account can sign in again.");
     }
 
     const identity: "agent" | "user" = existingReconnect
@@ -3295,6 +3296,7 @@ export function buildApi(app: App): Hono<Env> {
       });
       const callbackUrl = `${oauthOrigin(c)}/api/catalog/callback?state=${encodeURIComponent(state)}`;
       try {
+        await app.composio.prepareLimitedSignIn(rawSlug);
         const link = await app.composio.startConnectLink({
           slug: rawSlug,
           composioUserId,
@@ -3441,6 +3443,7 @@ export function buildApi(app: App): Hono<Env> {
     if (reconnectId) {
       const existing = db.prepare("SELECT * FROM connections WHERE id = ? AND app = 'oauth'").get(reconnectId) as any;
       if (!existing || json<any>(existing.config, {}).preset !== p.id) throw new HttpError(404, "connection not found");
+      if (existing.identity === "user" && existing.owner_user_id !== u.id) throw new HttpError(403, "Only the owner of this account can sign in again.");
     }
     const identity = b.identity === "user" ? "user" : "agent";
     const card = cardForConnect(u, b.card, (s) => s.app.id === p.id && s.way === "builtin_oauth" && (!reconnectId || s.reconnectId === reconnectId));

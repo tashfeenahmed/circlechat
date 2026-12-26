@@ -97,12 +97,15 @@ test("the one-tap rule: own sign-in first, then the catalog, then a token, then 
   const w = await world();
   try {
     const { app } = w.h;
-    const way = (id: string) => connectWay({ db: app.db, composio: app.composio }, builtinApp(id)!);
+    const full = (id: string) => connectWay({ db: app.db, composio: app.composio }, builtinApp(id)!);
+    const bare = ({ note: _, ...w }: ReturnType<typeof connectWay>) => w;
+    const way = (id: string) => bare(full(id));
     const listed = async (id: string) => {
       const j = (await w.owner.get("/api/apps/catalog")).json;
       return id === "github" ? j.github.connect : j.apps.find((a: any) => a.id === id).connect;
     };
     // no own Google app: one tap through the catalog
+    assert.match(full("gmail").note!, /show the name Composio.*contacts and your profile/);
     assert.deepEqual(way("gmail"), { way: "catalog", slug: "gmail" });
     assert.deepEqual(way("outlook_calendar"), { way: "catalog", slug: "outlook" });
     // token apps: one tap when there is one, the token form stays the other way
@@ -114,9 +117,9 @@ test("the one-tap rule: own sign-in first, then the catalog, then a token, then 
     const drive = way("google_drive");
     assert.equal(drive.way, "needs_admin");
     assert.match(drive.text!, /admin must set up Google first/);
-    for (const id of ["gmail", "notion", "github", "twilio", "google_drive"]) assert.deepEqual(await listed(id), way(id), `${id}: Settings shows the same`);
+    for (const id of ["gmail", "notion", "github", "twilio", "google_drive"]) assert.deepEqual(await listed(id), full(id), `${id}: Settings shows the same`);
     // catalog apps
-    const cat = (slug: string, name: string) => connectWay({ db: app.db, composio: app.composio }, { id: slug, name, source: "catalog" });
+    const cat = (slug: string, name: string) => bare(connectWay({ db: app.db, composio: app.composio }, { id: slug, name, source: "catalog" }));
     assert.deepEqual(cat("trello", "Trello"), { way: "catalog", slug: "trello" });
     assert.deepEqual(cat("hackernews", "Hacker News"), { way: "catalog", slug: "hackernews" });
     assert.deepEqual(cat("tavily", "Tavily"), { way: "catalog_key", slug: "tavily" });
@@ -124,7 +127,7 @@ test("the one-tap rule: own sign-in first, then the catalog, then a token, then 
 
     // the workspace has its own Google app: that one wins, only for Google
     await w.owner.put("/api/oauth/providers/google", { clientId: "g-cid", clientSecret: "g-secret", enabledLogin: false });
-    assert.deepEqual(way("gmail"), { way: "builtin_oauth" });
+    assert.deepEqual(full("gmail"), { way: "builtin_oauth" }, "your own Google app shows your own name, so there is no note");
     assert.deepEqual(way("outlook_mail"), { way: "catalog", slug: "outlook" });
     assert.deepEqual(await listed("gmail"), { way: "builtin_oauth" });
   } finally {
@@ -181,7 +184,7 @@ test("connect from the chat: card, sign-in, back in the same chat, only this cha
     assert.equal(card.authorId, agent.id);
     assert.deepEqual(card.meta.target, { kind: "app", app: "gmail", name: "Gmail", source: "builtin", mode: "connect" });
     assert.equal(card.meta.reason, "To read your support mail");
-    assert.deepEqual(card.meta.abilities, ["Can read mail", "Can create drafts", "Can send mail"]);
+    assert.deepEqual(card.meta.abilities, ["Can read mail", "Can create drafts", "Can send mail", "Can delete mail"]);
     assert.equal(card.meta.state, "waiting");
 
     // a second call points to the open card

@@ -57,6 +57,12 @@ const PLAIN: [RegExp, string][] = [
   [/^skills?_/, "Looking at a skill"],
   [/^(app_|agent_|event_types)/, "Looking at the apps"],
   [/^github_/, "Working in GitHub"],
+  [/^(gmail|outlook)_.*(send|reply|forward|draft)/, "Writing an email"],
+  [/^(gmail|outlook)_/, "Working with email"],
+  [/^(gcal|googlecalendar|google_calendar)_/, "Working in the calendar"],
+  [/^(gdrive|googledrive|google_drive|onedrive|one_drive)_/, "Working in the files online"],
+  [/^slack_/, "Working in Slack"],
+  [/^notion_/, "Working in Notion"],
   [/^(handoff|list_agents|delegate_task|task)$/, "Asking another agent"],
   [/^(image_generate|generate_image)$/, "Making a picture"],
 ];

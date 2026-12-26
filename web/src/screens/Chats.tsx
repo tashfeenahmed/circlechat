@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Chat list, conversation, composer with @mentions, group info drawer, new chat.
+import { ApprovalWords, canApprove } from "../ui/approvalParts.tsx";
 import { EventLogo, eventSettingsText } from "./Events.tsx";
 import { Fragment, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ClipboardEvent as RCE, type CSSProperties, type DragEvent as RDE, type KeyboardEvent as RKE, type MutableRefObject, type ReactNode, type TouchEvent as RTE } from "react";
 import { api, loadTemplates, uploadChatFile, type Agent, type AgentTemplate, type AppEvent, type Approval, type Chat, type Doing, type Member, type Message, type MessageFile, type ReactionSummary, type Schedule, type Task } from "../api.ts";
@@ -2528,12 +2529,12 @@ export function argsSummary(args: any): string {
   return parts.join(", ");
 }
 
-export function decisionText(ap: Pick<Approval, "state" | "decision" | "decidedBy">, userName: (id: string) => string): string {
+export function decisionText(ap: Pick<Approval, "state" | "decision" | "decidedBy"> & { reason?: string | null }, userName: (id: string) => string): string {
   const by = ap.decidedBy && ap.decidedBy !== "system" ? userName(ap.decidedBy) : "";
   if (ap.state === "approved") return `${ap.decision === "allow_always" ? "Always allowed" : "Approved once"}${by ? ` by ${by}` : ""}`;
   if (ap.state === "denied") return `Denied${by ? ` by ${by}` : ""}`;
   if (ap.state === "expired") return "No answer in time, so no";
-  if (ap.state === "cancelled") return "Cancelled";
+  if (ap.state === "cancelled") return ap.reason ? `Closed. ${ap.reason}` : "Cancelled";
   return "Waiting for you";
 }
 
@@ -2703,7 +2704,15 @@ function AutoActionNote({ m }: { m: Message }) {
           <Icon n="zap" size="sm" />
         </span>
         <span className="auto-note-text">
-          <b>{agentName}</b> ran <code className="tool">{toolName || "a tool"}</code> without asking
+          {m.meta?.phrase ? (
+            <>
+              <b>{agentName}</b> did this without asking: {String(m.meta.phrase)}
+            </>
+          ) : (
+            <>
+              <b>{agentName}</b> ran <code className="tool">{toolName || "a tool"}</code> without asking
+            </>
+          )}
         </span>
         <span className="auto-note-actions">
           <button type="button" className="btn xs ghost" onClick={() => setOpen(true)}>
@@ -2717,14 +2726,14 @@ function AutoActionNote({ m }: { m: Message }) {
         </span>
       </div>
       {open && (
-        <Modal title={`${agentName} ran ${toolName || "a tool"}`} width={500} onClose={() => setOpen(false)}>
+        <Modal title={m.meta?.phrase ? `${agentName}: ${String(m.meta.phrase)}` : `${agentName} ran ${toolName || "a tool"}`} width={500} onClose={() => setOpen(false)}>
           <div className="col" style={{ gap: 12 }}>
             <div className="row" style={{ gap: 8, flexWrap: "wrap" }}>
               <span className={`status ${m.meta?.status === "error" ? "blocked" : "done"}`}>
                 {m.meta?.status === "error" ? "Error" : "Completed"}
               </span>
               <span className="small muted">Ran automatically in Work on its own mode</span>
-              {m.meta?.identity && <span className="small muted">· {String(m.meta.identity)}</span>}
+              {m.meta?.identity && <span className="small muted">· {asWho(String(m.meta.identity))}</span>}
             </div>
             <div>
               <label className="label">Arguments</label>
@@ -2748,17 +2757,22 @@ function AutoActionNote({ m }: { m: Message }) {
   );
 }
 
+/** "as the person who asked", "with Gmail" */
+export const asWho = (identity: string): string => (/^as /.test(identity) ? identity : / \(agent identity\)$/.test(identity) ? `with ${identity.replace(/ \(agent identity\)$/, "")}` : `as ${identity}`);
+
 function ApprovalCard({ m, ap }: { m: Message; ap?: Approval }) {
-  const { user, agent, upsertAgent, isBuilder, autoApprovalsEnabled, fail, go, toast } = useStore();
+  const { me, user, agent, upsertAgent, isBuilder, autoApprovalsEnabled, fail, go, toast } = useStore();
   const [busy, setBusy] = useState(false);
   const [confirmAuto, setConfirmAuto] = useState(false);
   const state = (m.meta.state as Approval["state"]) ?? ap?.state ?? "pending";
   const d = ap?.detail ?? {};
-  const emailPreview = d.emailPreview as { to?: string[]; subject?: string; body?: string; attachments?: string[] } | undefined;
+  const inWords = !!(d.emailPreview || d.words);
+  const mayApprove = canApprove(ap, me.id);
   const alwaysAskReason = typeof d.alwaysAskReason === "string" ? d.alwaysAskReason : "";
   const ag = ap?.agentId ? agent(ap.agentId) : undefined;
   const showStopAsking =
     state === "pending" &&
+    mayApprove &&
     isBuilder &&
     autoApprovalsEnabled &&
     !!ag &&
@@ -2790,7 +2804,7 @@ function ApprovalCard({ m, ap }: { m: Message; ap?: Approval }) {
       setBusy(false);
     }
   };
-  const decided = { state, decision: m.meta.decision ?? ap?.decision ?? null, decidedBy: m.meta.decidedBy ?? ap?.decidedBy ?? null };
+  const decided = { state, decision: m.meta.decision ?? ap?.decision ?? null, decidedBy: m.meta.decidedBy ?? ap?.decidedBy ?? null, reason: m.meta.reason ?? ap?.reason ?? null };
   const alwaysLabel = ap?.source === "acp" ? "Always for this agent" : "Always in this chat";
   const stopLabel = ag ? `Stop asking for ${ag.name}` : "";
   return (
@@ -2800,21 +2814,8 @@ function ApprovalCard({ m, ap }: { m: Message; ap?: Approval }) {
         {m.body}
       </div>
       <div className="card-b">
-        {emailPreview ? (
-          <div className="email-ap-box">
-            <div className="small">
-              <span className="muted">To:</span> {(emailPreview.to ?? []).join(", ")}
-            </div>
-            <div className="small">
-              <span className="muted">Subject:</span> <b>{emailPreview.subject}</b>
-            </div>
-            {emailPreview.attachments && emailPreview.attachments.length > 0 && (
-              <div className="small">
-                <span className="muted">Attachments:</span> {emailPreview.attachments.join(", ")}
-              </div>
-            )}
-            <div className="email-ap-body">{emailPreview.body}</div>
-          </div>
+        {inWords ? (
+          <ApprovalWords detail={d} />
         ) : d.tool || d.title ? (
           <div className="ap-code">
             <code className="tool" style={{ background: "none", padding: 0 }}>
@@ -2827,10 +2828,20 @@ function ApprovalCard({ m, ap }: { m: Message; ap?: Approval }) {
             Always asks: {alwaysAskReason}
           </div>
         )}
+        {state === "pending" && !mayApprove && (
+          <div className="small muted" style={{ marginTop: 8 }}>
+            This uses {user(d.onlyUser)?.name ?? "another person"}'s own account. Only they can approve it.
+          </div>
+        )}
+        {state === "pending" && mayApprove && d.emailPreview && (
+          <div className="small muted" style={{ marginTop: 8 }}>
+            Want a change? Write it in the chat.
+          </div>
+        )}
         <div className="ap-meta small muted">
           <span className="ap-meta-text">
-            {d.identity ? `as ${d.identity}` : d.sandbox ? `inside its ${d.sandbox} sandbox` : ""}
-            {ap ? `${d.identity || d.sandbox ? " · " : ""}asked ${hhmm(ap.createdAt)}` : ""}
+            {inWords ? "" : d.identity ? asWho(d.identity) : d.sandbox ? `inside its ${d.sandbox} sandbox` : ""}
+            {ap ? `${!inWords && (d.identity || d.sandbox) ? " · " : ""}asked ${hhmm(ap.createdAt)}` : ""}
           </span>
           {state === "pending" && (
             <button type="button" className="ap-details" onClick={() => go(`/needs/${m.meta.approvalId}`)}>
@@ -2842,14 +2853,14 @@ function ApprovalCard({ m, ap }: { m: Message; ap?: Approval }) {
       <div className="card-f ap-actions">
         {state === "pending" ? (
           <>
-            <div className="ap-primary">
+            {mayApprove && <div className="ap-primary">
               <button type="button" className="btn primary sm" disabled={busy} onClick={() => act("allow_once")}>
                 <span className="ellip">Approve once</span>
               </button>
               <button type="button" className="btn sm ap-always" disabled={busy} title={alwaysLabel} onClick={() => act("allow_always")}>
                 <span className="ellip">{alwaysLabel}</span>
               </button>
-            </div>
+            </div>}
             <div className="ap-secondary">
               {showStopAsking && (
                 <button
@@ -2869,7 +2880,7 @@ function ApprovalCard({ m, ap }: { m: Message; ap?: Approval }) {
             </div>
           </>
         ) : (
-          <span className={`status ${state === "approved" ? "done" : state === "denied" ? "blocked" : "sleeping"}`}>
+          <span className={`status ${state === "approved" ? "done" : state === "denied" ? "blocked" : "off"}`}>
             <Icon n={state === "approved" ? "check" : "x"} />
             {decisionText(decided as any, (id) => user(id)?.name ?? "someone")}
           </span>

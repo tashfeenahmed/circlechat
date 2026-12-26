@@ -407,6 +407,7 @@ export interface ConnectWay {
   way: "builtin_oauth" | "catalog" | "catalog_key" | "token" | "needs_admin";
   slug?: string;
   tokenToo?: boolean;
+  note?: string;
   text?: string;
   setupProvider?: "google" | "microsoft";
   retry?: boolean;

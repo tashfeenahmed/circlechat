@@ -6,7 +6,9 @@ All notable changes to CircleChat are listed here. The format follows [Keep a Ch
 
 ### Security
 
-- **Email from a connected Gmail or Outlook asks first, also in "Work on its own":** the always-ask rule for email only knew the workspace mailbox.
+- **Agents ask before anything goes to people outside, also in "Work on its own":** mail from a connected Gmail or Outlook, texts, calendar invites with guests, sharing and automatic replies. Before, the always-ask rule for email only knew the workspace mailbox. Posts in Slack, Teams and Discord follow the normal rules.
+- **Slack:** a request that only looks like reading can no longer post a message without a question.
+- **Personal accounts:** only the person whose account it is can approve what an agent sends from it.
 - **Built-in web search without Bing:** Bing answers servers in a data centre with junk, adult sites among it, and those results stood between the good ones.
 - **Private chats stay private while an agent works:** an agent's status no longer shows what it works on to people outside that chat. Before, everybody in the workspace could see the first line of a message to an agent while the agent worked on it, and then the step it was on, such as a web search (since 2.0). Now they only see that the agent is busy. This holds for owners and admins too.
 - **Activity log:** builders no longer see an agent's steps from chats they are not in, and neither do admins.
@@ -34,6 +36,11 @@ All notable changes to CircleChat are listed here. The format follows [Keep a Ch
 - **Answers without working notes:** short remarks such as "I'll try the browser instead" stay in the activity log. When CircleChat is not sure, the text stays in the answer.
 - **Plain words for people:** the live status says "Working on files" instead of a command. Agents answer in the language of the last message, say "you", and don't show ids or folders of their own computer.
 - **Common tools are in the Hermes image:** charts, PDF reading, Word, Excel and PowerPoint files, zip and Python tests work at once. Before, each agent installed them while you waited, about 550 MB in every agent's folder. The image gets about 460 MB larger: select **Update** next to Hermes in **Settings, Engines**.
+- **The question before a mail shows the whole mail:** from, to, cc, bcc, subject and full text, also for a saved draft. An agent no longer hangs while a card waits: it goes on, and a later yes sends once.
+- **Connecting apps:** the card says that Google shows the name Composio, and what the sign-in allows. With your own Composio key, a new Gmail sign-in asks for mail only.
+- **Files for every agent in the chat:** an agent can open a file that was given to another agent or made by one, and can pass files on with its work.
+- **Excel files show their totals on a phone,** not 0.
+- **Attached files stay** when you open another chat before you send, and a file dropped beside the chat no longer replaces the app.
 - **Servers prepared ahead:** `node server/src/prepare-images.ts` installs the agent browser and the web search before the first person comes. Before, the first page an agent opened could take over a minute.
 - **App list:** when the app catalog refuses a workspace, for example because it needs a paid plan, the app says so and no longer asks to try again in a few minutes.
 
