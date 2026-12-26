@@ -314,18 +314,6 @@ export class Services {
   canRead(uid: string, cid: string): boolean {
     return isActiveUser(this.db, uid) && !!this.db.prepare(`SELECT 1 FROM chats c WHERE c.id = ? AND ${CAN_READ}`).get(cid, uid);
   }
-  /**
-   * May an agent tell in chat `here` what it knows from chat `there`? Only when everybody who reads `here`
-   * may read `there` too: an agent is in many chats, the people around it are not.
-   */
-  mayTell(here: string, there: string): boolean {
-    if (here === there) return true;
-    let chat = this.chat(here);
-    if (chat?.kind === "agents" && chat.origin) chat = this.chat(chat.origin);
-    const people = (chat?.members ?? []).filter((m: any) => m.type === "user");
-    // nobody listed: an old agents chat that all can read, or a thread in Slack or Teams
-    return !!chat && chat.kind !== "agents" && !chat.source && people.length > 0 && people.every((m: any) => this.canRead(m.id, there));
-  }
   /** May this person answer for the chat: a member, or a person of the chat where two agents got their work? */
   takesPart(uid: string, cid: string): boolean {
     return this.isMember(cid, "user", uid) || (!!this.chat(cid)?.origin && this.canRead(uid, cid));
@@ -356,6 +344,28 @@ export class Services {
   }
   agentChatIds(agentId: string): string[] {
     return (this.db.prepare("SELECT chat_id FROM chat_members WHERE member_type = 'agent' AND member_id = ?").all(agentId) as { chat_id: string }[]).map((r) => r.chat_id);
+  }
+  /**
+   * The chats an agent may use for an answer in `chatId`: every person who reads the answer can also
+   * read that other chat. So a private chat never comes up in a group, and in a chat where you are the
+   * only person, the agent still knows what you told it elsewhere.
+   */
+  agentChatsOpenIn(agentId: string, chatId: string): string[] {
+    const mine = this.agentChatIds(agentId);
+    if (!chatId || !mine.includes(chatId)) return [];
+    const chat = this.chat(chatId);
+    const around = chat?.origin || chatId; // two agents talk for the people of the chat where the work started
+    const guests = this.db // Slack, Teams and Telegram: people outside the workspace read along
+      .prepare("SELECT 1 FROM bridges WHERE chat_id = ? AND enabled = 1 UNION ALL SELECT 1 FROM messages WHERE chat_id = ? AND author_type = 'user' AND (author_id LIKE 'slack:%' OR author_id LIKE 'teams:%') LIMIT 1")
+      .get(around, around);
+    if (guests) return [chatId];
+    const readers = (
+      chat?.kind === "agents" && !chat.origin
+        ? this.db.prepare("SELECT id FROM users WHERE left_at IS NULL").all() // everybody can read these
+        : this.db.prepare("SELECT m.member_id AS id FROM chat_members m JOIN users u ON u.id = m.member_id WHERE m.chat_id = ? AND m.member_type = 'user' AND u.left_at IS NULL").all(around)
+    ) as { id: string }[];
+    if (!readers.length) return [chatId];
+    return mine.filter((id) => id === chatId || readers.every((r) => this.canRead(r.id, id)));
   }
   /** The chats a user can see: their own, and the agents-only chats that belong to them. */
   chatsForUser(uid: string): any[] {

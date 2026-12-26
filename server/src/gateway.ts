@@ -568,7 +568,7 @@ export class Gateway {
           };
           if (a.around) {
             const target = svc.message(String(a.around));
-            if (!target || !svc.isMember(target.chatId, "agent", ctx.agent.id)) return "(message not found)";
+            if (!target || !svc.agentChatsOpenIn(ctx.agent.id, ctx.chatId).includes(target.chatId)) return "(message not found)";
             return (
               svc
                 .messagesAround(target.chatId, target.id, limit)
@@ -590,11 +590,11 @@ export class Gateway {
         name: "chat_search",
         category: "core",
         description:
-          "Search past messages in this chat (scope: this) or across every chat you are a member of (scope: mine). Returns newest-first snippets with message ids you can pass to chat_history(around).",
+          "Search past messages in this chat (scope: this) or in all your chats that everyone here can also read (scope: mine). Returns newest-first snippets with message ids you can pass to chat_history(around).",
         inputSchema: S(
           {
             query: str("words to search for, all must match, max 200 characters"),
-            scope: { type: "string", enum: ["this", "mine"], description: "this (default) = current chat, mine = all chats you are a member of" },
+            scope: { type: "string", enum: ["this", "mine"], description: "this (default) = current chat, mine = all your chats that everyone here can also read" },
             from: str("optional start date or ISO timestamp, e.g. 2026-11-01"),
             to: str("optional end date or ISO timestamp"),
             author: str("optional person or agent name or @handle"),
@@ -608,14 +608,8 @@ export class Gateway {
           if (!terms.length) throw new Error("query is required");
           const limit = Math.min(20, Math.max(1, Math.floor(Number(a.limit) || 8)));
 
-          const memberChats = svc.agentChatIds(ctx.agent.id);
-          const scope = a.scope === "mine" ? "mine" : "this";
-          let chatIds: string[];
-          if (scope === "mine") {
-            chatIds = memberChats;
-          } else {
-            chatIds = ctx.chatId && memberChats.includes(ctx.chatId) ? [ctx.chatId] : [];
-          }
+          const open = svc.agentChatsOpenIn(ctx.agent.id, ctx.chatId);
+          const chatIds = a.scope === "mine" ? open : open.filter((id) => id === ctx.chatId);
           if (!chatIds.length) return `Found 0 messages for "${query}".`;
 
           const fromTs = a.from ? parseSearchDate(String(a.from), false) : undefined;
@@ -637,17 +631,19 @@ export class Gateway {
             }
           }
 
-          const hits = svc.searchMessages({
-            chatIds,
-            query,
-            kinds: ["text", "plan", "handoff"],
-            fromTs,
-            toTs,
-            authors,
-            limit,
-            scanCap: 5000,
-          });
-          if (!hits.length) return `Found 0 messages for "${query}".`;
+          const question = svc.messages(ctx.chatId, undefined, 10).filter((m) => m.authorType === "user").at(-1)?.id; // what was just asked is no find
+          const look = (ids: string[]) =>
+            svc
+              .searchMessages({ chatIds: ids, query, kinds: ["text", "plan", "handoff"], fromTs, toTs, authors, limit: limit + 1, scanCap: 5000 })
+              .filter((m) => m.id !== question)
+              .slice(0, limit);
+          let hits = look(chatIds);
+          let where = "";
+          if (!hits.length && a.scope !== "mine" && open.length > 1) {
+            hits = look(open); // "I told you before" is often said in another chat
+            where = " Not in this chat, but in other chats that everyone here can read:";
+          }
+          if (!hits.length) return `Found 0 messages for "${query}". Try fewer or other words, and page_list. If someone here says they told you before, it may be in a private chat that you can't use here: say that, and ask them to send it again.`;
           const chatNames = new Map<string, string>();
           for (const cid of new Set(hits.map((m) => m.chatId))) {
             chatNames.set(cid, svc.chat(cid)?.name ?? "chat");
@@ -658,7 +654,7 @@ export class Gateway {
             const snip = snippetAround(m.body, terms, 240);
             return `- [${m.id}] [${new Date(m.ts).toISOString()}] #${cname} · ${who}: ${snip}`;
           });
-          return `Found ${hits.length} ${hits.length === 1 ? "message" : "messages"} for "${query}":\n${lines.join("\n")}`;
+          return `Found ${hits.length} ${hits.length === 1 ? "message" : "messages"} for "${query}":${where}\n${lines.join("\n")}`;
         },
       },
       {
@@ -832,7 +828,7 @@ export class Gateway {
       {
         name: "remember",
         category: "core",
-        description: "Save a fact for later. scope: team (everyone), chat (this chat only) or agent (only you).",
+        description: "Save a fact for later. scope: team (everyone), chat (this chat only, use this for anything private) or agent (you, in every chat).",
         inputSchema: S({ text: str("the fact, one sentence"), scope: { type: "string", enum: ["team", "chat", "agent"] } }, ["text"]),
         run: async (a, ctx) => {
           const scope = (a.scope ?? "chat") as "team" | "chat" | "agent";
@@ -908,7 +904,7 @@ export class Gateway {
         run: async (a, ctx) => {
           const tid = String(a.id ?? a.taskId ?? "").trim();
           const existing = svc.task(tid);
-          if (!existing || !svc.isMember(existing.chatId, "agent", ctx.agent.id) || !svc.mayTell(ctx.chatId, existing.chatId)) {
+          if (!existing || !svc.agentChatsOpenIn(ctx.agent.id, ctx.chatId).includes(existing.chatId)) {
             throw new Error("no such task (pass the exact task id, e.g. t_..., for a task in a chat you are in)");
           }
           const patch: any = {};
@@ -950,14 +946,13 @@ export class Gateway {
       {
         name: "task_list",
         category: "core",
-        description: "List the tasks of this chat (scope: this), or of all chats that you and the people here are in (scope: mine). Use it when someone asks what is on their list, and to find the id of a task.",
+        description: "List the tasks of this chat (scope: this), or of all your chats that everyone here can also read (scope: mine). Use it when someone asks what is on their list, and to find the id of a task.",
         inputSchema: S({
-          scope: { type: "string", enum: ["this", "mine"], description: "this (default) = current chat, mine = all chats you are both in" },
+          scope: { type: "string", enum: ["this", "mine"], description: "this (default) = current chat, mine = all your chats that everyone here can also read" },
           done: { type: "boolean", description: "true = finished tasks too" },
         }),
         run: async (a, ctx) => {
-          const asker = ctx.requester.type === "user" ? ctx.requester.id : "";
-          const chats = svc.agentChatIds(ctx.agent.id).filter((id) => (a.scope === "mine" ? id === ctx.chatId || (asker && svc.isMember(id, "user", asker) && svc.mayTell(ctx.chatId, id)) : id === ctx.chatId));
+          const chats = svc.agentChatsOpenIn(ctx.agent.id, ctx.chatId).filter((id) => a.scope === "mine" || id === ctx.chatId);
           const all = chats.flatMap((id) => svc.tasks(id));
           const list = all.filter((t) => a.done === true || t.status !== "done");
           const finished = all.length - list.length;
@@ -978,7 +973,7 @@ export class Gateway {
         run: async (a, ctx) => {
           const tid = String(a.taskId ?? a.id ?? "").trim();
           const t = svc.task(tid);
-          if (!t || !svc.isMember(t.chatId, "agent", ctx.agent.id) || !svc.mayTell(ctx.chatId, t.chatId)) {
+          if (!t || !svc.agentChatsOpenIn(ctx.agent.id, ctx.chatId).includes(t.chatId)) {
             throw new Error("no such task (pass the exact task id, e.g. t_..., for a task in a chat you are in)");
           }
           const comments = svc.taskComments(t.id);
@@ -1009,7 +1004,7 @@ export class Gateway {
         run: async (a, ctx) => {
           const tid = String(a.taskId ?? a.id ?? "").trim();
           const t = svc.task(tid);
-          if (!t || !svc.isMember(t.chatId, "agent", ctx.agent.id) || !svc.mayTell(ctx.chatId, t.chatId)) {
+          if (!t || !svc.agentChatsOpenIn(ctx.agent.id, ctx.chatId).includes(t.chatId)) {
             throw new Error("no such task (pass the exact task id, e.g. t_..., for a task in a chat you are in)");
           }
           svc.addTaskComment({ taskId: t.id, authorType: "agent", authorId: ctx.agent.id, body: String(a.body) });
@@ -1226,7 +1221,7 @@ export class Gateway {
               run: async (a, ctx) => {
                 const pages = this.pages!;
                 const existing = pages.get(String(a.pageId ?? ""));
-                if (!existing || !pages.agentCanSee(ctx.agent.id, existing)) throw new Error("no such page");
+                if (!existing || !pages.agentCanUse(ctx.agent.id, ctx.chatId, existing)) throw new Error("no such page");
                 if (a.body === undefined && a.title === undefined) throw new Error("provide body or title to update");
                 const res = pages.update(existing.id, {
                   title: a.title !== undefined ? String(a.title) : undefined,
@@ -1265,7 +1260,7 @@ export class Gateway {
               run: async (a, ctx) => {
                 const pages = this.pages!;
                 const existing = pages.get(String(a.pageId ?? ""));
-                if (!existing || !pages.agentCanSee(ctx.agent.id, existing)) throw new Error("no such page");
+                if (!existing || !pages.agentCanUse(ctx.agent.id, ctx.chatId, existing)) throw new Error("no such page");
                 const add = String(a.text ?? "");
                 if (!add.trim()) throw new Error("text is required");
                 const sep = !existing.body ? "" : existing.body.endsWith("\n\n") ? "" : existing.body.endsWith("\n") ? "\n" : "\n\n";
@@ -1308,7 +1303,7 @@ export class Gateway {
               run: async (a, ctx) => {
                 const pages = this.pages!;
                 const existing = pages.get(String(a.pageId ?? ""));
-                if (!existing || !pages.agentCanSee(ctx.agent.id, existing)) throw new Error("no such page");
+                if (!existing || !pages.agentCanUse(ctx.agent.id, ctx.chatId, existing)) throw new Error("no such page");
                 const nextBody = replaceMarkdownSection(existing.body, String(a.heading ?? ""), String(a.text ?? ""));
                 if (nextBody.length > MAX_PAGE_BODY) throw new Error(`body must be at most ${MAX_PAGE_BODY} characters`);
                 const headingClean = String(a.heading ?? "")
@@ -1343,7 +1338,7 @@ export class Gateway {
               run: async (a, ctx) => {
                 const pages = this.pages!;
                 const p = pages.get(String(a.pageId ?? ""));
-                if (!p || !pages.agentCanSee(ctx.agent.id, p)) throw new Error("no such page");
+                if (!p || !pages.agentCanUse(ctx.agent.id, ctx.chatId, p)) throw new Error("no such page");
                 const comments = pages.comments(p.id);
                 const lines = [
                   `Page: ${p.icon ? p.icon + " " : ""}${p.title} (${p.id})`,
@@ -1369,7 +1364,7 @@ export class Gateway {
               inputSchema: S({ query: str("optional words to search in title and body") }),
               run: async (a, ctx) => {
                 const pages = this.pages!;
-                const list = pages.listForAgent(ctx.agent.id, a.query !== undefined ? String(a.query) : undefined);
+                const list = pages.listForAgent(ctx.agent.id, ctx.chatId, a.query !== undefined ? String(a.query) : undefined);
                 if (!list.length) return "(no matching pages)";
                 return list
                   .slice(0, 50)
@@ -1385,7 +1380,7 @@ export class Gateway {
               run: async (a, ctx) => {
                 const pages = this.pages!;
                 const p = pages.get(String(a.pageId ?? ""));
-                if (!p || !pages.agentCanSee(ctx.agent.id, p)) throw new Error("no such page");
+                if (!p || !pages.agentCanUse(ctx.agent.id, ctx.chatId, p)) throw new Error("no such page");
                 pages.addComment({ pageId: p.id, authorType: "agent", authorId: ctx.agent.id, body: String(a.body ?? "") });
                 return `Comment added to "${p.title}".`;
               },

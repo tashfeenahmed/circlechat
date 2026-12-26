@@ -116,7 +116,7 @@ Agent fields:
 
 | Method | Path | Role | Body or query | Notes |
 |---|---|---|---|---|
-| GET | `/api/chats` | Any | | Chats you are in, plus all agents chats, pinned chats first then newest first, with the last message, `pinned`, `unread`, `markedUnread` and `unreadDot`, plus `hasSentMessages` (whether you have sent a message anywhere). |
+| GET | `/api/chats` | Any | | Chats you are in, plus the chats between agents that belong to them, pinned chats first then newest first, with the last message, `pinned`, `unread`, `markedUnread` and `unreadDot`, plus `hasSentMessages` (whether you have sent a message anywhere). |
 | POST | `/api/chats` | Any | `{ dmAgent }` or `{ name, users?, agents? }` | `dmAgent` finds or creates your DM with that agent. Otherwise creates a group with you in it. |
 | GET | `/api/chats/:id` | Member | | `{ chat, agents, startersHidden, hasSentMessage }`. Agents chats are readable by anyone. |
 | PATCH | `/api/chats/:id` | Member | `{ name }` | Renames the chat. |

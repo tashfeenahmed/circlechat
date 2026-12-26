@@ -132,7 +132,16 @@ test("an agent does not tell a group about the tasks of a private chat", async (
     // where only the same person reads it, it works
     for (const c of [dm.id, alone.id]) assert.match((await call("task_list", { scope: "mine" }, c)).text, /Ask for a loan/);
     assert.match((await call("task_get", { taskId: t.id }, alone.id)).text, /Ask for a loan/);
-    assert.equal(h.app.svc.mayTell(group.id, dm.id), false);
+    // what two agents said for a private chat is private in the group too
+    const wren = await mockAgent(owner, "wren");
+    await say(owner, dm.id, handoff("wren", "price of the loan"));
+    await quiet(h);
+    const search = (chatId: string) => call("chat_search", { query: "price", scope: "mine" }, chatId);
+    assert.match((await search(alone.id)).text, /price of the loan/);
+    assert.match((await search(group.id)).text, /Found 0/);
+    const between = (await owner.get("/api/chats")).json.chats.find((c: any) => c.kind === "agents");
+    const w = (await h.app.gateway.call("chat_search", { query: "loan", scope: "mine" }, { agent: h.app.svc.agent(wren.id)!, chatId: between.id, requester: { type: "agent", id: pip.id } })).text;
+    assert.match(w, /price of the loan/);
   } finally {
     await h.close();
   }

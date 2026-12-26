@@ -388,6 +388,8 @@ class DockerBrowserInstance implements BrowserInstance {
     this.closed = true;
     this.closeScreencastStream();
     this.screencastListeners.clear();
+    // Let Chromium close by itself: it saves the newest sign-ins and unlocks the profile
+    await docker(["stop", "-t", "5", this.containerName], 15_000).catch(() => {});
     await docker(["rm", "-f", this.containerName], 30_000).catch(() => {});
     await docker(["network", "disconnect", "-f", this.networkName, this.proxyName], 15_000).catch(() => {});
     await docker(["network", "rm", this.networkName], 15_000).catch(() => {});
@@ -651,6 +653,10 @@ export class DockerBrowserBackend implements BrowserBackend {
     const bearerToken = token(24);
     const seccompPath = join(REPO_ROOT, "browser", "seccomp.json");
 
+    // One browser per profile: a container left from before must be gone first
+    const old = await docker(["ps", "-aq", "--filter", `label=circlechat.agent=${opts.agentId}`, "--filter", "label=circlechat.browser=1"]).catch(() => "");
+    for (const cid of old.split("\n").map((x) => x.trim()).filter(Boolean)) await docker(["rm", "-f", cid]).catch(() => {});
+
     // Dedicated --internal network: browser container has ZERO direct route to host, internet, or other containers
     await docker(["network", "create", "--internal", "--label", `circlechat.browser.net=${opts.agentId}`, networkName]);
     try {
@@ -716,6 +722,11 @@ export class DockerBrowserBackend implements BrowserBackend {
           }
         } catch (e) {
           lastProbe = (e as Error).message;
+        }
+        // A container that ended won't get ready any more
+        if ((await docker(["inspect", "--format", "{{.State.Status}}", containerName]).catch(() => "")).trim() === "exited") {
+          lastProbe = "it ended by itself";
+          break;
         }
         await new Promise((r) => setTimeout(r, 250));
       }
