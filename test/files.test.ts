@@ -8,7 +8,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { execFileSync } from "node:child_process";
 import { startApp, setupOwner, mockAgent, agentReply, fakeServer, waitFor, Client } from "./helpers.ts";
-import { cleanFileName, contentDisposition, fileDiskPath, formatBytes, sniffFile } from "../server/src/files.ts";
+import { cleanFileName, contentDisposition, fileDiskPath, formatBytes, formulasWithoutResult, sniffFile } from "../server/src/files.ts";
+import { writeZip } from "../server/src/zip.ts";
 import { agentDirs } from "../server/src/agents/engines.ts";
 import { isLocalFileImageSrc, extractLocalMdImages } from "../web/src/ui/markdownImages.ts";
 import { WebSocketServer } from "ws";
@@ -878,4 +879,148 @@ test("Files library (GET /api/files): type buckets, sender, since, server sortin
   } finally {
     await h.close();
   }
+});
+
+/** A small Excel file whose cells are given as sheet XML. */
+const xlsx = (cells: string) =>
+  writeZip([
+    { path: "[Content_Types].xml", content: "<Types/>" },
+    { path: "xl/worksheets/sheet1.xml", content: `<worksheet><sheetData><row r="1">${cells}</row></sheetData></worksheet>` },
+  ]);
+const NO_RESULT = '<c r="A1"><v>40</v></c><c r="B1"><v>9.2</v></c><c r="C1"><f>A1+B1</f><v></v></c><c r="D1" s="2"><f>SUM(A1:B1)</f><v/></c>';
+
+test("Excel formulas without a saved result are found", () => {
+  assert.equal(formulasWithoutResult(xlsx(NO_RESULT)), 2);
+  assert.equal(formulasWithoutResult(xlsx('<c r="C1" s="1"/><c r="D1"><f>A1+B1</f></c>')), 1, "no value at all, after an empty cell");
+  assert.equal(formulasWithoutResult(xlsx('<c r="C1"><f>A1+B1</f><v>0</v></c><c r="D1"><f>A1*2</f><v>0</v></c>')), 2, "xlsxwriter saves 0 everywhere");
+  assert.equal(formulasWithoutResult(xlsx('<c r="C1"><f>A1+B1</f><v>49.2</v></c><c r="D1"><f>A1-40</f><v>0</v></c>')), 0, "one real 0 is fine");
+  assert.equal(formulasWithoutResult(xlsx('<c r="C1" t="str"><f>IF(A1,"","x")</f><v></v></c>')), 0, "an empty text is a result");
+  assert.equal(formulasWithoutResult(xlsx('<c r="A1"><v>40</v></c>')), 0);
+  assert.equal(formulasWithoutResult(Buffer.from("not a zip")), 0);
+});
+
+test("an agent can't send an Excel file that shows 0 on a phone, unless it says so", async () => {
+  const h = await startApp();
+  try {
+    const owner = await setupOwner(h);
+    const pip = await mockAgent(owner, "pip");
+    const dm = (await owner.post("/api/chats", { dmAgent: pip.id })).json.chat;
+    const { work } = agentDirs(h.dir, pip.id);
+    const attach = async (args: object) => {
+      const m = (await owner.post(`/api/chats/${dm.id}/messages`, { body: `!tool chat_attach ${JSON.stringify(args)}` })).json.message;
+      return (await agentReply(owner, dm.id, pip.id, m.ts)).body as string;
+    };
+    writeFileSync(join(work, "quote.xlsx"), xlsx(NO_RESULT));
+    assert.match(await attach({ path: "work/quote.xlsx" }), /ERROR:.*Not sent yet: 2 formulas have no saved result/);
+    assert.equal((await owner.get("/api/files")).json.files.length, 0, "nothing was posted");
+    assert.deepEqual(readdirSync(join(h.dir, "files")), [], "and nothing is left on disk");
+    assert.match(await attach({ path: "work/quote.xlsx", as_is: true }), /Attached quote\.xlsx/);
+    writeFileSync(join(work, "quote.xlsx"), xlsx(NO_RESULT.replace("<v></v>", "<v>49.2</v>").replace("<v/>", "<v>49.2</v>")));
+    assert.match(await attach({ path: "work/quote.xlsx" }), /Attached quote\.xlsx/);
+  } finally {
+    await h.close();
+  }
+});
+
+test("a file reaches the other agents: earlier in the chat, from an agent, and with a hand-off", async () => {
+  const h = await startApp();
+  try {
+    const owner = await setupOwner(h);
+    const pip = await mockAgent(owner, "pip");
+    const wren = await mockAgent(owner, "wren");
+    const group = (await owner.post("/api/chats", { name: "Garden", agents: [pip.id, wren.id] })).json.chat;
+    const dm = (await owner.post("/api/chats", { dmAgent: pip.id })).json.chat;
+    const ask = async (chat: string, agent: any, body: string) => {
+      const m = (await owner.post(`/api/chats/${chat}/messages`, { body })).json.message;
+      return (await agentReply(owner, chat, agent.id, m.ts)).body as string;
+    };
+
+    // the owner gives a sheet to pip, then asks wren about it
+    const up = (await uploadRaw(h.url, owner.cookie, group.id, "Expenses.csv", "a,b\n1,2\n")).json.file;
+    const first = (await owner.post(`/api/chats/${group.id}/messages`, { body: "@pip look", files: [up.id] })).json.message;
+    await agentReply(owner, group.id, pip.id, first.ts);
+    const got = await ask(group.id, wren, '@wren\n!tool chat_file {"name":"expenses.csv"}');
+    assert.match(got, /Expenses\.csv .* is now at /);
+    assert.equal(readFileSync(join(agentDirs(h.dir, wren.id).home, "inbox", group.id, `${up.id}-Expenses.csv`), "utf8"), "a,b\n1,2\n");
+
+    // pip makes a file, wren opens it
+    writeFileSync(join(agentDirs(h.dir, pip.id).work, "care.txt"), "Water it.");
+    await ask(group.id, pip, '@pip\n!tool chat_attach {"path":"work/care.txt"}');
+    assert.match(await ask(group.id, wren, "@wren\n!tool chat_file {}"), /care\.txt .*Expenses\.csv/s);
+    assert.match(await ask(group.id, wren, '@wren\n!tool chat_file {"name":"care"}'), /care\.txt .* is now at /);
+
+    // a file of a chat that wren is not in stays there
+    const priv = (await uploadRaw(h.url, owner.cookie, dm.id, "contract.txt", "Clause 1")).json.file;
+    const m = (await owner.post(`/api/chats/${dm.id}/messages`, { body: "keep this", files: [priv.id] })).json.message;
+    await agentReply(owner, dm.id, pip.id, m.ts);
+    assert.match(await ask(group.id, wren, '@wren\n!tool chat_file {"name":"contract.txt"}'), /ERROR:.*No file called/);
+    assert.match(await ask(group.id, wren, `@wren\n!tool chat_file {"name":"${priv.id}"}`), /ERROR:.*No file called/);
+
+    // pip can see who else there is, and hands over that file and one of its own
+    assert.match(await ask(dm.id, pip, "!tool list_agents {}"), /@pip: .*Not in this chat, reach them with handoff:\n@wren: /s);
+    await ask(dm.id, pip, '!tool handoff {"agent":"wren","message":"check these","files":["contract.txt","work/care.txt"]}');
+    const back = (await owner.get("/api/chats")).json.chats.find((c: any) => c.kind === "agents");
+    const reply = await agentReply(owner, back.id, wren.id, 0);
+    assert.match(reply.body, /check these/);
+    const inbox = join(agentDirs(h.dir, wren.id).home, "inbox", back.id);
+    const texts = readdirSync(inbox).map((f) => readFileSync(join(inbox, f), "utf8"));
+    assert.deepEqual(texts.sort(), ["Clause 1", "Water it."]);
+    const listed = (await owner.get(`/api/files?chat=${back.id}`)).json.files;
+    assert.equal(listed.length, 0, "the agents chat is open to everybody, so the files are not in it");
+    assert.match(await ask(dm.id, pip, '!tool handoff {"agent":"wren","message":"and this","files":["nope.pdf"]}'), /ERROR:.*Nothing was handed over/);
+  } finally {
+    await h.close();
+  }
+});
+
+test("a browser asks before it shows a kept file again, and people outside the chat don't get it", async () => {
+  const h = await startApp();
+  try {
+    const owner = await setupOwner(h);
+    await owner.post("/api/users", { name: "Pat", email: "pat@example.com", password: "password123" });
+    const pat = new Client(h.url);
+    await pat.post("/api/login", { email: "pat@example.com", password: "password123" });
+    const chat = (await owner.post("/api/chats", { name: "Private" })).json.chat;
+    const f = (await uploadRaw(h.url, owner.cookie, chat.id, "pay.csv", "a,1\n")).json.file;
+    const url = `${h.url}/api/files/${f.id}?download=1`;
+    const r = await fetch(url, { headers: { cookie: owner.cookie } });
+    assert.equal(r.headers.get("cache-control"), "private, no-cache");
+    const etag = r.headers.get("etag")!;
+    assert.ok(etag);
+    await r.arrayBuffer();
+    assert.equal((await fetch(url, { headers: { cookie: owner.cookie, "if-none-match": etag } })).status, 304);
+    assert.equal((await fetch(url, { headers: { cookie: pat.cookie, "if-none-match": etag } })).status, 403);
+  } finally {
+    await h.close();
+  }
+});
+
+test("files in the message box stay when you look into another chat; long names keep their end", async () => {
+  const { attachmentKey, changeAttachments, dropAttachments, nextAttachmentId, onAttachments, pendingAttachments, shortFileName } = await import("../web/src/attachments.ts");
+  const a = attachmentKey("u_1", "c_a");
+  const b = attachmentKey("u_1", "c_b");
+  let told = 0;
+  let stopped = 0;
+  const off = onAttachments(() => told++);
+  const x = nextAttachmentId();
+  const y = nextAttachmentId();
+  assert.notEqual(x, y);
+  changeAttachments(a, (cur) => [...cur, { localId: x, name: "a.pdf", size: 1, isImage: false, status: "uploading", progress: 0, abort: () => stopped++ }]);
+  changeAttachments(a, (cur) => [...cur, { localId: y, name: "b.pdf", size: 1, isImage: false, status: "ready", progress: 100 }]);
+  assert.equal(pendingAttachments(b).length, 0, "another chat has its own box");
+  assert.equal(pendingAttachments(attachmentKey("u_2", "c_a")).length, 0, "and so has another person");
+  assert.deepEqual(pendingAttachments(a).map((f) => f.name), ["a.pdf", "b.pdf"]);
+  assert.equal(pendingAttachments(a), pendingAttachments(a), "the same list until something changes");
+  dropAttachments(a, x);
+  assert.equal(stopped, 1, "removing a file stops its upload");
+  assert.deepEqual(pendingAttachments(a).map((f) => f.name), ["b.pdf"]);
+  dropAttachments(a);
+  assert.equal(pendingAttachments(a).length, 0);
+  assert.equal(told, 4);
+  off();
+
+  assert.equal(shortFileName("quote.pdf"), "quote.pdf");
+  const [docx, sheet] = ["docx", "xlsx"].map((e) => shortFileName(`Quote_for_the_large_garden_in_Douglas_with_gravel_path_v2.${e}`));
+  assert.ok(docx.length <= 40 && docx.endsWith("path_v2.docx") && docx.startsWith("Quote_for"), docx);
+  assert.notEqual(docx, sheet);
 });

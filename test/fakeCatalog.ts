@@ -42,6 +42,15 @@ export interface FakeCatalog {
   links: string[];
   /** what the sign-in page answers next */
   outcome: "ok" | "cancelled" | "inactive";
+  /** real tool names for an app, instead of the two made-up ones */
+  tools: Record<string, any[]>;
+  /** what a tool answers; a function can throw to answer with an error */
+  results: Record<string, (args: any) => unknown>;
+  /** every tool that ran */
+  runs: { slug: string; args: any; account: string }[];
+  /** the bodies of the sign-in sessions and of the new sign-in set-ups */
+  sessions: any[];
+  authConfigs: any[];
   setManaged(slug: string, on: boolean): void;
   close(): Promise<void>;
 }
@@ -58,6 +67,11 @@ export async function startFakeCatalog(): Promise<FakeCatalog> {
     accounts: new Map(),
     links: [],
     outcome: "ok",
+    tools: {},
+    results: {},
+    runs: [],
+    sessions: [],
+    authConfigs: [],
     setManaged(slug, on) {
       kits.find((k) => k.slug === slug)!.managed = on ? ["OAUTH2"] : [];
     },
@@ -108,10 +122,13 @@ export async function startFakeCatalog(): Promise<FakeCatalog> {
       if (p === "/tools") {
         const slug = u.searchParams.get("toolkit_slug") ?? "";
         const up = slug.toUpperCase();
-        const items = [tool(`${up}_FIND_ITEMS`, `Find items in ${slug}`, ["important", "readOnlyHint"]), tool(`${up}_SEND_ITEM`, `Send an item with ${slug}`, ["important", "createHint"])];
-        return send(200, { items: items.map((t) => ({ ...t, toolkit: { slug } })), total_items: 2, next_cursor: null });
+        const items = f.tools[slug] ?? [tool(`${up}_FIND_ITEMS`, `Find items in ${slug}`, ["important", "readOnlyHint"]), tool(`${up}_SEND_ITEM`, `Send an item with ${slug}`, ["important", "createHint"])];
+        return send(200, { items: items.map((t) => ({ ...t, toolkit: { slug } })), total_items: items.length, next_cursor: null });
       }
-      if (p === "/tool_router/session") return send(201, { session_id: `trs_${++n}` });
+      if (p === "/tool_router/session") {
+        f.sessions.push(body);
+        return send(201, { session_id: `trs_${++n}` });
+      }
       if (/^\/tool_router\/session\/[^/]+\/link$/.test(p)) {
         const caId = `ca_${++n}`;
         f.links.push(body.toolkit);
@@ -125,7 +142,11 @@ export async function startFakeCatalog(): Promise<FakeCatalog> {
       if (p === "/webhook_subscriptions") return req.method === "GET" ? send(200, { items: [] }) : send(201, { id: "ws_1", secret: "whsec", webhook_url: body.webhook_url });
       if (/^\/trigger_instances\/[A-Z_]+\/upsert$/.test(p)) return send(201, { trigger_id: "ti_1" });
       if (p.startsWith("/trigger_instances/manage/")) return send(200, { status: "success" });
-      if (p === "/auth_configs") return req.method === "GET" ? send(200, { items: [] }) : send(201, { auth_config: { id: "ac_1" } });
+      if (p === "/auth_configs") {
+        if (req.method === "GET") return send(200, { items: [] });
+        f.authConfigs.push(body);
+        return send(201, { auth_config: { id: "ac_1" } });
+      }
       if (p === "/connected_accounts") {
         const caId = `ca_${++n}`;
         const ca = { id: caId, toolkit: { slug: "tavily" }, status: "ACTIVE", state: { val: { displayName: "Lumen key" } } };
@@ -139,7 +160,16 @@ export async function startFakeCatalog(): Promise<FakeCatalog> {
         if (req.method === "DELETE") f.accounts.delete(acc[1]);
         return send(200, ca);
       }
-      if (p.startsWith("/tools/execute/")) return send(200, { data: { ran: p.slice("/tools/execute/".length) }, successful: true, error: null });
+      const run = p.startsWith("/tools/execute/") ? p.slice("/tools/execute/".length) : "";
+      if (run) f.runs.push({ slug: run, args: body.arguments, account: body.connected_account_id });
+      if (run && f.results[run]) {
+        try {
+          return send(200, { data: f.results[run](body.arguments), successful: true, error: null });
+        } catch (e) {
+          return send(200, { data: null, successful: false, error: (e as Error).message });
+        }
+      }
+      if (run) return send(200, { data: { ran: p.slice("/tools/execute/".length) }, successful: true, error: null });
       send(404, { error: { message: `Unknown path ${p}` } });
     });
   });

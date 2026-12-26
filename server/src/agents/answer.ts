@@ -6,6 +6,9 @@
 // sentence in it is talk about the agent's own next step. In doubt it stays: a note too many does less
 // harm than a lost answer. Such talk is only recognised in English.
 
+/** A whole message that only says stop. "Stop by the shop" is not one. */
+export const isStopWord = (body: string) => /^(?:please\s+)?(?:stop|cancel|abort)(?:\s+(?:it|that|this|now|please|pls))*[\s.!]*$/i.test(body.trim());
+
 /** Text, and the tools that were called right after it. */
 export interface Part {
   text: string;
@@ -24,7 +27,7 @@ export function toolName(title: string): string {
 }
 
 const LOOK =
-  "check(?! with| in\\b)|checking|double-check|look(?! after| forward)|looking|try|trying|retry|read|reading|open|opening|search|searching|fetch|load|reload|render|rendering|re-render|test|testing|take (?:a|another|one more) (?:look|screenshot)|see|verify|inspect|list|find|run|running|rerun|scan|grep|review|convert|install|examine|explore|figure out|fall back|pull up|browse|query|gather|collect|view|start with|start by";
+  "check(?! with| in\\b)|checking|double-check|look(?! after| forward)|looking|try|trying|retry|read|reading|open|opening|search|searching|fetch|load|reload|render|rendering|re-render|test|testing|take (?:a|another|one more) (?:look|screenshot)|see|verify|inspect|list|find|run|running|rerun|scan|grep|review|convert|install|examine|explore|figure out|fall back|pull up|browse|query|gather|collect|view|start with|start by|(?:recreate|rebuild|redo|rewrite) (?:it|that|them)";
 const MAKE = "create|creating|build|building|write(?! to)|writing|make|making|draw|draft|generate|generating|export|set up";
 const MADE = "script|file|html|css|svg|pdf|image|picture|chart|diagram|draft|code|test|poster|document|table|layout|page|version";
 const OPENER = "(?:(?:ok(?:ay)?|alright|all right|right|good|great|perfect|hmm|now|next|first|so|then|and|instead|actually|sure)[,:]?\\s+)*";
@@ -33,8 +36,10 @@ const NEXT_STEP = new RegExp(
   "i",
 );
 const TROUBLE = new RegExp(
-  "\\b(?:library|package|module|dependency|fonts?|renderer|viewport|screenshot|browser|command|script|tool|terminal|shell|sandbox|container|import|syntax|converter|(?:tool|browser|api) call|selector|element|pip|npm|python|playwright|chromium|puppeteer|weasyprint)\\b.*" +
-    "(?:n't (?:installed|available|work|working|there|load|support)|not (?:installed|available|working|supported)|didn't work|doesn't work|missing|unavailable|failed|fails|only shows|stray|unnecessary|timed out|cut off|crashed|blank|error)",
+  "\\b(?:library|package|module|dependency|fonts?|renderer|viewport|screenshot|browser|command|script|tool|terminal|shell|sandbox|container|import|syntax|converter|(?:tool|browser|api) call|selector|element|pip|npm|python|pytest|git|unzip|playwright|chromium|puppeteer|weasyprint)\\b.*" +
+    "(?:n't (?:installed|available|work|working|there|load|support)|not (?:installed|available|working|supported)|didn't work|doesn't work|missing|unavailable|gone|failed|fails|only shows|stray|unnecessary|timed out|cut off|crashed|blank|error)" +
+    // a page that would not open, said on the way to the next try
+    "|^(?:(?:the|that|this|both|all|these|those|it)\\s+)?(?:pages?|sites?|links?|urls?)?\\s*(?:(?:returned|gave|threw|came back with|showed?)\\s+(?:me\\s+)?(?:an?\\s+)?(?:\\w+\\s+)?errors?|(?:didn't|won't|wouldn't|doesn't|did not|will not) (?:load|open)|(?:is|are|was|were) blocked)\\b",
   "i",
 );
 const FILLER = /^(?:ok(?:ay)?|good|great|perfect|nice|alright|right|hmm|got it|that worked|it worked|that didn't work|that works|no luck|looks good)$/i;
@@ -70,22 +75,47 @@ function saysMore(note: string, answer: string): boolean {
   return (note.replace(/`[^`\n]*`/g, " ").match(/\S*[\d/\\]\S*/g) ?? []).some((x) => !answer.includes(x.replace(/[.,:;!)]+$/, "")));
 }
 
+/** The agent gave its whole answer, did one more thing and gave it again: how much of a part comes back, line by line. */
+function saidAgain(part: string, later: string): boolean {
+  const lines = part.split("\n").map((l) => l.trim()).filter(Boolean);
+  const all = lines.join("").length;
+  return all >= FULL_ANSWER && lines.filter((l) => later.includes(l)).join("").length >= all * 0.8;
+}
+
+/** The agent says what it does next. Any verb: such a part is not lost, people can open it. */
+const SAYS_NEXT = new RegExp(`(?:^|[.!:]\\s+|[,;]\\s+(?:so\\s+)?)${OPENER}(?:i'll|i will|let me|i'm going to)\\s`, "im");
+const TO_READER = /\b(?:you|yours?|please|sorry|warning|careful|important)\b/i;
+const FULL_ANSWER = 200;
+
 const cutInside = (a: string, b: string) => (a.match(/```/g)?.length ?? 0) % 2 === 1 || (/[\w,]$/.test(a) && /^[a-z]/.test(b));
 
-/** The text for the chat, and the working notes that were left out of it. */
-export function answerOf(parts: Part[]): { text: string; notes: string[] } {
+/**
+ * The text for the chat, and the working notes that were left out of it. `steps` are parts that report on
+ * the work and may also say something new: with a full answer after them they go under it, folded.
+ */
+export function answerOf(parts: Part[]): { text: string; notes: string[]; steps?: string[] } {
   const said = parts.map((p) => ({ ...p, trimmed: p.text.trim() })).filter((p) => p.trimmed);
   const join = (list: typeof said) =>
     list.reduce((out, p) => (!out ? p.text : cutInside(out.trimEnd(), p.trimmed) ? out + p.text : `${out.trimEnd()}\n\n${p.text.trimStart()}`), "").trim();
-  const isNote = (p: (typeof said)[number], i: number) =>
-    i < said.length - 1 && !p.tools.some((t) => BOOKKEEPING.test(t)) && p.tools.some((t) => t && !BRIDGE.test(t)) && !cutInside(p.trimmed, said[i + 1].trimmed) && isWorkingNote(p.trimmed);
-  const kept = said.filter((p, i) => !isNote(p, i));
+  const thenWorked = (p: (typeof said)[number], i: number) =>
+    i < said.length - 1 && !p.tools.some((t) => BOOKKEEPING.test(t)) && p.tools.some((t) => t && !BRIDGE.test(t)) && !cutInside(p.trimmed, said[i + 1].trimmed);
+  const isNote = (p: (typeof said)[number], i: number) => thenWorked(p, i) && isWorkingNote(p.trimmed);
+  const isRepeated = (p: (typeof said)[number], i: number) => i < said.length - 1 && saidAgain(p.trimmed, said.at(-1)!.trimmed);
+  const isStep = (p: (typeof said)[number], i: number) => {
+    const text = clean(p.trimmed);
+    return thenWorked(p, i) && !FORMATTED.test(text.replace(/%/g, "")) && !TO_READER.test(text) && SAYS_NEXT.test(text);
+  };
+  const kept = said.filter((p, i) => !isNote(p, i) && !isRepeated(p, i));
   const text = join(kept);
   const notes = said.filter((p) => !kept.includes(p));
-  if (!notes.length) return { text, notes: [] };
   // "Done." is no answer without what came before it, and a turn that ends in a note has none
-  if (text.length < MIN_ANSWER || isWorkingNote(kept.at(-1)!.trimmed) || notes.some((n) => saysMore(n.trimmed, text))) return { text: join(said), notes: [] };
-  return { text, notes: notes.map((n) => n.trimmed) };
+  const unsure = notes.length > 0 && (text.length < MIN_ANSWER || isWorkingNote(kept.at(-1)!.trimmed) || notes.some((n) => !saidAgain(n.trimmed, text) && saysMore(n.trimmed, text)));
+  const shown = unsure ? said : kept;
+  const left = unsure ? [] : notes.map((n) => n.trimmed);
+  const steps = shown.filter((p) => isStep(p, said.indexOf(p)));
+  const answer = join(shown.filter((p) => !steps.includes(p)));
+  if (steps.length && answer.length >= FULL_ANSWER && !isWorkingNote(shown.at(-1)!.trimmed)) return { text: answer, notes: left, steps: steps.map((p) => p.trimmed) };
+  return { text: join(shown), notes: left };
 }
 
 /**

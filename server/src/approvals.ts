@@ -3,6 +3,7 @@
 import type { DB } from "./db.ts";
 import { getSetting, json, setSetting } from "./db.ts";
 import type { Agent } from "./services.ts";
+import { innerCalls, outward } from "./outward.ts";
 
 export type ToolDecision = "allow" | "ask" | "block" | "off";
 
@@ -14,7 +15,7 @@ export interface AlwaysAskRule {
 }
 
 export const DEFAULT_ALWAYS_ASK_RULES: readonly AlwaysAskRule[] = [
-  { id: "preset_email_send", kind: "tool", value: "email_send", label: "Send email to a new recipient" },
+  { id: "preset_email_send", kind: "tool", value: "email_send", label: "Emails, texts, invites and sharing with people" },
   { id: "preset_browser_fill_login", kind: "tool", value: "browser_fill_login", label: "Fill a saved website login" },
   { id: "preset_browser_fill_code", kind: "tool", value: "browser_fill_code", label: "Fill a website 2FA code" },
   { id: "preset_browser_upload", kind: "tool", value: "browser_upload", label: "Upload a file to a website" },
@@ -62,7 +63,9 @@ export function normalizeAlwaysAskRules(raw: unknown[]): AlwaysAskRule[] {
     const key = `${kind}:${value}`;
     if (seen.has(key)) continue;
     seen.add(key);
-    const label = typeof rec.label === "string" ? rec.label.replace(/\s*[—–]\s*/g, ", ").trim().slice(0, 120) : "";
+    // our own presets keep our words, also in a list that was saved some time ago
+    const preset = DEFAULT_ALWAYS_ASK_RULES.find((d) => d.id === rec.id && d.kind === kind && d.value === value);
+    const label = preset?.label ? preset.label : typeof rec.label === "string" ? rec.label.replace(/\s*[—–]\s*/g, ", ").trim().slice(0, 120) : "";
     const idStr = typeof rec.id === "string" && rec.id.trim() ? rec.id.trim().slice(0, 64) : `rule_${kind}_${value}`;
     out.push(label ? { id: idStr, kind, value, label } : { id: idStr, kind, value });
     if (out.length >= MAX_ALWAYS_ASK_RULES) break;
@@ -85,7 +88,7 @@ export function resetAlwaysAskRules(db: DB): AlwaysAskRule[] {
 }
 
 export function matchesAlwaysAsk(
-  tool: { name: string; policyTool?: string; category?: string; tags?: string[] },
+  tool: { name: string; policyTool?: string; category?: string; tags?: string[]; args?: unknown; http?: { method: string; host: string } },
   rules: readonly AlwaysAskRule[],
 ): AlwaysAskRule | null {
   const nameLow = String(tool.name ?? "").trim().toLowerCase();
@@ -103,6 +106,9 @@ export function matchesAlwaysAsk(
     if (!val) continue;
     if (r.kind === "tool") {
       if (nameLow === val || policyLow === val) return r;
+      // a connected app sends as a person: the same rule as our own email_send. (email_reply is the agent's own mailbox
+      // and only answers the sender.)
+      if (val === "email_send" && nameLow !== "email_reply" && outward({ name: tool.policyTool ?? tool.name, category: cat, args: tool.args, http: tool.http })) return r;
       continue;
     }
     // Tag rules never block/gate purely read-only tools.
@@ -129,6 +135,12 @@ export function matchesAlwaysAsk(
       return r;
     }
   }
+  // a tool that runs other tools is as careful as the tools it runs
+  if (cat !== "read" && cat !== "core")
+    for (const c of innerCalls(tool.args)) {
+      const r = matchesAlwaysAsk({ name: c.name, category: "write", args: c.args }, rules);
+      if (r) return r;
+    }
   return null;
 }
 

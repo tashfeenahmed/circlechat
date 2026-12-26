@@ -3,6 +3,7 @@
 // 127.0.0.1 and a stand-in for the built-in SearXNG container.
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { prepareImages } from "../server/src/prepare-images.ts";
 import { SearxngContainer, checkProviderUrl, htmlToMarkdown, pickResults, searxUrl, searxngSettings, splitPages, type BuiltinSearch } from "../server/src/websearch.ts";
 import { Client, agentReply, fakeServer, mockAgent, setupOwner, startApp } from "./helpers.ts";
 import { setHosting } from "../server/src/hosting.ts";
@@ -292,6 +293,8 @@ test("the built-in search container runs with no rights, one start at a time, an
   await s.stop();
   assert.equal(cmds.at(-1)!.join(" ").startsWith("rm -f cc-search-"), true);
   assert.equal(JSON.parse(searxngSettings("k")).search.formats[0], "json");
+  // Bing answers a server in a data centre with junk, adult sites too, and SearXNG mixes that in
+  assert.ok(!/bing/i.test(searxngSettings("k")));
 
   // a server that does not have the image yet: newer Docker says "daemon" in this answer
   let pulled = false;
@@ -374,4 +377,15 @@ test("the chat says what an agent does on the web, and the answer names the site
     await h.close();
     await web.close();
   }
+});
+
+test("prepare a server: every part is tried, a failed one is named", async () => {
+  const done: string[] = [];
+  const failed = await prepareImages({
+    browser: async () => {
+      throw new Error("no space left");
+    },
+    search: async () => void done.push("search"),
+  });
+  assert.deepEqual([failed, done], [["browser"], ["search"]]);
 });

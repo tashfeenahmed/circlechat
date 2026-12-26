@@ -28,12 +28,15 @@ const LEFT_OUT: [string, Part[]][] = [
     ),
   ],
   ["a stray call", turn("That browser call was an unnecessary stray; I'll search the chat and memory properly.", ["chat_search"], POSTER)],
+  ["a script that is gone", turn("The helper script I wrote earlier is gone, so I'll recreate it in the workspace and read the file.", ["terminal"], POSTER)],
+  ["pages that would not open", turn("Both pages returned errors in the browser. I'll check whether the current page reads, and search for other operators.", ["browser_read"], POSTER)],
   ["one short announcement", turn("Let me check the file first.", ["read_file"], POSTER)],
   ["several in a row", turn("Let me look at the page.", ["browser_open"], "Good. Now I'll take a screenshot.", ["browser_screenshot"], "That worked.", ["terminal"], POSTER)],
   ["a file name in it", turn("I'll read `poster.html` first.", ["read_file"], POSTER)],
   ["a curly apostrophe", turn("I\u2019ll search the web.", ["web_search"], POSTER)],
   ["it makes a file", turn("I'll write a small script for the layout.", ["write_file"], POSTER)],
   ["names of the tools behind Hermes' own bridge", turn("I'll look at the page.", ["tool_call", "browser_open"], POSTER)],
+  ["a missing tool for tests", turn("pytest isn't available here, so I'll run the test functions directly.", ["terminal"], POSTER)],
   ["the closing tool call comes after the answer", turn("Let me check the file.", ["read_file"], POSTER, ["remember"], "I saved that for next time.")],
 ];
 for (const [name, parts] of LEFT_OUT)
@@ -59,6 +62,7 @@ const KEPT: [string, string, string[], string][] = [
   ["a path that the answer doesn't have", "Let me read /etc/hosts first.", ["terminal"], POSTER],
   ["a list", "- Let me check the file", ["terminal"], POSTER],
   ["a link", "Let me read https://example.com first.", ["web_read"], POSTER],
+  ["a site that did not open, with news about it", "The booking site won't load until Monday. Let me check the other one.", ["web_read"], POSTER],
   ["one sentence of content among the talk", "The hall is free in May. Let me check the price.", ["web_read"], POSTER],
   ["another language", "Najpierw sprawdzę plik.", ["read_file"], POSTER],
   ["tools with no known name", "Let me look.", ["tool_call"], POSTER],
@@ -69,6 +73,44 @@ for (const [name, first, tools, last] of KEPT)
   test(`kept: ${name}`, () => {
     assert.deepEqual(answerOf(turn(first, tools, last)), { text: `${first}\n\n${last}`, notes: [] });
   });
+
+const LONG = "All 400 random bookings ran and all 400 passed. None broke. The test used 312 valid bookings and 88 that the page has to refuse, such as Mondays, a missing name and dates in the past. The list of all cases is attached.";
+test("reports about the work go under a full answer, folded: nothing is lost, and the answer comes first", () => {
+  const r = answerOf(
+    turn(
+      "I'll build a copy of the booking page that sends no mail. First, one booking to try it.",
+      ["terminal"],
+      "The test page loads and the fields are there. Next I'll make the 400 cases.",
+      ["terminal"],
+      "The connection dropped after 127 cases. I'll go on from where it stopped.",
+      ["browser_exec"],
+      LONG,
+    ),
+  );
+  assert.equal(r.text, LONG);
+  assert.equal(r.steps?.length, 3);
+  assert.match(r.steps![2], /127 cases/);
+  assert.equal(answerOf(turn("Tests pass (141 passed). Now I'll look for a small improvement.", ["terminal"], LONG)).text, LONG);
+});
+
+test("a part stays in the answer when it speaks to people, says no next step, or a short answer follows", () => {
+  for (const [first, tools, last] of [
+    ["The hall is free in May. Let me check the price.", ["web_read"], POSTER],
+    ["The hall is free in May.", ["web_read"], LONG],
+    ["You need a licence for that. Let me check the price.", ["web_read"], LONG],
+    ["Is it the red one? Let me check.", ["terminal"], LONG],
+    ["The rent is 900 euro. I'll note that down.", ["remember"], LONG],
+  ] as [string, string[], string][])
+    assert.deepEqual(answerOf(turn(first, tools, last)), { text: `${first}\n\n${last}`, notes: [] });
+});
+
+test("an answer that the agent gave twice comes once", () => {
+  const code = "```python\ndef add(first, second):\n    \"\"\"Add two numbers and give the sum back to the caller.\"\"\"\n    return first + second\n```\n\nRun it with:\n\n```\npython3 add.py 2 3\npython3 add.py 20 30\npython3 add.py 200 300\n```";
+  const last = `Here it is again.\n\n${code}\n\nThe file is attached.`;
+  assert.equal(answerOf(turn(`${code}\n\nI ran it.`, ["chat_attach", "terminal"], last)).text, last);
+  const other = `${LONG}\n\nThe price list is a different thing.`;
+  assert.equal(answerOf(turn(other, ["chat_attach"], POSTER)).text, `${other}\n\n${POSTER}`);
+});
 
 test("the text is only what was said, when the turn ends with a tool call or has none", () => {
   assert.equal(answerOf(turn("Let me check the file.", ["terminal"])).text, "Let me check the file.");

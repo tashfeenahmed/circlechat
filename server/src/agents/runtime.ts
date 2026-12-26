@@ -10,7 +10,7 @@ import { promisify } from "node:util";
 import type { DB } from "../db.ts";
 import { now, getSetting, json } from "../db.ts";
 import { AcpConnection, DEFAULT_SESSION_OPEN_TIMEOUT_MS, errorText, isPreparing, type PermissionRequest, type PermissionOutcome } from "./acp.ts";
-import { engineById, agentDirs, copyFileInHome, sandboxMemory, type EngineContext, type LaunchSpec, type ModelProvider } from "./engines.ts";
+import { engineById, agentDirs, putInInbox, sandboxMemory, type EngineContext, type LaunchSpec, type ModelProvider } from "./engines.ts";
 import type { Services, Agent, Delivery } from "../services.ts";
 import { CANT_ANSWER, MENTION_ALL, mentions } from "../services.ts";
 import { cleanFileName, fileDiskPath, formatBytes, MAX_DELIVERY_COPY_BYTES } from "../files.ts";
@@ -23,7 +23,7 @@ import { sha256 } from "../crypto.ts";
 import { MODEL_TOKEN, ModelProxy } from "./modelproxy.ts";
 import { egressDockerArgs, type Egress } from "./egress.ts";
 import { answerOf, tidyAnswer, toolName, type Part } from "./answer.ts";
-import { looksLikeTextToolCall, TOOL_CALL_REMINDER } from "./textcall.ts";
+import { GO_ON, looksLikeTextToolCall, TOOL_CALL_REMINDER } from "./textcall.ts";
 
 const execFileP = promisify(execFile);
 
@@ -497,6 +497,7 @@ export class AgentWorker {
   }
 
   async stop(reason: "stopped" | "sleeping" = "stopped", waitMs = 2_000): Promise<void> {
+    if (reason === "stopped" && !this.rt.isShuttingDown) this.rt.gateway.closeCards(this.agentId);
     this.stopping = true;
     clearTimeout(this.idleTimer);
     this.idleTimer = undefined;
@@ -568,12 +569,20 @@ export class AgentWorker {
       // The engine goes on getting ready, for the next message.
       this.svc.setDeliveryState(this.taken.id, "failed", "cancelled");
       this.log({ kind: "lifecycle", text: "cancelled before the turn began" }, this.taken.chatId);
+      this.tellStopped(this.taken.chatId);
       this.taken = undefined;
       this.endTyping();
       this.setState("starting", GETTING_READY);
       return;
     }
+    this.rt.gateway.closeCards(this.agentId);
     if (this.conn && this.activeSession) this.conn.cancel(this.activeSession);
+  }
+
+  /** Somebody pressed Stop. The chat says so, also to people who come back later. */
+  private tellStopped(chatId: string): void {
+    const a = this.agent();
+    this.svc.insertMessage({ chatId, authorType: "system", authorId: "", kind: "system", body: `${a.name} was stopped and did not finish.`, meta: { agentId: a.id, reason: "stopped" } });
   }
 
   // ---------------------------------------------------------------- sessions
@@ -884,6 +893,8 @@ export class AgentWorker {
     session.lastSeenTs = now();
     let timer: NodeJS.Timeout | undefined;
     let timedOut = false;
+    const gaveUp = engineById(a.engine)?.gaveUp;
+    let turnStart = now();
     try {
       const turn = conn.prompt(session.sessionId, text);
       void turn.catch(() => {});
@@ -911,9 +922,21 @@ export class AgentWorker {
         reply = this.replyText(session.sessionId);
         textCall = looksLikeTextToolCall(reply);
       }
+      let brokeOff = r.stopReason !== "cancelled" && !!gaveUp?.(agentDirs(this.rt.opts.dataDir, a.id).home, turnStart);
+      if (brokeOff) {
+        this.log({ kind: "lifecycle", text: "the answer broke off; asked to go on" }, d.chatId);
+        turnStart = now();
+        const rest = conn.prompt(session.sessionId, GO_ON);
+        void rest.catch(() => {});
+        r = await Promise.race([rest, timeout]);
+        if (this.stopping || this.rt.isShuttingDown) return "done";
+        reply = this.replyText(session.sessionId);
+        brokeOff = r.stopReason !== "cancelled" && !!gaveUp?.(agentDirs(this.rt.opts.dataDir, a.id).home, turnStart);
+      }
       if (r.stopReason === "cancelled") {
         this.svc.setDeliveryState(d.id, "failed", "cancelled");
         this.log({ kind: "lifecycle", text: "turn cancelled" });
+        this.tellStopped(d.chatId);
       } else {
         if (textCall)
           this.svc.insertMessage({
@@ -930,7 +953,7 @@ export class AgentWorker {
         } else if (reply) {
           if (d.fromType === "trigger") this.rt.gateway.triggers?.reveal(d.id);
           // a turn that was cut off may have lost its answer, so everything stays
-          const answer = r.stopReason === "end_turn" ? answerOf(this.said.get(session.sessionId) ?? []) : { text: reply, notes: [] };
+          const answer = r.stopReason === "end_turn" ? answerOf(this.said.get(session.sessionId) ?? []) : { text: reply, notes: [], steps: undefined };
           const n = answer.notes.length;
           if (n) this.log({ kind: "lifecycle", text: `${n} working note${n === 1 ? " was" : "s were"} left out of the answer` }, d.chatId);
           this.svc.post({
@@ -940,9 +963,18 @@ export class AgentWorker {
             body: tidyAnswer(answer.text),
             hop: d.hop,
             goalId: d.goalId,
-            meta: { stopReason: r.stopReason, ...(this.turnSkills.length ? { skills: this.turnSkills } : {}), ...(this.turnWeb.searches || this.turnWeb.sites.length ? { web: this.turnWeb } : {}) },
+            meta: { stopReason: r.stopReason, ...(answer.steps ? { steps: answer.steps.slice(0, 20).map((s) => tidyAnswer(s)) } : {}), ...(this.turnSkills.length ? { skills: this.turnSkills } : {}), ...(this.turnWeb.searches || this.turnWeb.sites.length ? { web: this.turnWeb } : {}) },
           });
         }
+        if (brokeOff)
+          this.svc.insertMessage({
+            chatId: d.chatId,
+            authorType: "system",
+            authorId: "",
+            kind: "error",
+            body: `${a.name} stopped before finishing, because the answer from the model broke off twice. Write "go on" to try again.`,
+            meta: { agentId: a.id, deliveryId: d.id, reason: "broke_off" },
+          });
         this.svc.setDeliveryState(d.id, "answered");
         if (nothing) this.rt.gateway.triggers?.settledQuiet(d.id);
       }
@@ -965,6 +997,7 @@ export class AgentWorker {
         this.setState("stopped", "The last answer took too long");
       }
       this.svc.setDeliveryState(d.id, "failed", msg);
+      this.rt.gateway.closeCards(this.agentId);
       if (d.fromType === "trigger") this.rt.gateway.triggers?.reveal(d.id);
       // Never retry a whole turn automatically: it may have had side effects.
       this.svc.insertMessage({
@@ -993,7 +1026,6 @@ export class AgentWorker {
     if (!d.sourceMessageId) return "";
     const files = this.svc.filesForMessage(d.sourceMessageId);
     if (!files.length) return "";
-    const { home } = agentDirs(this.rt.opts.dataDir, a.id);
     const lines: string[] = [];
     let copiedBytes = 0;
     for (const f of files) {
@@ -1007,13 +1039,10 @@ export class AgentWorker {
         lines.push(`- ${clean} (${f.mime}, ${formatBytes(f.size)}) (skipped: exceeds ${Math.round(MAX_DELIVERY_COPY_BYTES / (1024 * 1024))} MB per-delivery limit)`);
         continue;
       }
-      const relInbox = `inbox/${d.chatId}/${f.id}-${clean}`;
-      const hostDest = join(home, "inbox", d.chatId, `${f.id}-${clean}`);
       try {
-        copyFileInHome(home, hostDest, src);
+        const path = putInInbox(this.rt.opts.dataDir, a, d.chatId, f);
         copiedBytes += f.size;
-        const visiblePath = a.sandbox === "docker" ? `/home/agent/${relInbox}` : hostDest;
-        lines.push(`- ${visiblePath} (${f.mime}, ${formatBytes(f.size)})`);
+        lines.push(`- ${path} (${f.mime}, ${formatBytes(f.size)})`);
       } catch {
         lines.push(`- ${clean} (${f.mime}, ${formatBytes(f.size)}) (skipped: could not copy)`);
       }
@@ -1036,9 +1065,10 @@ export class AgentWorker {
       a.instructions ? `How you work:\n${a.instructions}` : "",
       [
         "Rules:",
-        "- Chat: what you write after your last tool call is posted as your answer. Put all of it there, without talk about your steps. Keep it short, friendly, plain and free of decorative emoji. Say \"you\" to the person who asks, not their name. Never show ids or paths on your computer: give the title or the file name, or attach the file. Only @mention another agent when you need them; never reply just to say thanks or OK.",
+        "- Chat: what you write after your last tool call is posted as your answer. Put all of it there, without talk about your steps. For work that takes more than about two minutes, first say with chat_post in one sentence what you do and how long it will take. Keep it short, friendly, plain and free of decorative emoji. Say \"you\" to the person who asks, not their name. Never show ids or paths on your computer: give the title or the file name, or attach the file. Only @mention another agent when you need them; never reply just to say thanks or OK.",
         "- Memory & history: look back at this chat first, then use chat_search / chat_history before saying you don't know. Use remember / recall for long-term notes, handoff for other agents, and propose_plan / task_* for tasks.",
-        "- Files: attachments people send are copied into your inbox/ folder (paths listed under 'Attached files'). Send files from your home or work folder with chat_attach.",
+        "- Files: attachments people send are copied into your inbox/ folder (paths listed under 'Attached files'). To open any other file of this chat, also one from another agent, call chat_file with its name. Send files from your home or work folder with chat_attach, and give files to another agent with handoff. People can open an attached .html file in the chat as a working page: put styles, scripts and pictures inside that one file, nothing from the web loads there. In Excel files, save the result of every formula with it, or a phone shows 0.",
+        `- Code: run a project's own tests before and after a change, and say what you ran. ${a.sandbox === "docker" ? (engineById(a.engine)?.codeNote ?? "") : ""}`.trim(),
         '- Pages & visuals: use page_create / page_update / page_append / page_replace_section / page_get / page_list / page_comment for living docs and dashboards. Chat and pages render ```mermaid diagrams, ```callout (info/good/warn), and ```chart JSON (bar, line, area, pie, or stat: {"type":"bar","title":"Sales","x":["Mon"],"series":[{"name":"Rev","data":[12]}],"unit":"$"}).',
         "- Schedules & watches: manage recurring schedules, reminders and page watches with schedule_create / schedule_list / schedule_update / schedule_delete. Omit tz unless asked (defaults to the requester's zone), and confirm changes in one sentence.",
         this.rt.gateway.events
@@ -1076,7 +1106,7 @@ export class AgentWorker {
       parts.push(
         ...setup,
         `Chat: ${chat?.name ?? ""} (${chat?.kind === "dm" ? "one to one" : chat?.kind === "agents" ? "agents only, people can read it" : "group"}).`,
-        people.length ? `People here: ${people.join(", ")}.` : "",
+        people.length ? `People here: ${people.join(", ")}. A name does not tell you if someone is a he or a she: write "they", or the name, until you know.` : "",
         agents.length ? `Other agents here: ${agents.join(", ")}.` : "",
         mem.length ? `What you remember:\n${mem.join("\n")}` : "",
       );
@@ -1385,6 +1415,10 @@ export class AgentRuntime {
     if (this.db.prepare("SELECT 1 FROM agent_sessions WHERE agent_id = ? LIMIT 1").get(a.id)) return RUNNING;
     return engineById(a.engine)?.openTimeoutMs ? 3.5 : 3;
   }
+  /** A message waits until the work is done. "stop" can't: it ends the work, and then gets its answer. */
+  stopWorkIn(chatId: string): void {
+    for (const w of this.workers.values()) if (w.status.state === "working" && w.status.chatId === chatId) w.cancelTurn();
+  }
   statusOf(agentId: string): AgentStatus {
     return this.workers.get(agentId)?.status ?? { state: "sleeping", detail: "", since: 0, heartbeat: 0 };
   }
@@ -1452,6 +1486,7 @@ export class AgentRuntime {
   resume(): void {
     if (this.shuttingDown) return;
     this.db.prepare("UPDATE deliveries SET state = 'failed', error = 'server restarted mid-turn' WHERE state = 'injected'").run();
+    this.svc.closeOldApprovals();
     const rows = this.db.prepare("SELECT DISTINCT agent_id FROM deliveries WHERE state = 'queued'").all() as any[];
     for (const r of rows) {
       void this.worker(r.agent_id)

@@ -1,13 +1,16 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Chat list, conversation, composer with @mentions, group info drawer, new chat.
+import { ApprovalWords, canApprove } from "../ui/approvalParts.tsx";
 import { EventLogo, eventSettingsText } from "./Events.tsx";
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ClipboardEvent as RCE, type CSSProperties, type DragEvent as RDE, type KeyboardEvent as RKE, type MutableRefObject, type ReactNode, type TouchEvent as RTE } from "react";
+import { Fragment, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ClipboardEvent as RCE, type CSSProperties, type DragEvent as RDE, type KeyboardEvent as RKE, type MutableRefObject, type ReactNode, type TouchEvent as RTE } from "react";
 import { api, loadTemplates, uploadChatFile, type Agent, type AgentTemplate, type AppEvent, type Approval, type Chat, type Doing, type Member, type Message, type MessageFile, type ReactionSummary, type Schedule, type Task } from "../api.ts";
+import { attachmentKey, changeAttachments, dropAttachments, nextAttachmentId, onAttachments, pendingAttachments, shortFileName, type PendingAttachment } from "../attachments.ts";
 import { clampDraft, MAX_DRAFT_LEN } from "../drafts.ts";
 import { firstPhoneChat, isOwnWords, openedChatBefore, pickInitialChat, rememberChatOpened, startersToShow, type StarterTask } from "../starters.ts";
 import { useBus, useStore, isPhone, usePhone } from "../store.tsx";
 import { Lightbox, type LightboxImage } from "../ui/Lightbox.tsx";
 import { Markdown, extractLocalMdImages } from "../ui/Markdown.tsx";
+import { PagePreview, isPageFile } from "../ui/PagePreview.tsx";
 import { plainMd } from "../ui/plainMd.ts";
 import { VoiceModeSheet } from "../ui/VoiceModeSheet.tsx";
 import { WaveformCanvas } from "../ui/Waveform.tsx";
@@ -1414,8 +1417,24 @@ function NowStrip({
   chatId: string;
   onOpenBrowser: (agentId: string, focusControl?: boolean) => void;
 }) {
-  const { go, pending, autoApprovalsEnabled } = useStore();
+  const { go, pending, autoApprovalsEnabled, fail } = useStore();
   const [stuckId, setStuckId] = useState("");
+  const [stopping, setStopping] = useState("");
+  const stopWork = async (a: Agent) => {
+    setStopping(a.id);
+    try {
+      await api.post(`/api/agents/${a.id}/cancel`);
+    } catch (e) {
+      setStopping("");
+      fail(e);
+    }
+  };
+  const stillStopping = raw.some((a) => a.id === stopping && a.status.state === "working");
+  useEffect(() => {
+    if (!stillStopping) return setStopping("");
+    const t = setTimeout(() => setStopping(""), 10_000); // the next message may have started at once
+    return () => clearTimeout(t);
+  }, [stillStopping]);
   // the window stays while the agent starts again, and goes when it runs
   const stuck = raw.find((a) => a.id === stuckId && a.status.state !== "idle" && a.status.state !== "working");
   // a gateway approval doesn't change the agent's state, so look at what's pending too
@@ -1452,29 +1471,37 @@ function NowStrip({
                   : v === "idle"
                     ? "ready"
                     : statusLabel(a.status).toLowerCase();
+        const canStop = a.status.state === "working" && a.status.chatId === chatId;
         return (
-          <span
-            key={a.id}
-            className={"now-pill" + (browsing ? " is-browsing" : "")}
-            title={!browsing && v === "blocked" && a.status.detail ? `${a.name}: ${a.status.detail}` : undefined}
-            {...pressable(() => {
-              if (browsing) onOpenBrowser(a.id, needsBrowser);
-              else if (a.status.state === "crashed") setStuckId(a.id);
-              else go(v === "waiting" ? "/needs" : v === "working" ? `/agents/${a.id}/watch` : `/agents/${a.id}`);
-            }, "button")}
-          >
-            <AgentAv a={a} size={30} dot={false} />
-            <b>{a.name}</b>
-            {a.autonomy === "auto" && autoApprovalsEnabled && (
-              <span className="now-auto" title="Works on its own">
-                Works on its own
+          <Fragment key={a.id}>
+            <span
+              className={"now-pill" + (browsing ? " is-browsing" : "")}
+              title={!browsing && v === "blocked" && a.status.detail ? `${a.name}: ${a.status.detail}` : undefined}
+              {...pressable(() => {
+                if (browsing) onOpenBrowser(a.id, needsBrowser);
+                else if (a.status.state === "crashed") setStuckId(a.id);
+                else go(v === "waiting" ? "/needs" : v === "working" ? `/agents/${a.id}/watch` : `/agents/${a.id}`);
+              }, "button")}
+            >
+              <AgentAv a={a} size={30} dot={false} />
+              <b>{a.name}</b>
+              {a.autonomy === "auto" && autoApprovalsEnabled && (
+                <span className="now-auto" title="Works on its own">
+                  Works on its own
+                </span>
+              )}
+              <span className="detail" style={v === "blocked" ? { color: "var(--blocked)" } : v === "waiting" || needsBrowser ? { color: "var(--waiting)" } : undefined}>
+                {detail}
               </span>
-            )}
-            <span className="detail" style={v === "blocked" ? { color: "var(--blocked)" } : v === "waiting" || needsBrowser ? { color: "var(--waiting)" } : undefined}>
-              {detail}
+              {browsing ? <span className="go">Open</span> : v === "working" ? <span className="go">Watch</span> : a.status.state === "crashed" && <span className="go">See why</span>}
             </span>
-            {browsing ? <span className="go">Open</span> : v === "working" ? <span className="go">Watch</span> : a.status.state === "crashed" && <span className="go">See why</span>}
-          </span>
+            {canStop && (
+              <button type="button" className="now-stop" disabled={stopping === a.id} aria-label={`Stop ${a.name}`} title={`Stop ${a.name}`} onClick={() => void stopWork(a)}>
+                <Icon n="stop" size="sm" />
+                {stopping === a.id ? "Stopping…" : "Stop"}
+              </button>
+            )}
+          </Fragment>
         );
       })}
       {stuck && <StuckModal a={stuck} onClose={() => setStuckId("")} />}
@@ -1834,6 +1861,9 @@ function Bubble({
     }
   };
 
+  const [openPage, setOpenPage] = useState<MessageFile | null>(null);
+  const closePage = useCallback(() => setOpenPage(null), []);
+
   const primaryEmojis = compactEmojis ? REACTION_EMOJIS.slice(0, 3) : REACTION_EMOJIS;
   const overflowEmojis = compactEmojis ? REACTION_EMOJIS.slice(3) : [];
 
@@ -1864,6 +1894,14 @@ function Bubble({
             )}
             {hasBody && !a && m.meta?.skill && <SkillLabel skill={m.meta.skill} />}
             {hasBody && !a && m.meta?.skill ? withMentions(withoutCommand(m.body)) : hasBody && (renderMd ? <Markdown text={m.body} onOpenImage={openMdImage} /> : withMentions(m.body))}
+            {a && Array.isArray(m.meta?.steps) && m.meta.steps.length > 0 && (
+              <details className="msg-steps">
+                <summary>How it got there</summary>
+                {m.meta.steps.map((s: string, i: number) => (
+                  <Markdown key={i} text={String(s)} />
+                ))}
+              </details>
+            )}
             {images.length > 0 && (
               <div className={"att-imgs" + (images.length === 1 ? " single" : " grid") + (hasBody || rt ? " after" : "")}>
                 {images.map((f, idx) => (
@@ -1881,13 +1919,28 @@ function Bubble({
             )}
             {otherFiles.length > 0 && (
               <div className={"att-files" + (hasBody || rt || images.length ? " after" : "")}>
-                {otherFiles.map((f) => (
+                {otherFiles.map((f) => isPageFile(f) ? (
+                  <span key={f.id} className="file-chip">
+                    <button type="button" className="file-chip-open" aria-label={`Open ${f.name}`} title={`Open ${f.name}`} onClick={() => setOpenPage(f)}>
+                      <span className="file-chip-ic">
+                        <Icon n="globe" size="sm" />
+                      </span>
+                      <span className="file-chip-info">
+                        <span className="file-chip-name">{f.name}</span>
+                        <span className="file-chip-size">Open page · {formatBytes(f.size)}</span>
+                      </span>
+                    </button>
+                    <a className="file-chip-dl" href={`/api/files/${f.id}?download=1`} download={f.name} aria-label={`Download ${f.name}`} title={`Download ${f.name}`}>
+                      <Icon n="download" size="sm" />
+                    </a>
+                  </span>
+                ) : (
                   <a key={f.id} className="file-chip" href={`/api/files/${f.id}?download=1`} download={f.name} title={`Download ${f.name}`}>
                     <span className="file-chip-ic">
                       <Icon n="file" size="sm" />
                     </span>
                     <span className="file-chip-info">
-                      <span className="file-chip-name">{f.name}</span>
+                      <span className="file-chip-name"><FileName name={f.name} /></span>
                       <span className="file-chip-size">{formatBytes(f.size)}</span>
                     </span>
                     <span className="file-chip-dl" aria-hidden="true">
@@ -2086,6 +2139,7 @@ function Bubble({
         )}
         {content}
         {a && m.meta?.web && <WebUsed web={m.meta.web} />}
+        {openPage && <PagePreview file={openPage} onClose={closePage} />}
         {a && Array.isArray(m.meta?.skills) && <UsedSkills skills={m.meta.skills} />}
         {reactions.length > 0 && (
           <div className="rx-row">
@@ -2527,12 +2581,12 @@ export function argsSummary(args: any): string {
   return parts.join(", ");
 }
 
-export function decisionText(ap: Pick<Approval, "state" | "decision" | "decidedBy">, userName: (id: string) => string): string {
+export function decisionText(ap: Pick<Approval, "state" | "decision" | "decidedBy"> & { reason?: string | null }, userName: (id: string) => string): string {
   const by = ap.decidedBy && ap.decidedBy !== "system" ? userName(ap.decidedBy) : "";
   if (ap.state === "approved") return `${ap.decision === "allow_always" ? "Always allowed" : "Approved once"}${by ? ` by ${by}` : ""}`;
   if (ap.state === "denied") return `Denied${by ? ` by ${by}` : ""}`;
   if (ap.state === "expired") return "No answer in time, so no";
-  if (ap.state === "cancelled") return "Cancelled";
+  if (ap.state === "cancelled") return ap.reason ? `Closed. ${ap.reason}` : "Cancelled";
   return "Waiting for you";
 }
 
@@ -2601,7 +2655,7 @@ function EmailCard({ m, onOpenLightbox }: { m: Message; onOpenLightbox: (images:
                   <Icon n="file" size="sm" />
                 </span>
                 <span className="file-chip-info">
-                  <span className="file-chip-name">{f.name}</span>
+                  <span className="file-chip-name"><FileName name={f.name} /></span>
                   <span className="file-chip-size">{formatBytes(f.size)}</span>
                 </span>
                 <span className="file-chip-dl" aria-hidden="true">
@@ -2615,7 +2669,7 @@ function EmailCard({ m, onOpenLightbox }: { m: Message; onOpenLightbox: (images:
                   <Icon n="file" size="sm" />
                 </span>
                 <span className="file-chip-info">
-                  <span className="file-chip-name">{s.name}</span>
+                  <span className="file-chip-name"><FileName name={s.name} /></span>
                   <span className="file-chip-size">{s.reason || "too large"}</span>
                 </span>
               </span>
@@ -2702,7 +2756,15 @@ function AutoActionNote({ m }: { m: Message }) {
           <Icon n="zap" size="sm" />
         </span>
         <span className="auto-note-text">
-          <b>{agentName}</b> ran <code className="tool">{toolName || "a tool"}</code> without asking
+          {m.meta?.phrase ? (
+            <>
+              <b>{agentName}</b> did this without asking: {String(m.meta.phrase)}
+            </>
+          ) : (
+            <>
+              <b>{agentName}</b> ran <code className="tool">{toolName || "a tool"}</code> without asking
+            </>
+          )}
         </span>
         <span className="auto-note-actions">
           <button type="button" className="btn xs ghost" onClick={() => setOpen(true)}>
@@ -2716,14 +2778,14 @@ function AutoActionNote({ m }: { m: Message }) {
         </span>
       </div>
       {open && (
-        <Modal title={`${agentName} ran ${toolName || "a tool"}`} width={500} onClose={() => setOpen(false)}>
+        <Modal title={m.meta?.phrase ? `${agentName}: ${String(m.meta.phrase)}` : `${agentName} ran ${toolName || "a tool"}`} width={500} onClose={() => setOpen(false)}>
           <div className="col" style={{ gap: 12 }}>
             <div className="row" style={{ gap: 8, flexWrap: "wrap" }}>
               <span className={`status ${m.meta?.status === "error" ? "blocked" : "done"}`}>
                 {m.meta?.status === "error" ? "Error" : "Completed"}
               </span>
               <span className="small muted">Ran automatically in Work on its own mode</span>
-              {m.meta?.identity && <span className="small muted">· {String(m.meta.identity)}</span>}
+              {m.meta?.identity && <span className="small muted">· {asWho(String(m.meta.identity))}</span>}
             </div>
             <div>
               <label className="label">Arguments</label>
@@ -2747,17 +2809,22 @@ function AutoActionNote({ m }: { m: Message }) {
   );
 }
 
+/** "as the person who asked", "with Gmail" */
+export const asWho = (identity: string): string => (/^as /.test(identity) ? identity : / \(agent identity\)$/.test(identity) ? `with ${identity.replace(/ \(agent identity\)$/, "")}` : `as ${identity}`);
+
 function ApprovalCard({ m, ap }: { m: Message; ap?: Approval }) {
-  const { user, agent, upsertAgent, isBuilder, autoApprovalsEnabled, fail, go, toast } = useStore();
+  const { me, user, agent, upsertAgent, isBuilder, autoApprovalsEnabled, fail, go, toast } = useStore();
   const [busy, setBusy] = useState(false);
   const [confirmAuto, setConfirmAuto] = useState(false);
   const state = (m.meta.state as Approval["state"]) ?? ap?.state ?? "pending";
   const d = ap?.detail ?? {};
-  const emailPreview = d.emailPreview as { to?: string[]; subject?: string; body?: string; attachments?: string[] } | undefined;
+  const inWords = !!(d.emailPreview || d.words);
+  const mayApprove = canApprove(ap, me.id);
   const alwaysAskReason = typeof d.alwaysAskReason === "string" ? d.alwaysAskReason : "";
   const ag = ap?.agentId ? agent(ap.agentId) : undefined;
   const showStopAsking =
     state === "pending" &&
+    mayApprove &&
     isBuilder &&
     autoApprovalsEnabled &&
     !!ag &&
@@ -2789,7 +2856,7 @@ function ApprovalCard({ m, ap }: { m: Message; ap?: Approval }) {
       setBusy(false);
     }
   };
-  const decided = { state, decision: m.meta.decision ?? ap?.decision ?? null, decidedBy: m.meta.decidedBy ?? ap?.decidedBy ?? null };
+  const decided = { state, decision: m.meta.decision ?? ap?.decision ?? null, decidedBy: m.meta.decidedBy ?? ap?.decidedBy ?? null, reason: m.meta.reason ?? ap?.reason ?? null };
   const alwaysLabel = ap?.source === "acp" ? "Always for this agent" : "Always in this chat";
   const stopLabel = ag ? `Stop asking for ${ag.name}` : "";
   return (
@@ -2799,21 +2866,8 @@ function ApprovalCard({ m, ap }: { m: Message; ap?: Approval }) {
         {m.body}
       </div>
       <div className="card-b">
-        {emailPreview ? (
-          <div className="email-ap-box">
-            <div className="small">
-              <span className="muted">To:</span> {(emailPreview.to ?? []).join(", ")}
-            </div>
-            <div className="small">
-              <span className="muted">Subject:</span> <b>{emailPreview.subject}</b>
-            </div>
-            {emailPreview.attachments && emailPreview.attachments.length > 0 && (
-              <div className="small">
-                <span className="muted">Attachments:</span> {emailPreview.attachments.join(", ")}
-              </div>
-            )}
-            <div className="email-ap-body">{emailPreview.body}</div>
-          </div>
+        {inWords ? (
+          <ApprovalWords detail={d} />
         ) : d.tool || d.title ? (
           <div className="ap-code">
             <code className="tool" style={{ background: "none", padding: 0 }}>
@@ -2826,10 +2880,20 @@ function ApprovalCard({ m, ap }: { m: Message; ap?: Approval }) {
             Always asks: {alwaysAskReason}
           </div>
         )}
+        {state === "pending" && !mayApprove && (
+          <div className="small muted" style={{ marginTop: 8 }}>
+            This uses {user(d.onlyUser)?.name ?? "another person"}'s own account. Only they can approve it.
+          </div>
+        )}
+        {state === "pending" && mayApprove && d.emailPreview && (
+          <div className="small muted" style={{ marginTop: 8 }}>
+            Want a change? Write it in the chat.
+          </div>
+        )}
         <div className="ap-meta small muted">
           <span className="ap-meta-text">
-            {d.identity ? `as ${d.identity}` : d.sandbox ? `inside its ${d.sandbox} sandbox` : ""}
-            {ap ? `${d.identity || d.sandbox ? " · " : ""}asked ${hhmm(ap.createdAt)}` : ""}
+            {inWords ? "" : d.identity ? asWho(d.identity) : d.sandbox ? `inside its ${d.sandbox} sandbox` : ""}
+            {ap ? `${!inWords && (d.identity || d.sandbox) ? " · " : ""}asked ${hhmm(ap.createdAt)}` : ""}
           </span>
           {state === "pending" && (
             <button type="button" className="ap-details" onClick={() => go(`/needs/${m.meta.approvalId}`)}>
@@ -2841,14 +2905,14 @@ function ApprovalCard({ m, ap }: { m: Message; ap?: Approval }) {
       <div className="card-f ap-actions">
         {state === "pending" ? (
           <>
-            <div className="ap-primary">
+            {mayApprove && <div className="ap-primary">
               <button type="button" className="btn primary sm" disabled={busy} onClick={() => act("allow_once")}>
                 <span className="ellip">Approve once</span>
               </button>
               <button type="button" className="btn sm ap-always" disabled={busy} title={alwaysLabel} onClick={() => act("allow_always")}>
                 <span className="ellip">{alwaysLabel}</span>
               </button>
-            </div>
+            </div>}
             <div className="ap-secondary">
               {showStopAsking && (
                 <button
@@ -2868,7 +2932,7 @@ function ApprovalCard({ m, ap }: { m: Message; ap?: Approval }) {
             </div>
           </>
         ) : (
-          <span className={`status ${state === "approved" ? "done" : state === "denied" ? "blocked" : "sleeping"}`}>
+          <span className={`status ${state === "approved" ? "done" : state === "denied" ? "blocked" : "off"}`}>
             <Icon n={state === "approved" ? "check" : "x"} />
             {decisionText(decided as any, (id) => user(id)?.name ?? "someone")}
           </span>
@@ -3005,20 +3069,17 @@ export function MentionPopover({
   );
 }
 
-// ---------------------------------------------------------------- composer
-interface PendingAttachment {
-  localId: string;
-  name: string;
-  size: number;
-  isImage: boolean;
-  previewUrl?: string;
-  status: "uploading" | "ready" | "error";
-  progress: number;
-  uploaded?: MessageFile;
-  error?: string;
-  abort?: () => void;
+/** A file name that breaks after "_", "-" or "…" when it needs two lines, not inside "v2.pdf". */
+function FileName({ name }: { name: string }) {
+  return (shortFileName(name).match(/[^_…-]*[_…-]|[^_…-]+$/g) ?? []).map((part, i) => (
+    <Fragment key={i}>
+      {i > 0 && <wbr />}
+      {part}
+    </Fragment>
+  ));
 }
 
+// ---------------------------------------------------------------- composer
 const MAX_ATTACHMENTS = 10;
 
 function Composer({
@@ -3049,7 +3110,8 @@ function Composer({
   const [mention, setMention] = useState<MentionQuery | null>(null);
   const [plusOpen, setPlusOpen] = useState(false);
   const [sel, setSel] = useState(0);
-  const [attachments, setAttachments] = useState<PendingAttachment[]>([]);
+  const attKey = attachmentKey(me.id, chat.id);
+  const attachments = useSyncExternalStore(onAttachments, () => pendingAttachments(attKey));
   const [dictSnap, setDictSnap] = useState<DictationSnapshot>({ phase: "idle", listening: false, transcribing: false, elapsedMs: 0, interim: "", error: "" });
   const [micNotice, setMicNotice] = useState(false);
   const ta = useRef<HTMLTextAreaElement>(null);
@@ -3058,33 +3120,22 @@ function Composer({
   const plusBtnRef = useRef<HTMLButtonElement>(null);
   const plusMenuRef = useRef<HTMLDivElement>(null);
   const plusItemRefs = useRef<(HTMLButtonElement | null)[]>([]);
-  const attachmentsRef = useRef(attachments);
-  attachmentsRef.current = attachments;
   const textRef = useRef(text);
   textRef.current = text;
   const selRef = useRef<{ start: number; end: number }>({ start: text.length, end: text.length });
   const pendingFocusCaretRef = useRef<number | null>(null);
   const dictRef = useRef<DictationController | null>(null);
   const micMonitorRef = useRef<MicLevelMonitor | null>(null);
-  const seqRef = useRef(0);
   const canDictate = useMemo(() => isSpeechRecognitionSupported(), []);
 
   useEffect(() => {
     if (replyTo) ta.current?.focus();
   }, [replyTo]);
 
-  useEffect(() => {
-    return () => {
-      for (const a of attachmentsRef.current) {
-        a.abort?.();
-        if (a.previewUrl) URL.revokeObjectURL(a.previewUrl);
-      }
-    };
-  }, []);
-
   const addFiles = useCallback(
     (incoming: File[]) => {
-      const slots = MAX_ATTACHMENTS - attachmentsRef.current.length;
+      const setAttachments = (change: (cur: PendingAttachment[]) => PendingAttachment[]) => changeAttachments(attKey, change);
+      const slots = MAX_ATTACHMENTS - pendingAttachments(attKey).length;
       if (slots <= 0) {
         toast(`You can attach up to ${MAX_ATTACHMENTS} files per message`, true);
         return;
@@ -3092,7 +3143,7 @@ function Composer({
       const list = incoming.slice(0, slots);
       if (incoming.length > slots) toast(`Only the first ${slots} file${slots === 1 ? "" : "s"} were added (max ${MAX_ATTACHMENTS})`, true);
       for (const file of list) {
-        const localId = `att-${++seqRef.current}`;
+        const localId = nextAttachmentId();
         const isImg = isImageMime(file.type);
         const previewUrl = isImg ? URL.createObjectURL(file) : undefined;
         const job = uploadChatFile(chat.id, file, (pct) => {
@@ -3139,7 +3190,7 @@ function Composer({
           });
       }
     },
-    [chat.id, toast],
+    [attKey, chat.id, toast],
   );
 
   useEffect(() => {
@@ -3149,14 +3200,7 @@ function Composer({
     };
   }, [addFiles, addFilesRef]);
 
-  const removeAttachment = (localId: string) => {
-    const target = attachmentsRef.current.find((a) => a.localId === localId);
-    if (target) {
-      target.abort?.();
-      if (target.previewUrl) URL.revokeObjectURL(target.previewUrl);
-    }
-    setAttachments((cur) => cur.filter((a) => a.localId !== localId));
-  };
+  const removeAttachment = (localId: string) => dropAttachments(attKey, localId);
 
   const onPaste = (e: RCE<HTMLTextAreaElement>) => {
     const items = Array.from(e.clipboardData?.items ?? []);
@@ -3451,8 +3495,7 @@ function Composer({
       setMention(null);
       slash.close();
       setTypingDraftChatId("");
-      for (const a of attachmentsRef.current) if (a.previewUrl) URL.revokeObjectURL(a.previewUrl);
-      setAttachments([]);
+      dropAttachments(attKey);
       onCancelReply();
     } catch (e) {
       fail(e);
@@ -3550,7 +3593,7 @@ function Composer({
               )}
               <div className="attach-meta">
                 <span className="attach-name" title={att.name}>
-                  {att.name}
+                  <FileName name={att.name} />
                 </span>
                 <span className="attach-sub">
                   {att.status === "uploading"

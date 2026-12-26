@@ -634,6 +634,15 @@ export class Services {
     if (!messageId) return [];
     return (this.db.prepare("SELECT * FROM files WHERE message_id = ? ORDER BY created_at, rowid").all(messageId) as any[]).map(rowToFile);
   }
+  /** Files sent in a chat, newest first, for an agent that is in it. */
+  filesForAgent(agentId: string, chatId: string): FileRecord[] {
+    if (!this.isMember(chatId, "agent", agentId)) return [];
+    return (
+      this.db
+        .prepare("SELECT f.* FROM files f JOIN messages m ON m.id = f.message_id WHERE f.chat_id = ? ORDER BY m.ts DESC, f.rowid DESC LIMIT 500")
+        .all(chatId) as any[]
+    ).map(rowToFile);
+  }
   /**
    * List shared files across chats the user is a member of (plus visible agents chats).
    * Admins get no extra access here; files from deleted or unattached messages are excluded.
@@ -1181,8 +1190,17 @@ export class Services {
       .prepare("UPDATE approvals SET state = ?, decision = ?, decided_by = ?, reason = ? WHERE id = ? AND state = 'pending'")
       .run(state, decision, by, reason, aid);
     const ap = this.approval(aid);
-    if (res.changes) this.bus.emitEvent({ type: "approval", approval: ap });
+    if (res.changes) {
+      // the card in the chat says how it ended, also when nobody answered it
+      const card = this.db.prepare("SELECT id FROM messages WHERE kind = 'approval' AND json_extract(meta, '$.approvalId') = ?").get(aid) as any;
+      if (card) this.updateMessageMeta(card.id, { state, decidedBy: by, decision, reason });
+      this.bus.emitEvent({ type: "approval", approval: ap });
+    }
     return ap;
+  }
+  /** On boot: nobody waits for the answer to these cards any more, so a yes could do nothing. */
+  closeOldApprovals(): void {
+    for (const ap of this.approvals("pending")) this.decideApproval(ap.id, "cancelled", "", "system", "CircleChat was restarted");
   }
 
   // ---------------------------------------------------------------- memory

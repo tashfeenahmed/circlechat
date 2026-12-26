@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Engine definitions: how to start each CLI agent so it speaks ACP on stdio,
 // either inside its own Docker sandbox or (dev only) as a local process.
-import { mkdirSync, existsSync, readFileSync, lstatSync, unlinkSync, openSync, readSync, writeSync, closeSync, chmodSync, constants as FS } from "node:fs";
+import { mkdirSync, existsSync, readFileSync, lstatSync, unlinkSync, openSync, readSync, writeSync, closeSync, chmodSync, fstatSync, constants as FS } from "node:fs";
 import { join, resolve, dirname, relative, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createRequire } from "node:module";
+import { cleanFileName, fileDiskPath } from "../files.ts";
 
 const here = dirname(fileURLToPath(import.meta.url));
 export const REPO_ROOT = resolve(here, "../../..");
@@ -59,6 +60,10 @@ export interface EngineDef {
   minMemory?: string;
   /** How long a start may take before it counts as failed. Default: DEFAULT_SESSION_OPEN_TIMEOUT_MS (45 s). */
   openTimeoutMs?: number;
+  /** Did the engine give up in the middle of a turn since `ts`, although it reported a normal end? */
+  gaveUp?(home: string, ts: number): boolean;
+  /** What an agent has to know about running code in the engine's image. */
+  codeNote?: string;
   /** Write any engine config into the agent home, then say how to start it. */
   launch(ctx: EngineContext): LaunchSpec;
 }
@@ -93,6 +98,29 @@ export function writeInHome(home: string, path: string, content: string | Uint8A
   }
 }
 
+/**
+ * OpenClaw ends a turn like a finished one when the model's answer broke off, for example with a tool call
+ * it could not read. Only its log says so. The log is in the agent's own folder, so nothing but yes or no comes from it.
+ */
+function openclawGaveUp(home: string, ts: number): boolean {
+  let fd: number | undefined;
+  try {
+    fd = openSync(join(home, ".openclaw", "gateway.log"), FS.O_RDONLY | FS.O_NOFOLLOW | FS.O_NONBLOCK);
+    const st = fstatSync(fd);
+    if (!st.isFile()) return false;
+    const size = Math.min(st.size, 256 * 1024);
+    const buf = Buffer.alloc(size);
+    readSync(fd, buf, 0, size, st.size - size);
+    const ends = [...buf.toString("utf8").matchAll(/^(\S+) \[agent\/embedded\] embedded run agent end: .*?\bisError=(true|false)/gm)];
+    const last = ends.at(-1);
+    return !!last && last[2] === "true" && Date.parse(last[1]) >= ts;
+  } catch {
+    return false;
+  } finally {
+    if (fd !== undefined) closeSync(fd);
+  }
+}
+
 /** Copy a file into an agent's home without following links, streaming in 64 KB chunks. */
 export function copyFileInHome(home: string, destPath: string, srcPath: string): void {
   const dstFd = openWriteInHome(home, destPath);
@@ -109,6 +137,15 @@ export function copyFileInHome(home: string, destPath: string, srcPath: string):
     closeSync(srcFd);
     closeSync(dstFd);
   }
+}
+
+/** Copy a chat file into the agent's inbox folder for this chat. Returns the path as the agent sees it. */
+export function putInInbox(dataDir: string, agent: { id: string; sandbox: "docker" | "local" }, chatId: string, file: { id: string; name: string }): string {
+  const { home } = agentDirs(dataDir, agent.id);
+  const rel = `inbox/${chatId}/${file.id}-${cleanFileName(file.name)}`;
+  const dest = join(home, rel);
+  copyFileInHome(home, dest, fileDiskPath(dataDir, file.id));
+  return agent.sandbox === "docker" ? `/home/agent/${rel}` : dest;
 }
 
 function openWriteInHome(home: string, path: string): number {
@@ -151,6 +188,7 @@ export const ENGINES: EngineDef[] = [
     vendor: "Nous Research",
     description: "Learns skills, remembers, any model",
     keepsModel: true,
+    codeNote: "The first python3 here has pytest, pandas, matplotlib and libraries for PDF, Word, Excel and PowerPoint, but no pip. For a project's own packages use Debian's: /usr/bin/python3 -m venv <folder>, then that folder's bin/pip and bin/python. Use Python's zipfile when zip or unzip is missing.",
     image: "circlechat/engine-hermes:latest",
     protocol: "acp",
     providerKinds: ["openai-compatible", "anthropic", "openai"],
@@ -204,13 +242,17 @@ export const ENGINES: EngineDef[] = [
     defaultModel: "local",
     sessionMcp: false,
     minMemory: "4g", // gateway + worker threads + ACP bridge; 2g gets OOM-killed on the first turn
+    gaveUp: openclawGaveUp,
     openTimeoutMs: 180_000, // starts its gateway first: 48 s on an idle 2 CPU server, more when other agents start too
     launch(ctx) {
       const oc = join(ctx.home, ".openclaw");
       const p = ctx.provider;
       const model = ctx.model || p?.models[0] || "";
       const cfg: any = {
-        agents: { defaults: { workspace: workFor(ctx), model: { primary: p?.kind === "anthropic" ? `anthropic/${model}` : `circlechat/${model}` } } },
+        // no starter files: they ask for a name, a diary and commits nobody asked for
+        agents: { defaults: { workspace: workFor(ctx), skipBootstrap: true, model: { primary: p?.kind === "anthropic" ? `anthropic/${model}` : `circlechat/${model}` } } },
+        // OpenClaw's own ways to write to people end nowhere here: an answer sent with them was lost. Its timers stop when the agent sleeps.
+        tools: { deny: ["group:messaging", "group:automation", "group:nodes", "ask_user", "sessions_send", "conversations_send", "conversations_turn"] },
         skills: { allowBundled: [] }, // reviewed skills only: nothing from ClawHub unless added
       };
       if (p && p.kind !== "anthropic") {

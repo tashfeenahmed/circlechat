@@ -16,6 +16,7 @@ import {
   constants as FS,
 } from "node:fs";
 import { basename, extname, join, resolve, sep } from "node:path";
+import { readZip } from "./zip.ts";
 
 export const DEFAULT_MAX_UPLOAD_MB = 25;
 export const MAX_FILES_PER_MESSAGE = 10;
@@ -26,6 +27,15 @@ export const MAX_AVATAR_BYTES = 2 * 1024 * 1024;
 
 /** Only these four image types may ever be served inline (sniffed from magic bytes). */
 export const INLINE_IMAGE_MIMES = new Set(["image/png", "image/jpeg", "image/gif", "image/webp"]);
+/**
+ * A web page that somebody made may run its own code when a person looks at it in the chat, but on its own:
+ * no cookies or data of the workspace (an origin of its own), and nothing from or to the internet.
+ */
+export const HTML_VIEW_CSP =
+  "sandbox allow-scripts allow-forms allow-modals; default-src 'none'; script-src 'unsafe-inline' data: blob:; style-src 'unsafe-inline'; img-src data: blob:; font-src data:; media-src data: blob:; connect-src 'none'; form-action 'none'; base-uri 'none'; frame-ancestors 'self'";
+export const MAX_HTML_VIEW_BYTES = 10 * 1024 * 1024;
+export const isHtmlName = (name: string) => /\.html?$/i.test(name);
+
 export const AVATAR_MIMES = new Set(["image/png", "image/jpeg", "image/webp"]);
 
 export type FileKind = "image" | "document" | "other";
@@ -550,6 +560,35 @@ export function saveFromAgentHome(
       closeSync(srcFd);
     } catch {}
   }
+}
+
+/**
+ * How many formulas in an Excel file have no saved result. Excel works them out when it opens the file,
+ * but phones, mail and file previews show such cells empty or as 0. Libraries like openpyxl never save
+ * results, and xlsxwriter saves 0 for each unless told otherwise.
+ */
+export function formulasWithoutResult(xlsx: Buffer): number {
+  let sheets: string[];
+  try {
+    sheets = readZip(xlsx, 5000)
+      .filter((e) => !e.link && /^xl\/worksheets\/[^/]+\.xml$/.test(e.path))
+      .map((e) => e.read(50 * 1024 * 1024).toString("utf8"));
+  } catch {
+    return 0; // not a file we can read: leave it as it is
+  }
+  let all = 0;
+  let empty = 0;
+  let zero = 0;
+  for (const xml of sheets) {
+    for (const [, attrs, cell] of xml.matchAll(/<c\b((?:[^>"]|"[^"]*")*?)(?<!\/)>([\s\S]*?)<\/c>/g)) {
+      if (!/<f[\s>/]/.test(cell) || /\bt="(str|e|b)"/.test(attrs)) continue;
+      all++;
+      const value = /<v[^>]*>([^<]*)<\/v>/.exec(cell)?.[1].trim() ?? "";
+      if (!value) empty++;
+      else if (Number(value) === 0) zero++;
+    }
+  }
+  return zero === all ? all : empty;
 }
 
 /** Walk path segments from a trusted base dir, refusing any symlink along the way. Returns null on ENOENT. */
