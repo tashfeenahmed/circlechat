@@ -182,10 +182,15 @@ export function rowToDelivery(r: any): Delivery {
 }
 
 /** Called whenever a delivery is queued, so the runtime can wake the agent. */
+/** An agent with this readiness or more would not answer: it could not start, or its budget is spent. */
+export const CANT_ANSWER = 10;
+
 export type DeliveryListener = (d: Delivery) => void;
 
 export class Services {
   private deliveryListeners: DeliveryListener[] = [];
+  /** How ready an agent is to answer, set by the runtime: lower is better, CANT_ANSWER and up can't. */
+  readiness: (a: Agent) => number = () => 0;
   db: DB;
   bus: Bus;
   constructor(db: DB, bus: Bus) {
@@ -966,7 +971,7 @@ export class Services {
   /**
    * Post a message and route it. Rules (no idle chatter, ever):
    *  - in a DM with an agent, every human message goes to that agent
-   *  - in a group, only @mentioned agents get it
+   *  - in a group, @mentioned agents get it; without a mention one agent does (see oneAgentFor)
    *  - an agent @mentioning another agent is a hand-off: hop + 1, capped at MAX_HOPS per goal
    */
   post(input: {
@@ -1011,13 +1016,10 @@ export class Services {
       const a = agentsHere.find((x) => x.id === replyTo.authorId);
       if (a) targets.add(a.id);
     }
-    // A group with several agents and no @: the agent that spoke last carries on the conversation.
+    // A group with several agents and no @: one agent answers.
     // A message that @mentions only people (or anyone who isn't an agent here) is for them, not an agent.
     if (!targets.size && !named.length && chat.kind === "group" && input.authorType === "user" && agentsHere.length > 1) {
-      const last = this.db
-        .prepare("SELECT author_id FROM messages WHERE chat_id = ? AND author_type = 'agent' AND kind = 'text' AND id != ? ORDER BY ts DESC LIMIT 1")
-        .get(input.chatId, msg.id) as any;
-      const a = last && agentsHere.find((x) => x.id === last.author_id);
+      const a = this.oneAgentFor(msg, agentsHere);
       if (a) targets.add(a.id);
     }
     const hop = input.authorType === "agent" ? (input.hop ?? 0) + 1 : 0;
@@ -1035,6 +1037,47 @@ export class Services {
         sourceMessageId: msg.id,
       });
     return msg;
+  }
+
+  /**
+   * Who answers a group message that names nobody: the agent that spoke last carries on, unless it
+   * can't answer now. Then, or when no agent has spoken yet, the readiest one.
+   */
+  private oneAgentFor(msg: Message, agentsHere: Agent[]): Agent | undefined {
+    const last = this.db
+      .prepare("SELECT author_id FROM messages WHERE chat_id = ? AND author_type = 'agent' AND kind = 'text' AND id != ? ORDER BY ts DESC LIMIT 1")
+      .get(msg.chatId, msg.id) as { author_id: string } | undefined;
+    const speaker = last && agentsHere.find((x) => x.id === last.author_id);
+    if (speaker && this.readiness(speaker) < CANT_ANSWER) return speaker;
+    // people who talk in a mirrored Slack or Telegram chat don't start an agent until one was called there
+    if (!last && msg.authorId.includes(":")) return undefined;
+    return this.readiest(agentsHere) ?? speaker ?? agentsHere[0];
+  }
+  private readiest(agents: Agent[], below = CANT_ANSWER): Agent | undefined {
+    return agents
+      .map((a) => ({ a, n: this.readiness(a) }))
+      .filter((x) => x.n < below)
+      .sort((x, y) => x.n - y.n)[0]?.a;
+  }
+
+  /**
+   * The agent could not start, so nothing ran: give a message that named nobody to another agent in
+   * the chat. The delivery itself moves, so only one agent can ever answer it.
+   */
+  handOver(d: Delivery, below = CANT_ANSWER): Agent | undefined {
+    const src = d.sourceMessageId ? this.message(d.sourceMessageId) : undefined;
+    if (d.fromType !== "user" || !src || this.chat(d.chatId)?.kind !== "group") return undefined;
+    if (mentions(src.body).length || src.meta?.replyTo?.authorType === "agent") return undefined;
+    const to = this.readiest(this.chatAgents(d.chatId).filter((a) => a.id !== d.agentId), below);
+    if (!to) return undefined;
+    const r = this.db.prepare("UPDATE deliveries SET agent_id = ?, error = '', updated_at = ? WHERE id = ? AND agent_id = ? AND state = 'queued'").run(to.id, now(), d.id, d.agentId);
+    return Number(r.changes) === 1 ? to : undefined;
+  }
+  /** Tell the listeners about a delivery that waits in the queue. */
+  announce(did: string): void {
+    const delivery = this.delivery(did)!;
+    this.bus.emitEvent({ type: "delivery", delivery });
+    for (const fn of this.deliveryListeners) fn(delivery);
   }
 
   deliver(d: {
@@ -1071,10 +1114,8 @@ export class Services {
       if (String((e as Error).message).includes("UNIQUE")) return null; // idempotent re-delivery
       throw e;
     }
-    const delivery = this.delivery(did)!;
-    this.bus.emitEvent({ type: "delivery", delivery });
-    for (const fn of this.deliveryListeners) fn(delivery);
-    return delivery;
+    this.announce(did);
+    return this.delivery(did)!;
   }
   delivery(did: string): Delivery | undefined {
     const r = this.db.prepare("SELECT * FROM deliveries WHERE id = ?").get(did);

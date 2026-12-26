@@ -12,7 +12,7 @@ import { now, getSetting, json } from "../db.ts";
 import { AcpConnection, DEFAULT_SESSION_OPEN_TIMEOUT_MS, type PermissionRequest, type PermissionOutcome } from "./acp.ts";
 import { engineById, agentDirs, copyFileInHome, sandboxMemory, type EngineContext, type LaunchSpec, type ModelProvider } from "./engines.ts";
 import type { Services, Agent, Delivery } from "../services.ts";
-import { MENTION_ALL, mentions } from "../services.ts";
+import { CANT_ANSWER, MENTION_ALL, mentions } from "../services.ts";
 import { cleanFileName, fileDiskPath, formatBytes, MAX_DELIVERY_COPY_BYTES } from "../files.ts";
 import { formatInZone, isQuietReply, zonedParts } from "../triggers.ts";
 import type { Gateway } from "../gateway.ts";
@@ -31,7 +31,7 @@ export interface RuntimeOptions {
   dataDir: string;
   idleSleepMs: number; // stop the process after this long with nothing to do (0 = never)
   turnTimeoutMs: number; // hard cap on one turn
-  sessionOpenTimeoutMs?: number; // cap on initialize / session open (default 45s)
+  sessionOpenTimeoutMs?: number; // cap on initialize / session open (default: what the engine needs, else 45s)
   /** Test seam only: override engine launch command to simulate wedged/failing engines. */
   engineLaunchOverride?: (engineId: string, ctx: EngineContext) => LaunchSpec | undefined;
   providers(): ModelProvider[];
@@ -44,6 +44,9 @@ interface SessionInfo {
   primed: boolean; // has the agent been given its briefing in this session?
   lastSeenTs: number;
 }
+
+/** Readiness below this: the agent runs and can answer without a start. See AgentRuntime.readiness. */
+const RUNNING = 2;
 
 const AUTO_KINDS = new Set(["read", "search", "think", "fetch", "switch_mode"]);
 const SANDBOX_KINDS = new Set(["edit", "execute", "move", "other"]);
@@ -72,6 +75,8 @@ export class AgentWorker {
   private containerName = "";
   private agentToken = "";
   private modelToken = "";
+  /** The last try to start it or to open a session failed. Its next good start clears this. */
+  brokenStart = false;
   private lastSearch?: { title: string; detail: string; ts: number };
   /** skills read in the turn that runs now; the reply names them */
   private turnSkills: { id: string; title: string }[] = [];
@@ -310,6 +315,7 @@ export class AgentWorker {
       if (!this.stopping && !this.rt.isShuttingDown) {
         this.log({ kind: "error", text: `could not start: ${(e as Error).message}` });
         this.dropConnection(conn, proc, (e as Error).message);
+        this.brokenStart = true;
         this.setState("crashed", (e as Error).message);
       } else {
         this.terminateProcess(proc);
@@ -322,6 +328,7 @@ export class AgentWorker {
       throw new Error("agent stopped");
     }
     this.restarts = 0;
+    this.brokenStart = false;
     this.log({
       kind: "lifecycle",
       text: `${engine.name} ready (${conn.agentInfo?.name ?? "agent"} ${conn.agentInfo?.version ?? ""}) in ${a.sandbox === "docker" ? "container " + this.containerName : "local folder"}`,
@@ -337,7 +344,7 @@ export class AgentWorker {
   }
 
   private sessionOpenTimeoutMs(): number {
-    return this.rt.opts.sessionOpenTimeoutMs ?? DEFAULT_SESSION_OPEN_TIMEOUT_MS;
+    return this.rt.opts.sessionOpenTimeoutMs ?? engineById(this.agent().engine)?.openTimeoutMs ?? DEFAULT_SESSION_OPEN_TIMEOUT_MS;
   }
 
   private onClosed(conn: AcpConnection, err: Error): void {
@@ -587,6 +594,7 @@ export class AgentWorker {
         this.log({ kind: "error", text: `could not open session: ${msg}` }, chatId);
         // Kill and clear the wedged process/container so the retry or next delivery starts fresh.
         this.dropConnection(conn, proc, msg);
+        this.brokenStart = true;
         this.setState("crashed", msg);
       }
       throw e;
@@ -596,8 +604,9 @@ export class AgentWorker {
   /**
    * Ensure the engine is running and a session is open for this delivery, with one
    * automatic retry on a fresh process when starting or opening the session fails.
+   * No turn has begun here, so a message to a whole group may still go to another agent ("moved").
    */
-  private async prepareSession(d: Delivery, a: Agent): Promise<{ conn: AcpConnection; session: SessionInfo } | null> {
+  private async prepareSession(d: Delivery, a: Agent): Promise<{ conn: AcpConnection; session: SessionInfo } | "moved" | null> {
     const attempt = async (): Promise<{ conn: AcpConnection; session: SessionInfo }> => {
       if (this.stopping || this.rt.isShuttingDown) throw new Error("agent stopped");
       if (this.opening.has(d.chatId)) {
@@ -618,6 +627,8 @@ export class AgentWorker {
       if (this.stopping || this.rt.isShuttingDown) return null;
       const firstMsg = (firstErr as Error).message;
       if (this.conn) this.dropConnection(this.conn, this.proc, firstMsg);
+      // an agent that is running answers sooner than a second start
+      if (this.handOver(a, d.chatId, RUNNING)) return "moved";
       this.svc.insertMessage({
         chatId: d.chatId,
         authorType: "system",
@@ -635,18 +646,53 @@ export class AgentWorker {
         clearTimeout(this.restartTimer);
         this.restartTimer = undefined;
         this.setState("crashed", secondMsg);
-        // Leave the delivery queued (the turn never ran) so it retries once the engine is healthy again.
-        this.svc.setDeliveryState(d.id, "queued", secondMsg);
+        this.tellCouldNotStart(a, d, secondMsg);
+        return null;
+      }
+    }
+  }
+
+  /** Give what waits in this chat to another agent, where the message named nobody. True when something moved. */
+  private handOver(a: Agent, chatId: string, below = CANT_ANSWER): boolean {
+    const moved: string[] = [];
+    let to: Agent | undefined;
+    for (const q of this.svc.queued(a.id)) {
+      const other = q.chatId === chatId ? this.svc.handOver(q, below) : undefined;
+      if (!other) continue;
+      moved.push(q.id);
+      to ??= other;
+    }
+    if (!to) return false;
+    this.svc.insertMessage({
+      chatId,
+      authorType: "system",
+      authorId: "",
+      kind: "system",
+      body: `${a.name} could not start, so ${to.name} answers instead.`,
+      meta: { agentId: a.id, reason: "start_handover" },
+    });
+    for (const id of moved) this.svc.announce(id);
+    return true;
+  }
+
+  /** Both starts failed. Every chat that waits for this agent gets an answer from another one, or one clear line. */
+  private tellCouldNotStart(a: Agent, d: Delivery, why: string): void {
+    const waiting = this.svc.queued(a.id);
+    for (const chatId of new Set(waiting.map((q) => q.chatId))) {
+      this.handOver(a, chatId);
+      const left = this.svc.queued(a.id).filter((q) => q.chatId === chatId);
+      const news = left.some((q) => q.id === d.id || !q.error); // the others were told before
+      // They stay queued (no turn ran), so they are answered once the engine is healthy again.
+      for (const q of left) this.svc.setDeliveryState(q.id, "queued", why);
+      if (news)
         this.svc.insertMessage({
-          chatId: d.chatId,
+          chatId,
           authorType: "system",
           authorId: "",
           kind: "error",
-          body: `${a.name} is not answering. An admin can restart it in Agents.`,
+          body: `${a.name} could not start, so there is no answer yet. The message is kept. Write again in a minute, or ask an admin to restart ${a.name} in Agents.`,
           meta: { agentId: a.id, reason: "start_failed" },
         });
-        return null;
-      }
     }
   }
 
@@ -706,6 +752,7 @@ export class AgentWorker {
     }
     const prepared = await this.prepareSession(d, a);
     if (!prepared) return "unhealthy";
+    if (prepared === "moved") return "done";
     const { conn, session } = prepared;
     if (this.stopping || this.rt.isShuttingDown) return "done";
     this.svc.setDeliveryState(d.id, "injected");
@@ -1133,6 +1180,7 @@ export class AgentRuntime {
     this.bus = bus;
 
     this.opts = opts;
+    svc.readiness = (a) => this.readiness(a);
     svc.onDelivery((d) => {
       if (this.shuttingDown) return;
       void this.worker(d.agentId)
@@ -1180,6 +1228,18 @@ export class AgentRuntime {
       this.workers.set(agentId, w);
     }
     return w;
+  }
+  /** How soon an agent can answer, lower is sooner: running, asleep, never started, waiting for a person, broken. */
+  private readiness(a: Agent): number {
+    const w = this.workers.get(a.id);
+    if (w?.brokenStart || this.svc.overBudget(a.id)) return CANT_ANSWER;
+    const state = w?.status.state;
+    if (state === "idle") return 0;
+    if (state === "working") return 1;
+    if (state === "waiting_approval") return 4;
+    if (state === "crashed") return 5;
+    if (this.db.prepare("SELECT 1 FROM agent_sessions WHERE agent_id = ? LIMIT 1").get(a.id)) return RUNNING;
+    return engineById(a.engine)?.openTimeoutMs ? 3.5 : 3;
   }
   statusOf(agentId: string): AgentStatus {
     return this.workers.get(agentId)?.status ?? { state: "sleeping", detail: "", since: 0, heartbeat: 0 };

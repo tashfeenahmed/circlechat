@@ -78,6 +78,8 @@ process.stdin.on("data", (chunk) => {
 });
 `;
 
+const COULD_NOT_START = "Pip could not start, so there is no answer yet. The message is kept. Write again in a minute, or ask an admin to restart Pip in Agents.";
+
 function isPidAlive(pid: number): boolean {
   try {
     process.kill(pid, 0);
@@ -218,7 +220,7 @@ test("process dying during initialize does not wedge worker, retries cleanly, an
     await waitFor(
       async () => {
         const msgs = (await c.get(`/api/chats/${chat.id}/messages`)).json.messages as any[];
-        return msgs.some((m) => m.body === "Pip is not answering. An admin can restart it in Agents.");
+        return msgs.some((m) => m.body === COULD_NOT_START);
       },
       "final failure notice in chat",
       10_000,
@@ -226,7 +228,7 @@ test("process dying during initialize does not wedge worker, retries cleanly, an
 
     const msgsAfterFail = (await c.get(`/api/chats/${chat.id}/messages`)).json.messages as any[];
     assert.ok(msgsAfterFail.some((m) => m.kind === "system" && m.body === "Pip could not start. Trying again."));
-    assert.ok(msgsAfterFail.some((m) => m.kind === "error" && m.body === "Pip is not answering. An admin can restart it in Agents."));
+    assert.ok(msgsAfterFail.some((m) => m.kind === "error" && m.body === COULD_NOT_START));
 
     // Delivery stays queued (never ran) and does not spin
     const queued = h.app.svc.queued(pip.id);
@@ -266,7 +268,7 @@ test("repeated session/new hangs post both notices, kill both wedged processes, 
     await waitFor(
       async () => {
         const msgs = (await c.get(`/api/chats/${chat.id}/messages`)).json.messages as any[];
-        return msgs.some((m) => m.body === "Pip is not answering. An admin can restart it in Agents.");
+        return msgs.some((m) => m.body === COULD_NOT_START);
       },
       "final failure notice after two hangs",
       10_000,

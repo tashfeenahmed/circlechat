@@ -55,6 +55,8 @@ export interface EngineDef {
   modelProxy?: boolean;
   /** Smallest container memory the engine runs in, e.g. "4g". The sandbox_memory setting can raise it, not lower it. */
   minMemory?: string;
+  /** How long a start may take before it counts as failed. Default: DEFAULT_SESSION_OPEN_TIMEOUT_MS (45 s). */
+  openTimeoutMs?: number;
   /** Write any engine config into the agent home, then say how to start it. */
   launch(ctx: EngineContext): LaunchSpec;
 }
@@ -193,6 +195,7 @@ export const ENGINES: EngineDef[] = [
     defaultModel: "local",
     sessionMcp: false,
     minMemory: "4g", // gateway + worker threads + ACP bridge; 2g gets OOM-killed on the first turn
+    openTimeoutMs: 180_000, // starts its gateway first: 48 s on an idle 2 CPU server, more when other agents start too
     launch(ctx) {
       const oc = join(ctx.home, ".openclaw");
       const p = ctx.provider;

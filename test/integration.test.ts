@@ -478,10 +478,11 @@ test("a group with one agent answers without an @mention; with two, @all asks bo
   const duo = (await c.post("/api/chats", { name: "Duo", agents: [pip.id, wren.id] })).json.chat;
   const replies = async (cid: string, since: number) =>
     (await c.get(`/api/chats/${cid}/messages`)).json.messages.filter((x: any) => x.ts > since && x.authorType === "agent");
-  // nobody has spoken yet and nobody is named: nobody wakes
+  // nobody has spoken yet and nobody is named: one agent answers, not both
   const m2 = (await c.post(`/api/chats/${duo.id}/messages`, { body: "nobody named here" })).json.message;
-  await new Promise((res) => setTimeout(res, 800));
-  assert.equal((await replies(duo.id, m2.ts)).length, 0, "two agents and no mention: nobody wakes");
+  await waitFor(async () => (await replies(duo.id, m2.ts)).length, "one answer");
+  await new Promise((res) => setTimeout(res, 500));
+  assert.equal((await replies(duo.id, m2.ts)).length, 1, "two agents and no mention: one answers");
   // @all: both answer
   const m3 = (await c.post(`/api/chats/${duo.id}/messages`, { body: "@all say hi" })).json.message;
   await agentReply(c, duo.id, pip.id, m3.ts);
