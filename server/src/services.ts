@@ -322,6 +322,26 @@ export class Services {
   agentChatIds(agentId: string): string[] {
     return (this.db.prepare("SELECT chat_id FROM chat_members WHERE member_type = 'agent' AND member_id = ?").all(agentId) as { chat_id: string }[]).map((r) => r.chat_id);
   }
+  /**
+   * The chats an agent may use for an answer in `chatId`: every person who reads the answer can also
+   * read that other chat. So a private chat never comes up in a group, and in a chat where you are the
+   * only person, the agent still knows what you told it elsewhere.
+   */
+  agentChatsOpenIn(agentId: string, chatId: string): string[] {
+    const mine = this.agentChatIds(agentId);
+    if (!chatId || !mine.includes(chatId)) return [];
+    const guests = this.db // Slack, Teams and Telegram: people outside the workspace read along
+      .prepare("SELECT 1 FROM bridges WHERE chat_id = ? AND enabled = 1 UNION ALL SELECT 1 FROM messages WHERE chat_id = ? AND author_type = 'user' AND (author_id LIKE 'slack:%' OR author_id LIKE 'teams:%') LIMIT 1")
+      .get(chatId, chatId);
+    if (guests) return [chatId];
+    const readers = (
+      this.chat(chatId)?.kind === "agents"
+        ? this.db.prepare("SELECT id FROM users WHERE left_at IS NULL").all() // everybody can read these
+        : this.db.prepare("SELECT m.member_id AS id FROM chat_members m JOIN users u ON u.id = m.member_id WHERE m.chat_id = ? AND m.member_type = 'user' AND u.left_at IS NULL").all(chatId)
+    ) as { id: string }[];
+    if (!readers.length) return [chatId];
+    return mine.filter((id) => id === chatId || this.chat(id)?.kind === "agents" || readers.every((r) => this.isMember(id, "user", r.id)));
+  }
   /** The chats a user can see. Agent-only chats are readable by everyone in the workspace (transparency). */
   chatsForUser(uid: string): any[] {
     const rows = this.db
