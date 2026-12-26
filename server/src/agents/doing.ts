@@ -34,3 +34,34 @@ export function webDoing(tool: string, args: any): Doing | null {
   }
   return null;
 }
+
+const PLAIN: [RegExp, string][] = [
+  [/^(terminal|bash|shell|execute|exec|process|write|edit|patch|apply_patch|multiedit|read|ls|glob|grep|(read|write|edit|search|list|find)_files?|execute_code|notebook\w*)$/, "Working on files"],
+  [/^(browser|vision_|screenshot|computer)/, "Looking at the page"],
+  [/^(web_?fetch|web_read|fetch|web_extract)$/, "Reading a web page"],
+  [/^web_?search$/, "Searching the web"],
+  [/^schedule_(create|update|delete)$/, "Setting a reminder"],
+  [/^schedule_|^event_/, "Looking at its schedule"],
+  [/^page_create$/, "Making a page"],
+  [/^page_(update|append|replace_section)$/, "Changing a page"],
+  [/^page_/, "Looking at the pages"],
+  [/^(chat_search|chat_history|session_search)$/, "Looking through the chat"],
+  [/^chat_attach$/, "Attaching a file"],
+  [/^(recall|memory)$/, "Looking in its memory"],
+  [/^remember$/, "Making a note"],
+  [/^email_(send|reply)$/, "Writing an email"],
+  [/^email_/, "Reading email"],
+  [/^(propose_plan|todo\w*|update_plan)$/, "Making a plan"],
+  [/^task_/, "Updating the tasks"],
+  [/^skills?_/, "Looking at a skill"],
+  [/^(app_|agent_|event_types)/, "Looking at the apps"],
+  [/^github_/, "Working in GitHub"],
+  [/^(handoff|list_agents|delegate_task|task)$/, "Asking another agent"],
+  [/^(image_generate|generate_image)$/, "Making a picture"],
+];
+const PLAIN_KIND: Record<string, string> = { read: "Working on files", edit: "Working on files", delete: "Working on files", move: "Working on files", execute: "Working on files", search: "Looking for something", fetch: "Reading a web page" };
+
+/** The live status in words for everybody. The full technical text is in the activity log. */
+export function plainDoing(tool: string, kind = ""): string {
+  return PLAIN.find(([re]) => re.test(tool))?.[1] ?? (/^tool_(search|describe|call)$/.test(tool) ? "Working" : (PLAIN_KIND[kind] ?? "Working"));
+}

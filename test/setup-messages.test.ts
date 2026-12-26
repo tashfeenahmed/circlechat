@@ -63,6 +63,7 @@ test("setup messages: ten in a row are ten bubbles and one agent turn, answered 
     const msgs = (await c.get(`/api/chats/${dm.id}/messages`)).json.messages as any[];
     assert.match(msgs.find((m) => m.meta?.onboarding).body, /^Hi Sam! I'm Pip, your first agent\. I'm starting on your messages now\.$/);
     assert.deepEqual(msgs.filter((m) => m.authorType === "user").map((m) => m.body), ten.map((m) => m.text), "in order, and no automatic week plan");
+    assert.equal((await c.get(`/api/chats/${dm.id}`)).json.hasSentMessage, true, "they wrote it themselves, so no starter tasks under it");
     const pip = (await c.get("/api/agents")).json.agents[0];
     assert.match((await agentReply(c, dm.id, pip.id, msgs.find((m) => m.body === "Point 10").ts - 1)).body, /^pip got: These 10 messages/);
 

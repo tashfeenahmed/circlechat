@@ -3,29 +3,58 @@
 # ACP bridge on our stdio. Gateway logs never touch stdout (stdout is ACP).
 # If either process dies, stop both and exit non-zero, so CircleChat sees a crash
 # and restarts the agent instead of keeping a bridge with no gateway behind it.
+# CircleChat sends this file along when it starts a container (server/src/agents/engines.ts),
+# so a change here also reaches images that were built earlier.
 set -eu
 mkdir -p "$OPENCLAW_STATE_DIR"
 TOKEN="${OPENCLAW_GATEWAY_TOKEN:-$(head -c 24 /dev/urandom | od -An -tx1 | tr -d ' \n')}"
-openclaw gateway run --port 18789 --bind loopback --auth token --token "$TOKEN" --allow-unconfigured \
-  >"$OPENCLAW_STATE_DIR/gateway.log" 2>&1 &
-GW=$!
-i=0
-until node -e "require('net').connect(18789,'127.0.0.1').on('connect',()=>process.exit(0)).on('error',()=>process.exit(1))" 2>/dev/null; do
-  i=$((i+1))
-  if [ "$i" -gt 120 ] || ! kill -0 "$GW" 2>/dev/null; then
-    echo "openclaw gateway did not start" >&2; tail -20 "$OPENCLAW_STATE_DIR/gateway.log" >&2; exit 1
+PORT="${OPENCLAW_GATEWAY_PORT:-18789}"
+LOG="$OPENCLAW_STATE_DIR/gateway.log"
+
+# A container that was removed leaves its ownership marks behind. OpenClaw can't look into another
+# container, so it takes them for a running gateway until they are 90 s old and refuses to start.
+# CircleChat has checked that no other container of this agent runs. So only make the marks old:
+# OpenClaw then takes over with its own rules, and no lock or data is removed here.
+if [ "${CC_ONLY_CONTAINER:-}" = 1 ]; then
+  node --no-warnings -e '
+    const fs = require("fs"), { join } = require("path"), dir = process.env.OPENCLAW_STATE_DIR, old = new Date(Date.now() - 600000);
+    for (const d of fs.existsSync(join(dir, "tmp")) ? fs.readdirSync(join(dir, "tmp")) : [])
+      if (d.startsWith("openclaw-")) for (const f of fs.readdirSync(join(dir, "tmp", d))) if (f.endsWith(".lock")) fs.utimesSync(join(dir, "tmp", d, f), old, old);
+    const file = join(dir, "state", "openclaw.sqlite");
+    if (fs.existsSync(file)) {
+      const db = new (require("node:sqlite").DatabaseSync)(file);
+      db.exec("PRAGMA busy_timeout = 3000");
+      db.prepare("UPDATE state_leases SET heartbeat_at = ? WHERE scope = ? AND heartbeat_at > ?").run(+old, "gateway-owner", +old);
+      db.close();
+    }' >&2 || true
+fi
+
+GIVE_UP=$(( $(date +%s) + 165 )) # CircleChat waits 180 s
+start_gateway() {
+  openclaw gateway run --port "$PORT" --bind loopback --auth token --token "$TOKEN" --allow-unconfigured >"$LOG" 2>&1 &
+  GW=$!
+}
+start_gateway
+# /startupz: the port opens before the agent can take work, and a prompt in between is refused
+until node -e "fetch('http://127.0.0.1:$PORT/startupz').then((r)=>process.exit(r.status===503?1:0),()=>process.exit(1))" 2>/dev/null; do
+  STOPPED=0; kill -0 "$GW" 2>/dev/null || STOPPED=1
+  if [ "$(date +%s)" -lt "$GIVE_UP" ] && [ "$STOPPED" = 1 ] && grep -q "owner heartbeat is fresh" "$LOG"; then
+    echo "openclaw still sees its last gateway as running; trying again in 5 s" >&2
+    sleep 5; start_gateway
+  elif [ "$(date +%s)" -ge "$GIVE_UP" ] || [ "$STOPPED" = 1 ]; then
+    echo "openclaw gateway did not start" >&2; tail -20 "$LOG" >&2; kill "$GW" 2>/dev/null || true; exit 1
   fi
   sleep 0.5
 done
 # Background jobs get /dev/null as stdin unless redirected explicitly, so pass ours through fd 3.
 exec 3<&0
-openclaw acp --url ws://127.0.0.1:18789 --token "$TOKEN" <&3 &
+openclaw acp --url "ws://127.0.0.1:$PORT" --token "$TOKEN" <&3 &
 ACP=$!
 exec 3<&-
 trap 'kill "$GW" "$ACP" 2>/dev/null; exit 143' TERM INT
 while kill -0 "$GW" 2>/dev/null && kill -0 "$ACP" 2>/dev/null; do sleep 1; done
 if kill -0 "$ACP" 2>/dev/null; then
-  echo "openclaw gateway stopped; last log lines:" >&2; tail -5 "$OPENCLAW_STATE_DIR/gateway.log" >&2
+  echo "openclaw gateway stopped; last log lines:" >&2; tail -5 "$LOG" >&2
   kill "$ACP" 2>/dev/null
   exit 1
 fi

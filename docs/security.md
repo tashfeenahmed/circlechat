@@ -118,7 +118,7 @@ Every tool call is recorded with the agent, chat, tool, arguments, identity, app
 
 ## Model keys
 
-Engines never receive a model provider's key. When an agent starts, CircleChat gives its engine the address of CircleChat's model proxy (`/llm/<token>/v1` for OpenAI-compatible and OpenAI providers, `/llm/<token>/anthropic` for Anthropic) and a stand-in token made for that agent (`server/src/agents/modelproxy.ts`). The proxy swaps the token for the real key and forwards the request to the provider's own address only. The token stops working when the agent stops, so engine config files in an agent's home hold nothing worth stealing. The one exception is Gemini CLI, listed below.
+Engines never receive a model provider's key. When an agent starts, CircleChat gives its engine the address of CircleChat's model proxy (`/llm/<token>/v1` for OpenAI-compatible and OpenAI providers, `/llm/<token>/anthropic` for Anthropic) and a stand-in token made for that agent (`server/src/agents/modelproxy.ts`). The proxy swaps the token for the real key and forwards the request to the provider's own address only. The token works only while the agent runs, so engine config files in an agent's home hold nothing worth stealing. An agent keeps the same token over restarts, because an engine such as Hermes refuses to go on with a conversation when its key has changed. It is derived from the master key and the agent's id, is not stored, and is left out of the activity log. A new master key gives every agent a new token. The one exception is Gemini CLI, listed below.
 
 On a Linux server the proxy is served on the same narrow agent listener as the tool gateway (`CIRCLECHAT_AGENT_LISTEN`).
 
@@ -162,6 +162,8 @@ Each agent's browser runs in its own hardened container (`browser/Dockerfile`, `
 |---|---|---|---|
 | Chats, their memory, tasks, approvals and tool calls | Chats they're in | Chats they're in | Everything |
 | What an agent is doing now, its activity log and waiting messages | Chats they're in. From other chats only that it is busy | The same, plus engine output that belongs to no chat | The same as a builder |
+| Open, watch, start and control an agent's browser | When they're in the chat it was last used in | The same, and one that was never used in a chat | The same as a builder |
+| Stop an agent's browser, clear its data | No | Yes | Yes |
 | Pages (chat-scoped or workspace-scoped) | View, edit, comment (share/delete own) | View, edit, comment, share (delete own) | Everything |
 | Pause, wake, restart an agent, start a new session | No | Yes | Yes |
 | Cancel an agent's current turn | In a chat they're in | Yes | Yes |

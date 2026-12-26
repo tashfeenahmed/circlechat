@@ -2534,7 +2534,7 @@ test("Agent browser: settings, website logins with 2FA, live Browser tab, take c
   await page.type("#lgn-user", "ops@lumen.test");
   await page.type("#lgn-pass", "secret-stripe-pw");
   await page.type("#lgn-totp", "JBSWY3DPEHPK3PXP");
-  const [pipChip] = await page.$$("xpath/.//div[contains(@class,'modal')]//span[contains(@class,'chip') and contains(., 'Pip')]");
+  const [pipChip] = await page.$$("xpath/.//div[contains(@class,'modal')]//button[contains(@class,'chip') and contains(., 'Pip')]");
   assert.ok(pipChip, "Pip chip in login modal");
   await pipChip.click();
   const [submitLogin] = await page.$$("xpath/.//div[contains(@class,'modal')]//button[contains(., 'Add login')]");
@@ -4004,7 +4004,7 @@ test("hosted notices: slim admin top bar, Hosting settings notices, resize disab
       }).then(() => {
         res
           .writeHead(planStatus, { "content-type": "application/json" })
-          .end(JSON.stringify(planStatus === 409 ? { error: "already resizing" } : { ok: true }));
+          .end(JSON.stringify(planStatus === 409 ? { error: "A move to a bigger server is already running." } : { ok: true }));
       });
       return;
     }
@@ -4073,23 +4073,29 @@ test("hosted notices: slim admin top bar, Hosting settings notices, resize disab
     });
     assert.equal(upDisabledResize, true, "Upgrade disabled while resize_running is true");
 
-    // 5. Clicking Upgrade disables button immediately until answer, ignores double click, and shows 409 message
+    // 5. Upgrade asks first. Only the confirm starts it, once, also on a double click. A 409 shows its message
     hostedState = { ...hostedState, resize_running: false };
     planCalls = 0;
     planStatus = 409;
     await p.goto(`${hh.url}/settings/hosting`, { waitUntil: "networkidle0" });
     await waitText(p, /Move to Hosted Plus/, "ready to upgrade");
-    await p.evaluate(() => {
-      const b = [...document.querySelectorAll("button")].find((x) => x.textContent?.trim() === "Upgrade") as HTMLButtonElement;
-      b.click();
-      b.click();
-    });
+    const clickTwice = (label: string) =>
+      p.evaluate((label) => {
+        const b = [...document.querySelectorAll("button")].find((x) => x.textContent?.trim() === label) as HTMLButtonElement;
+        b.click();
+        b.click();
+      }, label);
+    await clickTwice("Upgrade");
+    await waitText(p, /Upgrade to Hosted Plus\?[\s\S]*€79 a month[\s\S]*offline for about 1 to 2 minutes/, "the question with the price");
+    await new Promise((r) => setTimeout(r, 300));
+    assert.equal(planCalls, 0, "nothing starts before the confirm");
+    await clickTwice("Upgrade to Hosted Plus");
     await waitFor(() => !!releasePlan, "plan request in flight");
     const disabledWhileInFlight = await p.evaluate(() => {
-      const b = [...document.querySelectorAll("button")].find((x) => x.textContent?.trim() === "Upgrade") as HTMLButtonElement;
+      const b = [...document.querySelectorAll("button")].find((x) => x.textContent?.trim() === "Upgrade to Hosted Plus") as HTMLButtonElement;
       return b.disabled;
     });
-    assert.equal(disabledWhileInFlight, true, "Upgrade button disabled from first click until answer");
+    assert.equal(disabledWhileInFlight, true, "confirm button disabled until the answer");
     assert.equal(planCalls, 1, "second click ignored while in flight");
     releasePlan!();
     await waitText(p, /A move to a bigger server is already running\./, "409 message shown");

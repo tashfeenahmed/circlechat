@@ -7,6 +7,8 @@
 //   !crash                  exit with code 1 mid-turn
 //   !usage <cents>          report a usage_update with that cost
 //   !say <text>             reply with exactly <text>
+//   !note <text>            say <text> at once, before the next directive
+//   !work <title>           report a tool call of the engine itself, with that title
 //   !silent                 end the turn without a reply
 // Anything else: "<name> got: <message>".
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
@@ -88,7 +90,12 @@ async function onPrompt(id: number, params: any) {
     if (line.startsWith("!crash")) process.exit(1);
     if (line.startsWith("!silent")) silent = true;
     else if (line.startsWith("!say ")) out.push(line.slice(5));
-    else if (line.startsWith("!slow")) {
+    else if (line.startsWith("!note ")) say(sessionId, line.slice(6));
+    else if (line.startsWith("!work ")) {
+      const toolCallId = randomUUID();
+      update(sessionId, { sessionUpdate: "tool_call", toolCallId, title: line.slice(6), kind: "other", status: "in_progress" });
+      update(sessionId, { sessionUpdate: "tool_call_update", toolCallId, status: "completed" });
+    } else if (line.startsWith("!slow")) {
       const ms = Number(line.split(/\s+/)[1] || 500);
       for (let t = 0; t < ms && !s.cancelled; t += 100) {
         update(sessionId, { sessionUpdate: "plan", entries: [{ content: "thinking slowly", priority: "medium", status: "in_progress" }] });

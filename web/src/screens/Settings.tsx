@@ -3,10 +3,10 @@
 // and the integrations: apps, MCP servers, triggers and the tool log.
 import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import { ApiError, api, type AlwaysAskRule, type ApiKey, type BrowserImageStatus, type CatalogStatus, type MailSettings, type OAuthProviderConfig, type OAuthProviderId, type PushDevice } from "../api.ts";
-import { RESIZE_CONFLICT_TEXT, RESIZE_RUNNING_TEXT, parseHostingNotices, paymentFailedText } from "../hostingNotices.ts";
+import { RESIZE_RUNNING_TEXT, parseHostingNotices, paymentFailedText, upgradeWithoutPreview, type UpgradeQuestion } from "../hostingNotices.ts";
 import { useBus, useStore } from "../store.tsx";
 import { triggerInstall, usePwaInstall } from "../pwa.ts";
-import { AgentAv, COLOURS, EngIcon, Empty, GoogleMark, Icon, MicrosoftMark, Modal, Seg, Toggle, UserAv, ago, dollars, formatCallPrice, formatEur } from "../ui/ui.tsx";
+import { AgentAv, COLOURS, EngIcon, Empty, GoogleMark, Icon, MicrosoftMark, Modal, Seg, Toggle, UserAv, ago, dollars, formatCallPrice, formatEur, pressable } from "../ui/ui.tsx";
 import { OUTLOOK_MAILBOX_PERMISSIONS } from "../ui/mailProviders.ts";
 import {
   DICTATION_SHORTCUT_LABEL,
@@ -29,7 +29,7 @@ export function SettingsScreen({ section, id }: { section: string; id?: string }
   const { go, hosted, isAdmin } = useStore();
   const activeSection = section === "slack" ? "chat-apps" : section;
   const it = (k: string, icon: string, label: string, sub: string) => (
-    <div key={k} className={"row-chat" + (activeSection === k ? " on" : "")} onClick={() => go(`/settings/${k}`)}>
+    <div key={k} className={"row-chat" + (activeSection === k ? " on" : "")} aria-current={activeSection === k ? "page" : undefined} {...pressable(() => go(`/settings/${k}`))}>
       <span style={{ width: 40, height: 40, borderRadius: 12, background: "var(--bg)", display: "grid", placeItems: "center", color: "var(--ink-2)", flex: "none" }}>
         <Icon n={icon} />
       </span>
@@ -1573,7 +1573,7 @@ function Engines() {
       <div className="col" style={{ gap: 10, marginTop: 20 }}>
         {list?.map((e) => (
           <div key={e.id} className="group" style={{ padding: 16, opacity: e.installed ? 1 : 0.85 }}>
-            <div className="row" style={{ gap: 14 }}>
+            <div className="row engine-row" style={{ gap: 14 }}>
               <EngIcon id={e.id} />
               <div className="grow">
                 <b>{e.name}</b>{" "}
@@ -1640,7 +1640,7 @@ interface Provider {
 const KIND_NAMES: Record<Provider["kind"], string> = { "openai-compatible": "OpenAI compatible", anthropic: "Anthropic", openai: "OpenAI" };
 
 function Models() {
-  const { agent, isAdmin, fail, toast } = useStore();
+  const { agent, isAdmin, hosted, go, fail, toast } = useStore();
   const [providers, setProviders] = useState<Provider[]>([]);
   const [usage, setUsage] = useState<{ month: string; total: number; limitCents: number; byAgent: { agentId: string; tokens: number; costMicros: number }[] } | null>(null);
   const [editing, setEditing] = useState<Provider | "new" | null>(null);
@@ -1763,7 +1763,22 @@ function Models() {
       </div>
       <div className="sect">Who used what</div>
       <div className="group">
-        {(usage?.byAgent ?? []).length === 0 && <div className="it small muted">Nothing used yet this month.</div>}
+        {hosted && (
+          <div className="it small muted">
+            <span>
+              Agents on CircleChat models use credits.
+              {isAdmin && (
+                <>
+                  {" "}
+                  <button type="button" className="cat-price-link" onClick={() => go("/settings/credits")}>
+                    See credits used
+                  </button>
+                </>
+              )}
+            </span>
+          </div>
+        )}
+        {!hosted && (usage?.byAgent ?? []).length === 0 && <div className="it small muted">Nothing used yet this month.</div>}
         {(usage?.byAgent ?? [])
           .slice()
           .sort((a, b) => b.costMicros - a.costMicros)
@@ -1916,7 +1931,8 @@ interface HostingInfo {
   plan: string;
   planLabel: string;
   monthly: number;
-  plans: { id: string; label: string; monthly: number; maxAgents: number; vcpu: number; memoryGb: number }[];
+  billingInterval?: string;
+  plans: { id: string; label: string; monthly: number; totalCents?: number; perMonthCents?: number; maxAgents: number; vcpu: number; memoryGb: number }[];
   trialEndsAt: string | null;
   region: string;
   customDomain: string | null;
@@ -1935,6 +1951,7 @@ function Hosting() {
   const [busy, setBusy] = useState("");
   const busyRef = useRef(false);
   const [planConflict, setPlanConflict] = useState("");
+  const [upgrade, setUpgrade] = useState<(UpgradeQuestion & { plan: HostingInfo["plans"][number] }) | null>(null);
   const [domain, setDomain] = useState("");
   const [del, setDel] = useState(false);
   const [confirm, setConfirm] = useState("");
@@ -1953,6 +1970,18 @@ function Hosting() {
   useEffect(() => {
     load();
   }, [load]);
+  // The job ends on the server: look again until it is done. An update restarts the app, so a failed look is normal.
+  const running = h?.busy ?? null;
+  useEffect(() => {
+    if (!running) return;
+    const t = setInterval(() => {
+      api.get<HostingInfo>("/api/hosting/").then((info) => {
+        setH(info);
+        syncHostingState(info);
+      }, () => {});
+    }, 3000);
+    return () => clearInterval(t);
+  }, [running, syncHostingState]);
   const act = async (path: string, ok: string, body: unknown = {}) => {
     if (busyRef.current) return undefined;
     busyRef.current = true;
@@ -1973,24 +2002,44 @@ function Hosting() {
     const r = await act("portal", "Opening billing");
     if (r?.url) window.open(r.url, "_blank", "noopener");
   };
-  const upgradePlan = async (p: HostingInfo["plans"][number]) => {
+  const planFailed = (e: unknown) => {
+    if (!(e instanceof ApiError && e.status === 409)) return fail(e);
+    const text = e.data?.message ?? e.message;
+    setPlanConflict(text);
+    toast(text, true);
+    void load();
+  };
+  const askUpgrade = async (p: HostingInfo["plans"][number]) => {
     if (busyRef.current) return;
     busyRef.current = true;
-    setBusy("plan");
+    setBusy("preview");
     setPlanConflict("");
     try {
-      await api.post<any>("/api/hosting/plan", { plan: p.id });
-      toast(`Moving to ${p.label}`);
+      const { lines, prorationDate } = await api.get<UpgradeQuestion>(`/api/hosting/plan-preview/${p.id}`);
+      setUpgrade({ plan: p, lines, prorationDate });
+    } catch (e) {
+      // 404: a control plane without previews. 5xx: the price can't be read now.
+      if (e instanceof ApiError && e.status < 500 && e.status !== 404) planFailed(e);
+      else setUpgrade({ plan: p, ...upgradeWithoutPreview(p, h?.billingInterval === "year") });
+    } finally {
+      busyRef.current = false;
+      setBusy("");
+    }
+  };
+  const upgradePlan = async () => {
+    if (busyRef.current || !upgrade) return;
+    busyRef.current = true;
+    setBusy("plan");
+    try {
+      await api.post<any>("/api/hosting/plan", { plan: upgrade.plan.id, prorationDate: upgrade.prorationDate });
+      toast(`Moving to ${upgrade.plan.label}`);
       await load();
     } catch (e) {
-      if (e instanceof ApiError && e.status === 409) {
-        setPlanConflict(RESIZE_CONFLICT_TEXT);
-        toast(RESIZE_CONFLICT_TEXT, true);
-        void load();
-      } else {
-        fail(e);
-      }
+      // a yearly plan without a price: the answer is the address of the billing page
+      if (e instanceof ApiError && e.data?.url) window.open(e.data.url, "_blank", "noopener");
+      planFailed(e);
     } finally {
+      setUpgrade(null);
       busyRef.current = false;
       setBusy("");
     }
@@ -2069,7 +2118,7 @@ function Hosting() {
               Move to {p.label}, €{p.monthly} a month
               <div className="small muted">Up to {p.maxAgents} agents, {p.vcpu} vCPU, {p.memoryGb} GB. The server restarts once.</div>
             </div>
-            <button type="button" className="btn sm" disabled={!!busy || h.status !== "active" || notices.resizeRunning} onClick={() => upgradePlan(p)}>
+            <button type="button" className="btn sm" disabled={!!busy || h.status !== "active" || notices.resizeRunning} onClick={() => askUpgrade(p)}>
               Upgrade
             </button>
           </div>
@@ -2126,7 +2175,7 @@ function Hosting() {
           {h.customDomain ? (
             <button className="btn sm" disabled={!!busy} onClick={() => act("domain", "Removing the domain", { domain: "" })}>Remove</button>
           ) : (
-            <span className="right" style={{ gap: 8 }}>
+            <span className="it-actions">
               <input className="input sm" style={{ width: 200 }} placeholder="chat.example.com" value={domain} onChange={(e) => setDomain(e.target.value.trim().toLowerCase())} aria-label="Custom domain" />
               <button className="btn sm" disabled={!!busy || !domain || h.local} onClick={() => act("domain", "Adding the domain", { domain })}>Add</button>
             </span>
@@ -2165,6 +2214,23 @@ function Hosting() {
           <button className="btn sm danger" onClick={() => setDel(true)}>Delete</button>
         </div>
       </div>
+      {upgrade && (
+        <Modal
+          title={`Upgrade to ${upgrade.plan.label}?`}
+          width={480}
+          onClose={() => setUpgrade(null)}
+          footer={
+            <>
+              <button className="btn" disabled={!!busy} onClick={() => setUpgrade(null)}>Cancel</button>
+              <button className="btn primary" disabled={!!busy} onClick={upgradePlan}>
+                {upgrade.billingPage ? "Open the billing page" : `Upgrade to ${upgrade.plan.label}`}
+              </button>
+            </>
+          }
+        >
+          {upgrade.lines.map((line, i) => <p key={line} style={{ marginTop: i ? 10 : 0 }}>{line}</p>)}
+        </Modal>
+      )}
       {del && (
         <Modal
           title="Delete this workspace?"

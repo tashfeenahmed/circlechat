@@ -23,6 +23,8 @@ export interface AcpHandlers {
   onUpdate(sessionId: string, update: any): void;
   onPermission(req: PermissionRequest): Promise<PermissionOutcome>;
   onStderr?(line: string): void;
+  /** The engine is up but can't take work yet (true), and then it can (false). */
+  onPreparing?(on: boolean): void;
 }
 
 interface Pending {
@@ -42,11 +44,29 @@ export class AcpError extends Error {
   }
 }
 
+/** The whole error for the activity log. Engines often say only "Internal error" and put the reason in `data`. */
+export function errorText(e: unknown): string {
+  const data = e instanceof AcpError ? (e.data as any) : undefined;
+  const more = typeof data === "string" ? data : typeof data?.details === "string" ? data.details : data ? JSON.stringify(data) : "";
+  return more ? `${(e as Error).message}: ${more}` : (e as Error).message;
+}
+
+/**
+ * OpenClaw answers before it has prepared the agent's database, and refuses everything until then. The refusal
+ * comes before anything runs, so asking again is safe. This is the only error that is asked again.
+ */
+export function isPreparing(e: unknown): boolean {
+  return e instanceof AcpError && e.code === -32603 && /has not completed startup inspection and preparation/i.test(errorText(e));
+}
+export const PREPARING = { maxMs: 120_000, retryMs: 2_000 };
+
 export class AcpConnection extends EventEmitter {
   private nextId = 1;
   private pending = new Map<number | string, Pending>();
   private buf = "";
   private closed = false;
+  private cancelled = new Set<string>();
+  private loading = new Set<string>();
   agentCapabilities: any = {};
   agentInfo: any = {};
 
@@ -133,6 +153,8 @@ export class AcpConnection extends EventEmitter {
 
   private handleNotification(msg: any): void {
     if (msg.method === "session/update") {
+      // the engine repeats the old conversation while it loads it: nothing of that happens now
+      if (this.loading.has(msg.params?.sessionId)) return;
       try {
         this.handlers.onUpdate(msg.params?.sessionId, msg.params?.update);
       } catch (e) {
@@ -180,6 +202,26 @@ export class AcpConnection extends EventEmitter {
     });
   }
 
+  private async requestWhenReady(method: string, params: any, timeoutMs = 0): Promise<any> {
+    const until = Date.now() + PREPARING.maxMs;
+    let waited = false;
+    if (params.sessionId) this.cancelled.delete(params.sessionId);
+    for (;;) {
+      try {
+        return await this.request(method, params, timeoutMs);
+      } catch (e) {
+        if (!isPreparing(e) || Date.now() > until) throw e;
+        if (!waited) this.handlers.onStderr?.(`[circlechat] not ready yet, waiting: ${errorText(e)}`);
+        waited = true;
+        this.handlers.onPreparing?.(true);
+        await new Promise((r) => setTimeout(r, PREPARING.retryMs));
+        if (this.closed) throw new AcpError("connection closed");
+        if (method === "session/prompt" && this.cancelled.has(params.sessionId)) return { stopReason: "cancelled" };
+        this.handlers.onPreparing?.(false);
+      }
+    }
+  }
+
   notify(method: string, params: unknown): void {
     this.write({ jsonrpc: "2.0", method, params });
   }
@@ -199,28 +241,37 @@ export class AcpConnection extends EventEmitter {
   }
 
   async newSession(cwd: string, mcpServers: unknown[], timeoutMs = DEFAULT_SESSION_OPEN_TIMEOUT_MS): Promise<string> {
-    const r = await this.request("session/new", { cwd, mcpServers }, timeoutMs);
+    const r = await this.requestWhenReady("session/new", { cwd, mcpServers }, timeoutMs);
     if (!r || typeof r.sessionId !== "string" || !r.sessionId) throw new AcpError("session/new returned no sessionId");
     return r.sessionId;
   }
 
-  async loadSession(sessionId: string, cwd: string, mcpServers: unknown[], timeoutMs = DEFAULT_SESSION_OPEN_TIMEOUT_MS): Promise<boolean> {
-    if (!this.agentCapabilities?.loadSession) return false;
+  /** `why` is there when the engine refused: the conversation can't go on in this session. */
+  async loadSession(sessionId: string, cwd: string, mcpServers: unknown[], timeoutMs = DEFAULT_SESSION_OPEN_TIMEOUT_MS): Promise<{ why?: string; model?: string }> {
+    if (!this.agentCapabilities?.loadSession) return { why: "this engine can't load a session" };
+    this.loading.add(sessionId);
     try {
-      await this.request("session/load", { sessionId, cwd, mcpServers }, timeoutMs);
-      return true;
+      const r = await this.requestWhenReady("session/load", { sessionId, cwd, mcpServers }, timeoutMs);
+      return { model: typeof r?.models?.currentModelId === "string" ? r.models.currentModelId : undefined };
     } catch (e) {
       // Transport/process failure or timeout means the connection itself is wedged or dead: propagate so it is reset.
-      if (this.closed || (e instanceof AcpError && /timed out|connection closed|exited|process error/i.test(e.message))) throw e;
-      return false;
+      if (this.closed || isPreparing(e) || (e instanceof AcpError && /timed out|connection closed|exited|process error/i.test(e.message))) throw e;
+      return { why: errorText(e) };
+    } finally {
+      this.loading.delete(sessionId);
     }
   }
 
+  setModel(sessionId: string, modelId: string, timeoutMs = DEFAULT_SESSION_OPEN_TIMEOUT_MS): Promise<unknown> {
+    return this.request("session/set_model", { sessionId, modelId }, timeoutMs);
+  }
+
   prompt(sessionId: string, text: string): Promise<{ stopReason: string; usage?: any }> {
-    return this.request("session/prompt", { sessionId, prompt: [{ type: "text", text }] });
+    return this.requestWhenReady("session/prompt", { sessionId, prompt: [{ type: "text", text }] });
   }
 
   cancel(sessionId: string): void {
+    this.cancelled.add(sessionId);
     this.notify("session/cancel", { sessionId });
   }
 }

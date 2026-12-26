@@ -5,7 +5,9 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { startApp, setupOwner, mockAgent, agentReply, Client } from "./helpers.ts";
-import { STARTER_TASKS, pickInitialChat } from "../web/src/starters.ts";
+import { STARTER_TASKS, agentGreeting, firstPhoneChat, pickInitialChat } from "../web/src/starters.ts";
+import { plainMd } from "../web/src/ui/plainMd.ts";
+import { AGENT_TEMPLATES } from "../server/src/templates.ts";
 
 test("starter task definitions: three built-in tasks with valid icons and plain copy", () => {
   assert.equal(STARTER_TASKS.length, 3);
@@ -32,6 +34,27 @@ test("pickInitialChat: leads brand-new users to their agent DM without changing 
   assert.equal(pickInitialChat([peopleGroup, agentGroup, agentDm], false)?.id, "c_dm");
   assert.equal(pickInitialChat([peopleGroup, agentsOnly, agentGroup], false)?.id, "c_agrp");
   assert.equal(pickInitialChat([peopleGroup, agentDm], true)?.id, "c_grp", "active users keep chats[0]");
+});
+
+test("firstPhoneChat: only a person with one chat and nothing sent goes straight into it", () => {
+  const dm = { id: "c_dm", kind: "dm", members: [{ type: "user", id: "u1" }, { type: "agent", id: "a1" }] };
+  assert.equal(firstPhoneChat([dm], false)?.id, "c_dm");
+  assert.equal(firstPhoneChat([dm], true), undefined);
+  assert.equal(firstPhoneChat([dm, { ...dm, id: "c_2" }], false), undefined);
+  assert.equal(firstPhoneChat([], false), undefined);
+  assert.equal(firstPhoneChat([{ id: "c_g", kind: "group", members: [{ type: "user", id: "u1" }] }], false), undefined);
+});
+
+test("agentGreeting: a correct sentence for every template and for a job people type", () => {
+  for (const t of AGENT_TEMPLATES) assert.ok(agentGreeting(t.name, t.roleTitle, t.autonomy).startsWith(`Hi everyone, I'm ${t.name}! My job: ${t.roleTitle}. I'll `), t.id);
+  assert.equal(agentGreeting("Mia", " answers customer mail. ", "ask"), "Hi everyone, I'm Mia! My job: answers customer mail. I'll ask before I change anything.");
+  assert.equal(agentGreeting("", "", "act"), "Hi everyone, I'm your new agent! I'll get on with it and tell you what I did.");
+});
+
+test("plainMd: previews lose Markdown marks, not the underscores in names", () => {
+  assert.equal(plainMd("Saved new_year_at_zubr_A4.pdf for you"), "Saved new_year_at_zubr_A4.pdf for you");
+  assert.equal(plainMd("_Done_, **bold** and __strong__, `code`, (_yes_) and żółty_plan_2.pdf"), "Done, bold and strong, code, (yes) and żółty_plan_2.pdf");
+  assert.equal(plainMd("## Plan\n- *one*\n- [two](https://x.test/a_b_c)"), "Plan\none\ntwo");
 });
 
 test("starters API: settings switch, per-person per-chat hide, permissions, and normal send path", async () => {

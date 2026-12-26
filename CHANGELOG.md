@@ -9,6 +9,43 @@ All notable changes to CircleChat are listed here. The format follows [Keep a Ch
 - **Private chats stay private while an agent works:** an agent's status no longer shows what it works on to people outside that chat. Before, everybody in the workspace could see the first line of a message to an agent while the agent worked on it, and then the step it was on, such as a web search (since 2.0). Now they only see that the agent is busy. This holds for owners and admins too.
 - **Activity log:** builders no longer see an agent's steps from chats they are not in, and neither do admins.
 - **Agent browser:** lists and live events no longer name the page that an agent has open for a chat you are not in.
+- **Live browser:** only people in the chat where an agent's browser was last used can watch, start or control it. Before, builders and admins could watch it in any chat. They can still stop it.
+
+### Fixed
+
+- **Hosting page:** "Updating" and "Last backup" change by themselves when the work is done. Before, they stayed until you loaded the page again.
+- **Workspace that doesn't answer:** the browser no longer says "You are offline" when your internet works. The page opens the workspace by itself when it is back, and hosted workspaces get a link to their page in CircleChat Cloud.
+- **A group message always reaches an agent:** a message that names nobody goes to an agent that is ready when none has spoken in the group yet. Before, nobody answered. When the chosen agent can't start, another one in the group answers, and the chat says so.
+- **OpenClaw starts again after a restart or an update:** it took its own removed container for a running one and refused to start for 90 seconds. It also has more time to start on a small server, and gets its first message only when it is ready. No new image is needed.
+- **Failed starts:** one failed start is tried again before anybody sees it. After that, every chat that waits gets one line in plain words, and its message is kept. The technical reason is in the agent's activity log.
+- **Hermes agents remember the conversation after a restart:** before, every restart, update or longer pause began a new conversation, so an agent lost the details of the chat. Conversations that began before this update start fresh one last time. A new model or a new provider key keeps the conversation too. When you change an agent's instructions, conversations that go on get the new ones.
+- **When an engine can't go on with a conversation,** the activity log now says why.
+- **People see at once that an agent took their message:** the chat shows it getting ready and typing while its engine still starts. Before, it looked idle for up to half a minute after a restart. **Cancel turn** works in that time too.
+- **Hermes answers sooner after a pause:** its working part now starts together with the agent, not with the first message. Its image also holds compiled code, so Hermes does not compile itself on every start. For the second part, select **Update** next to Hermes in **Settings, Engines**. The image gets about 100 MB larger.
+- **After a server restart,** the agent that has a message waiting starts first, and the others follow one after another.
+- **Answers without working notes:** short remarks such as "I'll try the browser instead" stay in the activity log. When CircleChat is not sure, the text stays in the answer.
+- **Plain words for people:** the live status says "Working on files" instead of a command. Agents answer in the language of the last message, say "you", and don't show ids or folders of their own computer.
+- **App list:** when the app catalog refuses a workspace, for example because it needs a paid plan, the app says so and no longer asks to try again in a few minutes.
+
+### Chats
+
+- **The chat keeps its place:** a long answer, a picture or a diagram that arrives while you are at the end stays in view, also when another tab was in front. Only your own scrolling stops it. When you read further up you are not moved, and a **New messages** button takes you to the end. What you send yourself is always in view. A lost connection no longer moves you or drops earlier messages you loaded.
+- **Typing is shown when you open a chat in the middle of an answer**, and a typing bubble left over from a lost connection goes away.
+- **The first chat opens on a phone:** a new person with one chat goes straight into it once. Back goes to the list.
+- **No starter tasks under your own words:** messages written on the setup page count as yours.
+- **See why an agent is stuck:** the **Now** strip has **See why**, with the reason and **Try again**.
+- **Previews keep names as they are:** `new_year_plan.pdf` no longer loses its underscores in the chat list.
+
+### Everywhere
+
+- **Keyboard and screen readers:** rows in Chats, Agents, Needs you, Memory, Search and Settings, the agent chips and the mention list can be reached, read out and opened without a mouse. Tab starts inside an open window.
+- **Tasks of a plan are in the plan's order** on the board.
+- **Phones:** the custom domain row in **Settings, Hosting** and the engines list no longer squeeze their text.
+- **Words that are true:** the first words of a new agent, where to attach a file, credits in **Settings, Models and keys**, and the version on the sign-in, invite and password pages.
+
+### Fixed
+
+- **Hosted workspaces:** **Upgrade** in **Settings, Hosting** asks first. It says the new price, what you pay now and when the first higher payment comes, and that the workspace is offline for about 1 to 2 minutes. Before, one click started the move. When a move can't start, you see the real reason.
 
 ## [2.3.0] - 2026-12-25
 

@@ -3,7 +3,40 @@
 // Absent fields (older control planes) always produce empty/false values.
 
 export const RESIZE_RUNNING_TEXT = "Moving to a bigger server. About 2 minutes.";
-export const RESIZE_CONFLICT_TEXT = "A move to a bigger server is already running.";
+
+export interface UpgradeQuestion {
+  /** What the control plane says: the new price, what is charged and when, how long the workspace is offline. */
+  lines: string[];
+  /** A yearly upgrade is charged at once: sent back, so the charge is the amount shown. */
+  prorationDate?: number;
+  /** The amount could not be loaded and would be charged at once: the billing page asks instead. */
+  billingPage?: boolean;
+}
+
+const euro = (cents: number) => `€${cents % 100 ? (cents / 100).toFixed(2) : cents / 100}`;
+
+/** The question when the control plane has no preview: only what is true for every customer. */
+export function upgradeWithoutPreview(
+  plan: { label: string; monthly: number; totalCents?: number; perMonthCents?: number },
+  yearly: boolean,
+): UpgradeQuestion {
+  const offline = "Your workspace moves to a bigger server. It is offline for about 1 to 2 minutes.";
+  if (yearly) {
+    const price = plan.totalCents && plan.perMonthCents ? [`${plan.label} costs ${euro(plan.totalCents)} a year (${euro(plan.perMonthCents)} a month).`] : [];
+    return {
+      lines: [...price, "The difference for the rest of your year is charged when you confirm. In a free trial nothing is charged before it ends.", "You see the amount on the billing page first.", offline],
+      billingPage: true,
+    };
+  }
+  const price = `€${plan.monthly}`;
+  return {
+    lines: [
+      `${plan.label} costs ${price} a month.`,
+      `Nothing is charged now. Your next payment is ${price}. If your free trial is over, the difference for the days until then is added.`,
+      offline,
+    ],
+  };
+}
 
 export interface HostingNoticeState {
   paymentFailedUntil: string | null;

@@ -4,10 +4,11 @@ import { EventLogo, eventSettingsText } from "./Events.tsx";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ClipboardEvent as RCE, type CSSProperties, type DragEvent as RDE, type KeyboardEvent as RKE, type MutableRefObject, type ReactNode, type TouchEvent as RTE } from "react";
 import { api, loadTemplates, uploadChatFile, type Agent, type AgentTemplate, type AppEvent, type Approval, type Chat, type Doing, type Member, type Message, type MessageFile, type ReactionSummary, type Schedule, type Task } from "../api.ts";
 import { clampDraft, MAX_DRAFT_LEN } from "../drafts.ts";
-import { isOwnWords, pickInitialChat, startersToShow, type StarterTask } from "../starters.ts";
+import { firstPhoneChat, isOwnWords, openedChatBefore, pickInitialChat, rememberChatOpened, startersToShow, type StarterTask } from "../starters.ts";
 import { useBus, useStore, isPhone, usePhone } from "../store.tsx";
 import { Lightbox, type LightboxImage } from "../ui/Lightbox.tsx";
 import { Markdown, extractLocalMdImages } from "../ui/Markdown.tsx";
+import { plainMd } from "../ui/plainMd.ts";
 import { VoiceModeSheet } from "../ui/VoiceModeSheet.tsx";
 import { WaveformCanvas } from "../ui/Waveform.tsx";
 import { BrowserPanel, BrowserThumbnailCard } from "./Browser.tsx";
@@ -54,6 +55,7 @@ import {
   formatBytes,
   hhmm,
   isImageMime,
+  pressable,
   shortWhen,
   statusLabel,
   tintVars,
@@ -84,17 +86,6 @@ export function ChatAvatar({ c, size = 48 }: { c: Chat; size?: number }) {
   return <Cluster members={c.members} size={size} />;
 }
 
-/** Markdown to plain text for one-line previews. */
-function plainMd(s: string): string {
-  return s
-    .replace(/```[\s\S]*?(```|$)/g, " ")
-    .replace(/!?\[([^\]]*)\]\([^)]*\)/g, "$1")
-    .replace(/^\s{0,3}(#{1,6}|>|[-*+]|\d+[.)])\s+/gm, "")
-    .replace(/(\*\*|__|\*|_|~~|`)(?=\S)([^\n]*?\S)\1/g, "$2")
-    .replace(/^\s*\|?[-:| ]+\|?\s*$/gm, " ")
-    .replace(/\|/g, " ");
-}
-
 export function ChatList({ active }: { active?: string }) {
   const { chats, agent, user, me, go, drafts, typingDraftChatId, reloadChats, fail } = useStore();
   const [filter, setFilter] = useState<ChatFilter>("all");
@@ -111,7 +102,9 @@ export function ChatList({ active }: { active?: string }) {
       if (!(e.target as HTMLElement | null)?.closest(".row-menu, .row-more")) setRowMenu(null);
     };
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") setRowMenu(null);
+      if (e.key !== "Escape") return;
+      setRowMenu(null);
+      document.querySelector<HTMLElement>(`[data-chat-id="${CSS.escape(rowMenu.chatId)}"] .row-more`)?.focus(); // back where the menu was opened
     };
     const onScroll = () => setRowMenu(null);
     document.addEventListener("mousedown", onDoc);
@@ -218,7 +211,9 @@ export function ChatList({ active }: { active?: string }) {
         key={c.id}
         data-chat-id={c.id}
         className={"row-chat" + (c.id === active ? " on" : "") + (rowMenu?.chatId === c.id ? " menu-open" : "")}
-        onClick={() => {
+        aria-label={title + (showUnread ? (c.unreadDot ? ", unread" : `, ${c.unread} unread`) : "") + (showDraft ? ", has a draft" : "")}
+        aria-current={c.id === active ? "page" : undefined}
+        {...pressable(() => {
           if (longPressed.current) {
             longPressed.current = false;
             return;
@@ -230,7 +225,7 @@ export function ChatList({ active }: { active?: string }) {
               .catch(() => {});
           }
           go(`/chats/${c.id}`);
-        }}
+        })}
         onContextMenu={(e) => {
           e.preventDefault();
           openMenuAt(c.id, e.clientX, e.clientY);
@@ -388,13 +383,20 @@ export function ChatList({ active }: { active?: string }) {
 
 // ================================================================ screen
 export function ChatsScreen({ chatId, info, msgId, browserAgentId }: { chatId?: string; info?: boolean; msgId?: string; browserAgentId?: string }) {
-  const { chats, hasSentMessages, go } = useStore();
+  const { chats, hasSentMessages, go, me } = useStore();
   useEffect(() => {
-    if (!chatId && chats.length && !isPhone()) {
-      const target = pickInitialChat(chats.filter((c) => !c.source), hasSentMessages);
+    if (chatId) return rememberChatOpened(me.id);
+    if (!chats.length) return;
+    const own = chats.filter((c) => !c.source);
+    if (!isPhone()) {
+      const target = pickInitialChat(own, hasSentMessages);
       if (target) go(`/chats/${target.id}`, true);
+    } else if (!openedChatBefore(me.id)) {
+      // not a replace: Back goes to the list, and the list stays open from then on
+      const target = firstPhoneChat(own, hasSentMessages);
+      if (target) go(`/chats/${target.id}`);
     }
-  }, [chatId, chats, hasSentMessages, go]);
+  }, [chatId, chats, hasSentMessages, go, me.id]);
   const hasBrowser = !!browserAgentId && !!chatId && !info;
   return (
     <div className={"main" + (info && chatId ? " drawer" : "") + (hasBrowser ? " has-browser" : "")}>
@@ -532,7 +534,7 @@ interface ReplyTarget {
 }
 
 function Conversation({ chatId, info, msgId, browserAgentId }: { chatId: string; info: boolean; msgId?: string; browserAgentId?: string }) {
-  const { agent, user, me, go, fail, toast, reloadChats, voiceSettings, browserPrefs, updateBrowserPrefs, pipBrowser, setPipBrowser, autoApprovalsEnabled, startersEnabled } = useStore();
+  const { agent, agents, user, me, go, fail, toast, reloadChats, voiceSettings, browserPrefs, updateBrowserPrefs, pipBrowser, setPipBrowser, autoApprovalsEnabled, startersEnabled } = useStore();
   const phone = usePhone();
   const [chat, setChat] = useState<Chat | null>(null);
   const [msgs, setMsgs] = useState<Message[]>([]);
@@ -562,7 +564,13 @@ function Conversation({ chatId, info, msgId, browserAgentId }: { chatId: string;
   const canDictate = useMemo(() => isSpeechRecognitionSupported(), []);
   const threadRef = useRef<HTMLDivElement>(null);
   const splitRef = useRef<HTMLDivElement>(null);
+  const contentRef = useRef<HTMLDivElement>(null);
+  /** The reader is at the newest message, so the thread follows new ones. Only the reader's own scrolling changes it. */
   const stick = useRef(true);
+  /** The thread as it was last seen: tells the reader's scrolling from a change of size. */
+  const seen = useRef({ top: 0, height: 0, box: 0 });
+  const lastMsgId = useRef("");
+  const [newBelow, setNewBelow] = useState(false);
   const jumpedRef = useRef("");
   const readTimer = useRef<number | undefined>(undefined);
   const flashTimer = useRef<number | undefined>(undefined);
@@ -589,6 +597,8 @@ function Conversation({ chatId, info, msgId, browserAgentId }: { chatId: string;
   browserPrefsRef.current = browserPrefs;
   const pipBrowserRef = useRef(pipBrowser);
   pipBrowserRef.current = pipBrowser;
+  const agentsRef = useRef(agents);
+  agentsRef.current = agents;
   const infoRef = useRef(info);
   infoRef.current = info;
   const chatRef = useRef(chat);
@@ -742,8 +752,12 @@ function Conversation({ chatId, info, msgId, browserAgentId }: { chatId: string;
 
   const scrollAndFlash = useCallback((id: string) => {
     const el = threadRef.current?.querySelector(`[data-msg-id="${CSS.escape(id)}"]`) as HTMLElement | null;
-    if (!el) return false;
-    stick.current = false;
+    const box = threadRef.current;
+    if (!el || !box) return false;
+    // a message near the end is in view at the end already: keep following then
+    const r = el.getBoundingClientRect();
+    const below = box.scrollHeight - box.scrollTop - (r.top + r.height / 2 - box.getBoundingClientRect().top);
+    stick.current = below <= box.clientHeight / 2;
     el.scrollIntoView({ behavior: "smooth", block: "center" });
     setFlashId("");
     requestAnimationFrame(() => {
@@ -816,16 +830,17 @@ function Conversation({ chatId, info, msgId, browserAgentId }: { chatId: string;
       setChat(c.chat);
       setStartersHidden(!!c.startersHidden);
       setHasSent(!!c.hasSentMessage);
-      setMsgs(m.messages);
-      setMore(m.messages.length >= 100);
+      // after a lost connection: keep the earlier pages the reader opened
+      const earlier = (known: Message[]) => known.slice(0, Math.max(0, known.findIndex((x) => x.id === m.messages[0]?.id)));
+      setMsgs((known) => [...earlier(known), ...m.messages]);
+      if (!earlier(msgsRef.current).length) setMore(m.messages.length >= 100);
       setApprovals(Object.fromEntries((ap.approvals as Approval[]).map((a) => [a.id, a])));
       setLoaded(true);
-      if (!msgId) stick.current = true;
       markRead();
     } catch (e) {
       setErr((e as Error).message);
     }
-  }, [chatId, markRead, msgId]);
+  }, [chatId, markRead]);
   useEffect(() => {
     load();
   }, [load]);
@@ -932,11 +947,46 @@ function Conversation({ chatId, info, msgId, browserAgentId }: { chatId: string;
     }
   });
 
-  // stay pinned to the bottom unless the reader scrolled up
-  useLayoutEffect(() => {
+  // The typing bubble comes as an event. When the page opens in the middle of a turn that event is gone, so read the
+  // agent's status once; and when the end of a turn was missed (connection lost), take the bubble away.
+  const agentsReady = agents.length > 0;
+  useEffect(() => {
+    if (!loaded || !agentsReady) return;
+    const busy = agentsRef.current.filter((a) => a.status.state === "working" && a.status.chatId === chatId);
+    if (busy.length) setTyping((t) => new Map([...busy.map((a) => [a.id, []] as [string, Doing[]]), ...t]));
+  }, [loaded, agentsReady, chatId]);
+  useEffect(() => {
+    const done = agents.filter((a) => typing.has(a.id) && a.status.state !== "working" && a.status.state !== "waiting_approval");
+    if (done.length) setTyping((t) => new Map([...t].filter(([id]) => !done.some((a) => a.id === id))));
+  }, [agents]);
+  const toEnd = useCallback(() => {
     const el = threadRef.current;
-    if (el && stick.current) el.scrollTop = el.scrollHeight;
-  }, [msgs, typing, replyTo, loaded, startersHidden, hasSent]);
+    if (!el) return;
+    stick.current = true;
+    el.scrollTop = el.scrollHeight;
+    seen.current = { top: el.scrollTop, height: el.scrollHeight, box: el.clientHeight };
+    setNewBelow(false);
+  }, []);
+  // Stay at the newest message unless the reader scrolled up. Your own message always goes there.
+  useLayoutEffect(() => {
+    const fresh = msgs.slice(msgs.findIndex((m) => m.id === lastMsgId.current) + 1);
+    lastMsgId.current = msgs.at(-1)?.id ?? "";
+    if (stick.current || fresh.some((m) => m.authorType === "user" && m.authorId === me.id)) toEnd();
+    else if (fresh.length) setNewBelow(true);
+  }, [msgs, typing, replyTo, loaded, startersHidden, hasSent, me.id, toEnd]);
+  // Pictures and diagrams grow after they arrived, and the thread itself changes size (the "Now" strip, the window)
+  useEffect(() => {
+    const box = threadRef.current;
+    const content = contentRef.current;
+    if (!box || !content || typeof ResizeObserver === "undefined") return;
+    const ro = new ResizeObserver(() => {
+      if (stick.current) toEnd();
+      else seen.current = { top: box.scrollTop, height: box.scrollHeight, box: box.clientHeight };
+    });
+    ro.observe(box);
+    ro.observe(content);
+    return () => ro.disconnect();
+  }, [loaded, toEnd]);
   const pickStarter = useCallback(
     async (task: StarterTask) => {
       if (starterBusy) return;
@@ -969,7 +1019,20 @@ function Conversation({ chatId, info, msgId, browserAgentId }: { chatId: string;
   }, [chatId, fail, starterBusy]);
   const onScroll = () => {
     const el = threadRef.current;
-    if (el) stick.current = el.scrollHeight - el.scrollTop - el.clientHeight < 80;
+    if (el) {
+      const was = seen.current;
+      const now = { top: el.scrollTop, height: el.scrollHeight, box: el.clientHeight };
+      const below = now.height - now.top - now.box;
+      seen.current = now;
+      // a scroll event can come late, after the size changed (a tab in the background): that is not the reader
+      if (stick.current && (now.height !== was.height || now.box !== was.box)) toEnd();
+      else if (now.top < was.top) stick.current = stick.current && below <= 2;
+      // and earlier messages put in above while jumping to one of them are not the reader reaching the end either
+      else if (below < 80 && now.top > was.top && now.height === was.height) {
+        stick.current = true;
+        setNewBelow(false);
+      }
+    }
     if (openActionsId) setOpenActionsId("");
   };
   const loadEarlier = async () => {
@@ -1194,71 +1257,81 @@ function Conversation({ chatId, info, msgId, browserAgentId }: { chatId: string;
             </div>
           )}
           <div className="thread" ref={threadRef} onScroll={onScroll}>
-            {more && (
-              <button className="btn sm ghost" style={{ alignSelf: "center" }} onClick={loadEarlier}>
-                Load earlier messages
-              </button>
-            )}
-            {msgs.length === 0 && (
-              <div className="when" style={{ marginTop: 40 }}>
-                {dmAgent ? `Say hi to ${dmAgent.name}.` : agentsHere.length === 1 ? `Say hi to ${agentsHere[0].name}.` : agentsHere.length ? "Mention an agent with @ to get it started, or @all to ask everyone." : "No messages yet."}
-              </div>
-            )}
-            <Thread
-              msgs={msgs}
-              chat={chat}
-              approvals={approvals}
-              flashId={flashId}
-              openActionsId={openActionsId}
-              speakingId={speakingId}
-              canSpeak={canSpeak}
-              onToggleActions={(id) => setOpenActionsId((cur) => (cur === id ? "" : id))}
-              onReply={(target) => {
-                setReplyTo(target);
-                setOpenActionsId("");
-              }}
-              onReact={toggleReaction}
-              onSpeak={toggleSpeak}
-              onJump={jumpToMessage}
-              onOpenLightbox={openLightbox}
-              onOpenBrowser={openBrowser}
-            />
-            {(() => {
-              const isDirectAgentChat = chat.kind === "dm" && !!dmAgent && people.length === 1 && agentsHere.length === 1;
-              const userHasSent = hasSent || msgs.some((m) => isOwnWords(m, me.id));
-              const starterTasks = startersToShow(msgs.filter((m) => m.meta?.firstTask).map((m) => String(m.meta!.firstTask)));
-              const showTemplateStartHere = isDirectAgentChat && !!dmAgent?.templateId && msgs.length === 0;
-              if (showTemplateStartHere && typing.size === 0) {
-                return <StartHere chatId={chat.id} agents={agentsHere} />;
-              }
-              if (loaded && isDirectAgentChat && startersEnabled && !startersHidden && !userHasSent && typing.size === 0 && starterTasks.length > 0) {
-                return <StarterTasks tasks={starterTasks} hasMessages={msgs.length > 0} busy={starterBusy} onPick={pickStarter} onHide={hideStarters} />;
-              }
-              if (!isDirectAgentChat && chat.kind !== "agents" && agentsHere.length > 0 && typing.size === 0 && !msgs.some((m) => m.authorType === "user")) {
-                return <StartHere chatId={chat.id} agents={agentsHere} />;
-              }
-              return null;
-            })()}
-            {[...typing].map(([id, steps]) => {
-              const a = agent(id);
-              return (
-                <div key={id} className="m gap" style={tintVars(a)}>
-                  <AgentAv a={a} size={40} dot={false} />
-                  <div className="stackm">
-                    {steps.length ? (
-                      <WebSteps steps={steps} />
-                    ) : (
-                      <div className="typing-b" aria-label={`${a?.name ?? "Agent"} is typing`}>
-                        <i />
-                        <i />
-                        <i />
-                      </div>
-                    )}
-                  </div>
+            <div className="thread-in" ref={contentRef}>
+              {more && (
+                <button className="btn sm ghost" style={{ alignSelf: "center" }} onClick={loadEarlier}>
+                  Load earlier messages
+                </button>
+              )}
+              {msgs.length === 0 && (
+                <div className="when" style={{ marginTop: 40 }}>
+                  {dmAgent ? `Say hi to ${dmAgent.name}.` : agentsHere.length === 1 ? `Say hi to ${agentsHere[0].name}.` : agentsHere.length ? "Mention an agent with @ to get it started, or @all to ask everyone." : "No messages yet."}
                 </div>
-              );
-            })}
+              )}
+              <Thread
+                msgs={msgs}
+                chat={chat}
+                approvals={approvals}
+                flashId={flashId}
+                openActionsId={openActionsId}
+                speakingId={speakingId}
+                canSpeak={canSpeak}
+                onToggleActions={(id) => setOpenActionsId((cur) => (cur === id ? "" : id))}
+                onReply={(target) => {
+                  setReplyTo(target);
+                  setOpenActionsId("");
+                }}
+                onReact={toggleReaction}
+                onSpeak={toggleSpeak}
+                onJump={jumpToMessage}
+                onOpenLightbox={openLightbox}
+                onOpenBrowser={openBrowser}
+              />
+              {(() => {
+                const isDirectAgentChat = chat.kind === "dm" && !!dmAgent && people.length === 1 && agentsHere.length === 1;
+                const userHasSent = hasSent || msgs.some((m) => isOwnWords(m, me.id));
+                const starterTasks = startersToShow(msgs.filter((m) => m.meta?.firstTask).map((m) => String(m.meta!.firstTask)));
+                const showTemplateStartHere = isDirectAgentChat && !!dmAgent?.templateId && msgs.length === 0;
+                if (showTemplateStartHere && typing.size === 0) {
+                  return <StartHere chatId={chat.id} agents={agentsHere} />;
+                }
+                if (loaded && isDirectAgentChat && startersEnabled && !startersHidden && !userHasSent && typing.size === 0 && starterTasks.length > 0) {
+                  return <StarterTasks tasks={starterTasks} hasMessages={msgs.length > 0} busy={starterBusy} onPick={pickStarter} onHide={hideStarters} />;
+                }
+                if (!isDirectAgentChat && chat.kind !== "agents" && agentsHere.length > 0 && typing.size === 0 && !msgs.some((m) => m.authorType === "user")) {
+                  return <StartHere chatId={chat.id} agents={agentsHere} />;
+                }
+                return null;
+              })()}
+              {[...typing].map(([id, steps]) => {
+                const a = agent(id);
+                return (
+                  <div key={id} className="m gap" style={tintVars(a)}>
+                    <AgentAv a={a} size={40} dot={false} />
+                    <div className="stackm">
+                      {steps.length ? (
+                        <WebSteps steps={steps} />
+                      ) : (
+                        <div className="typing-b" aria-label={`${a?.name ?? "Agent"} is typing`}>
+                          <i />
+                          <i />
+                          <i />
+                        </div>
+                      )}
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
           </div>
+          {newBelow && (
+            <div className="to-newest" role="status">
+              <button type="button" className="btn sm" onClick={toEnd}>
+                <Icon n="down" size="sm" />
+                New messages
+              </button>
+            </div>
+          )}
           <Composer
             chat={chat}
             agents={agentsHere}
@@ -1342,6 +1415,9 @@ function NowStrip({
   onOpenBrowser: (agentId: string, focusControl?: boolean) => void;
 }) {
   const { go, pending, autoApprovalsEnabled } = useStore();
+  const [stuckId, setStuckId] = useState("");
+  // the window stays while the agent starts again, and goes when it runs
+  const stuck = raw.find((a) => a.id === stuckId && a.status.state !== "idle" && a.status.state !== "working");
   // a gateway approval doesn't change the agent's state, so look at what's pending too
   const agents = raw.map((a) =>
     pending.some((p) => p.agentId === a.id) && a.status.state !== "waiting_approval" ? { ...a, status: { ...a.status, state: "waiting_approval" as const } } : a,
@@ -1380,10 +1456,12 @@ function NowStrip({
           <span
             key={a.id}
             className={"now-pill" + (browsing ? " is-browsing" : "")}
-            onClick={() => {
+            title={!browsing && v === "blocked" && a.status.detail ? `${a.name}: ${a.status.detail}` : undefined}
+            {...pressable(() => {
               if (browsing) onOpenBrowser(a.id, needsBrowser);
+              else if (a.status.state === "crashed") setStuckId(a.id);
               else go(v === "waiting" ? "/needs" : v === "working" ? `/agents/${a.id}/watch` : `/agents/${a.id}`);
-            }}
+            }, "button")}
           >
             <AgentAv a={a} size={30} dot={false} />
             <b>{a.name}</b>
@@ -1395,11 +1473,64 @@ function NowStrip({
             <span className="detail" style={v === "blocked" ? { color: "var(--blocked)" } : v === "waiting" || needsBrowser ? { color: "var(--waiting)" } : undefined}>
               {detail}
             </span>
-            {browsing ? <span className="go">Open</span> : v === "working" && <span className="go">Watch</span>}
+            {browsing ? <span className="go">Open</span> : v === "working" ? <span className="go">Watch</span> : a.status.state === "crashed" && <span className="go">See why</span>}
           </span>
         );
       })}
+      {stuck && <StuckModal a={stuck} onClose={() => setStuckId("")} />}
     </div>
+  );
+}
+
+/** Why an agent is stuck, and a way to start it again. */
+function StuckModal({ a, onClose }: { a: Agent; onClose: () => void }) {
+  const { go, isBuilder, upsertAgent, fail, toast } = useStore();
+  const [busy, setBusy] = useState(false);
+  const why = useRef("");
+  if (a.status.state === "crashed") why.current = a.status.detail;
+  const retry = async () => {
+    setBusy(true);
+    try {
+      const r = await api.post(`/api/agents/${a.id}/restart`);
+      upsertAgent({ ...a, status: r.status });
+      toast(`${a.name} is running again`);
+      onClose();
+    } catch (e) {
+      fail(e);
+    } finally {
+      setBusy(false);
+    }
+  };
+  return (
+    <Modal
+      title={`${a.name} is stuck`}
+      onClose={onClose}
+      width={460}
+      footer={
+        <>
+          <button className="btn ghost" style={{ marginLeft: "auto" }} onClick={() => go(`/agents/${a.id}`)}>
+            Open profile
+          </button>
+          {isBuilder && (
+            <button className="btn primary" disabled={busy} onClick={retry}>
+              {busy ? "Starting…" : "Try again"}
+            </button>
+          )}
+        </>
+      }
+    >
+      <p>{a.name} could not start, or it stopped. It can't answer until it runs again.</p>
+      {why.current && (
+        <p className="small muted" style={{ marginTop: 10, overflowWrap: "anywhere" }}>
+          The reason it gave: {why.current}
+        </p>
+      )}
+      {!isBuilder && (
+        <p className="small muted" style={{ marginTop: 10 }}>
+          Ask an admin to start it again.
+        </p>
+      )}
+    </Modal>
   );
 }
 
@@ -2774,6 +2905,9 @@ export function filterMentionAgents(agents: Agent[], q: string, includeAll: bool
   return list;
 }
 
+/** For the text box above which the popover is open: the arrow keys move in the list, the focus stays in the box. */
+export const mentionAria = (open: boolean, sel: number) => (open ? { "aria-expanded": true, "aria-controls": "mention-list", "aria-activedescendant": `mention-${sel}` } : {});
+
 export function MentionPopover({
   agents,
   matches,
@@ -2799,51 +2933,59 @@ export function MentionPopover({
           {agents.length ? "No agent by that name here." : "No agents in this chat yet."}
         </div>
       )}
-      {matches.map((a, i) =>
-        a === "all" ? (
-          <div
-            key="all"
-            className={"row-chat" + (i === sel ? " on" : "")}
-            onMouseDown={(e) => {
-              e.preventDefault();
-              onPick("all");
-            }}
-          >
-            <span className="all-av" aria-hidden="true">
-              {agents.slice(0, 3).map((x) => (
-                <AgentAv key={x.id} a={x} size={26} dot={false} />
-              ))}
-            </span>
-            <div className="mid">
-              <div className="t">
-                <b>Everyone</b>
-              </div>
-              <div className="p">@all · all {agents.length} agents answer</div>
-            </div>
-          </div>
-        ) : (
-          <div
-            key={a.id}
-            className={"row-chat" + (i === sel ? " on" : "")}
-            onMouseDown={(e) => {
-              e.preventDefault();
-              onPick(a);
-            }}
-          >
-            <AgentAv a={a} size={40} />
-            <div className="mid">
-              <div className="t">
-                <b>{a.name}</b>
-                <time>{a.roleTitle}</time>
-              </div>
-              <div className="p">
-                @{a.handle} · {statusLabel(a.status)}
-                {a.status.detail && vis(a.status) === "working" ? ` · ${a.status.detail}` : ""}
+      <div role="listbox" id="mention-list" aria-label="Agents in this chat">
+        {matches.map((a, i) =>
+          a === "all" ? (
+            <div
+              key="all"
+              id={`mention-${i}`}
+              role="option"
+              aria-selected={i === sel}
+              className={"row-chat" + (i === sel ? " on" : "")}
+              onMouseDown={(e) => {
+                e.preventDefault();
+                onPick("all");
+              }}
+            >
+              <span className="all-av" aria-hidden="true">
+                {agents.slice(0, 3).map((x) => (
+                  <AgentAv key={x.id} a={x} size={26} dot={false} />
+                ))}
+              </span>
+              <div className="mid">
+                <div className="t">
+                  <b>Everyone</b>
+                </div>
+                <div className="p">@all · all {agents.length} agents answer</div>
               </div>
             </div>
-          </div>
-        ),
-      )}
+          ) : (
+            <div
+              key={a.id}
+              id={`mention-${i}`}
+              role="option"
+              aria-selected={i === sel}
+              className={"row-chat" + (i === sel ? " on" : "")}
+              onMouseDown={(e) => {
+                e.preventDefault();
+                onPick(a);
+              }}
+            >
+              <AgentAv a={a} size={40} />
+              <div className="mid">
+                <div className="t">
+                  <b>{a.name}</b>
+                  <time>{a.roleTitle}</time>
+                </div>
+                <div className="p">
+                  @{a.handle} · {statusLabel(a.status)}
+                  {a.status.detail && vis(a.status) === "working" ? ` · ${a.status.detail}` : ""}
+                </div>
+              </div>
+            </div>
+          ),
+        )}
+      </div>
       {onAddAgent && (
         <div
           className="row"
@@ -3578,6 +3720,7 @@ function Composer({
               placeholder={placeholder}
               aria-label="Message"
               {...slash.aria}
+              {...mentionAria(!!mention && matches.length > 0, sel)}
               onChange={(e) => {
                 selRef.current = { start: e.target.selectionStart, end: e.target.selectionEnd };
                 updateText(e.target.value);
@@ -3904,11 +4047,11 @@ export function MemberChip({ m, on, onClick }: { m: Member; on: boolean; onClick
   const { agent, user } = useStore();
   const name = m.type === "agent" ? (agent(m.id)?.name ?? "agent") : (user(m.id)?.name ?? "someone");
   return (
-    <span className={"chip" + (on ? " on" : "")} onClick={onClick} role="checkbox" aria-checked={on}>
+    <button type="button" className={"chip" + (on ? " on" : "")} onClick={onClick} role="checkbox" aria-checked={on}>
       <MemberAv m={m} size={28} />
       {name}
       {on && <Icon n="check" size="sm" />}
-    </span>
+    </button>
   );
 }
 
@@ -4049,7 +4192,7 @@ function MessageAgentModal({ onClose }: { onClose: () => void }) {
         </div>
       )}
       {agents.map((a) => (
-        <div key={a.id} className="row-chat" style={{ margin: 0 }} onClick={() => pick(a)}>
+        <div key={a.id} className="row-chat" style={{ margin: 0 }} {...pressable(() => pick(a), "button")}>
           <AgentAv a={a} size={40} />
           <div className="mid">
             <div className="t">
