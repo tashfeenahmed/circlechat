@@ -21,9 +21,9 @@ process.stdin.on("data", (c) => {
   buf += c;
   for (let i; (i = buf.indexOf("\\n")) >= 0; ) {
     const m = JSON.parse(buf.slice(0, i)); buf = buf.slice(i + 1);
-    const p = m.params ?? {}, { why, model, modelWhy } = plan();
+    const p = m.params ?? {}, { why, model, modelWhy, helloMs = 0 } = plan();
     if (m.method !== "initialize") note({ method: m.method, session: p.sessionId, text: p.prompt?.[0]?.text, model: p.modelId });
-    if (m.method === "initialize") send({ id: m.id, result: { protocolVersion: 1, agentCapabilities: { loadSession: true } } });
+    if (m.method === "initialize") setTimeout(() => send({ id: m.id, result: { protocolVersion: 1, agentCapabilities: { loadSession: true } } }), helloMs);
     if (m.method === "session/new") send({ id: m.id, result: { sessionId: "s" + process.pid + "-" + ++n } });
     if (m.method === "session/load") {
       if (why) send({ id: m.id, error: { code: -32603, message: "Internal error", data: { details: why } } });
@@ -39,7 +39,7 @@ async function world() {
   const dir = mkdtempSync(join(tmpdir(), "cc-resume-"));
   writeFileSync(join(dir, "engine.mjs"), ENGINE);
   writeFileSync(join(dir, "asked"), "");
-  const plan = (p: { why?: string; model?: string; modelWhy?: string }) => writeFileSync(join(dir, "plan.json"), JSON.stringify(p));
+  const plan = (p: { why?: string; model?: string; modelWhy?: string; helloMs?: number }) => writeFileSync(join(dir, "plan.json"), JSON.stringify(p));
   plan({ model: "custom:m1" });
   const models: { apiKey: string; baseUrl: string }[] = [];
   const h = await startApp({
@@ -161,6 +161,23 @@ test("another model since the last start: the conversation goes on with the new 
     await w.ask("three");
     assert.deepEqual(w.asked().map((x) => x.method), ["session/load", "session/set_model", "session/new", "session/prompt"]);
     assert.ok(w.log().some((l) => /could not resume \(the model is now m2: model_resolution_failed\)/.test(l)));
+  } finally {
+    await w.close();
+  }
+});
+
+test("a message in the first seconds after a restart waits for the engine, then the conversation goes on", async () => {
+  const w = await world();
+  try {
+    await w.ask("one");
+    await w.worker().stop();
+    w.asked();
+    w.plan({ model: "custom:m1", helloMs: 600 });
+    void w.worker().ensureStarted(); // what the start of the server does
+    await new Promise((r) => setTimeout(r, 200)); // the process runs, its first answer is not there yet
+    await w.ask("two");
+    assert.deepEqual(w.asked().map((a) => a.method), ["session/load", "session/prompt"]);
+    assert.ok(!w.log().some((l) => l.includes("could not resume")), w.log().join("\n"));
   } finally {
     await w.close();
   }

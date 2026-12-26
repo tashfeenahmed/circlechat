@@ -265,8 +265,10 @@ export class AgentWorker {
 
   // ---------------------------------------------------------------- process lifecycle
   async ensureStarted(): Promise<void> {
+    // During a start there is a connection already, but the engine has not said yet what it can do.
+    if (this.starting) return this.starting;
     if (this.conn && !this.conn.isClosed) return;
-    if (!this.starting) this.starting = this.startTwice().finally(() => (this.starting = undefined));
+    this.starting = this.startTwice().finally(() => (this.starting = undefined));
     return this.starting;
   }
 
