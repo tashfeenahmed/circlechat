@@ -38,9 +38,6 @@ All notable changes to CircleChat are listed here. The format follows [Keep a Ch
 - **Common tools are in the Hermes image:** charts, PDF reading, Word, Excel and PowerPoint files, zip and Python tests work at once. Before, each agent installed them while you waited, about 550 MB in every agent's folder. The image gets about 460 MB larger: select **Update** next to Hermes in **Settings, Engines**.
 - **The question before a mail shows the whole mail:** from, to, cc, bcc, subject and full text, also for a saved draft. An agent no longer hangs while a card waits: it goes on, and a later yes sends once.
 - **Connecting apps:** the card says that Google shows the name Composio, and what the sign-in allows. With your own Composio key, a new Gmail sign-in asks for mail only.
-- **Files for every agent in the chat:** an agent can open a file that was given to another agent or made by one, and can pass files on with its work.
-- **Excel files show their totals on a phone,** not 0.
-- **Attached files stay** when you open another chat before you send, and a file dropped beside the chat no longer replaces the app.
 - **Servers prepared ahead:** `node server/src/prepare-images.ts` installs the agent browser and the web search before the first person comes. Before, the first page an agent opened could take over a minute.
 - **App list:** when the app catalog refuses a workspace, for example because it needs a paid plan, the app says so and no longer asks to try again in a few minutes.
 
