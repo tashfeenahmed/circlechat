@@ -10,6 +10,7 @@ All notable changes to CircleChat are listed here. The format follows [Keep a Ch
 
 ### Security
 
+- **Hermes agents keep chats apart:** Hermes' own search and memory look through every chat of an agent, so something from a private chat could come up in a group. They are off now. Agents use CircleChat's own search and memory, which follow each chat's members.
 - **Agents ask before anything goes to people outside, also in "Work on its own":** mail from a connected Gmail or Outlook, texts, calendar invites with guests, sharing and automatic replies. Before, the always-ask rule for email only knew the workspace mailbox. Posts in Slack, Teams and Discord follow the normal rules.
 - **Slack:** a request that only looks like reading can no longer post a message without a question.
 - **Personal accounts:** only the person whose account it is can approve what an agent sends from it.
@@ -21,6 +22,10 @@ All notable changes to CircleChat are listed here. The format follows [Keep a Ch
 
 ### Fixed
 
+- **Connecting an app from the chat:** a Hermes agent sometimes used Hermes' own app sign-in, which waits for a window that CircleChat doesn't have. The agent then said nothing for minutes. Now you always get the **Connect** card.
+- **"Aoife moved to Mondays":** when you move, cancel or correct something, the agent also changes the reminders, tasks and pages it made from it. Before, it could only make a note, and the old reminder still came.
+- **Hosting page:** it says when a cancelled plan ends, where you can cancel, and what a yearly plan costs. **Payment and invoices** now also opens on phones that block new windows.
+- **Long messages on a phone** stay inside their box and stay on the screen long enough to read.
 - **Web pages open in the chat:** a page that an agent makes (an `.html` file) opens with one click, in the chat and in **Files**, also on a phone. Before, it could only be downloaded. The page runs on its own: it can't see the workspace or your sign-in, and nothing goes to or comes from the internet.
 - **Stop:** the **Now** strip has a **Stop** button next to what the agent does. Before, it was only on the agent's Watch screen. The chat then says that the agent was stopped. In a one to one chat, a message that only says "stop" stops the work at once. Before, it waited until the work was done.
 - **OpenClaw agents answer in the chat:** some answers and files went into OpenClaw's own messenger and never reached the chat. That tool is off now, and new OpenClaw agents no longer get OpenClaw's starter files. No new image is needed.
