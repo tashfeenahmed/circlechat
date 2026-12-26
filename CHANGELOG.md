@@ -13,6 +13,7 @@ All notable changes to CircleChat are listed here. The format follows [Keep a Ch
 
 ### Security
 
+- **Files from a private chat stay there:** an agent has one folder for all its chats, so in a group it could open or send a file from somebody's private chat with it. Now those files are out of its reach in a chat where not everybody could read them, and they come back in a chat where they may be used.
 - **What you tell an agent in private stays private:** an agent that is in several chats could be asked in a group to search all of them, and it then showed messages, tasks and pages from somebody's private chat with it. Now it uses another chat only when everybody in the current one can read that chat too. In a chat where you are the only person, the agent now finds what you told it elsewhere by itself.
 - **Hermes agents keep chats apart:** Hermes' own search and memory look through every chat of an agent. They are off now, and agents use CircleChat's own, which follow the rule above.
 - **Agents ask before anything goes to people outside, also in "Work on its own":** mail from a connected Gmail or Outlook, texts, calendar invites with guests, sharing and automatic replies. Before, the always-ask rule for email only knew the workspace mailbox. Posts in Slack, Teams and Discord follow the normal rules.
