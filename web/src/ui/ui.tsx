@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Small shared building blocks: icons, avatars, status, toggles, modals, formatting.
-import { useEffect, type CSSProperties, type ReactNode } from "react";
+import { useEffect, useRef, type CSSProperties, type KeyboardEvent as RKE, type ReactNode } from "react";
 import type { Agent, AgentStatus, Member, TaskPriority, User } from "../api.ts";
 import { useStore } from "../store.tsx";
 
@@ -303,9 +303,14 @@ export function Modal(props: { title: ReactNode; sub?: ReactNode; icon?: ReactNo
     window.addEventListener("keydown", k);
     return () => window.removeEventListener("keydown", k);
   }, [props.onClose]);
+  // Tab starts inside the window, not on the page behind it
+  const box = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (!box.current?.contains(document.activeElement)) box.current?.focus({ preventScroll: true });
+  }, []);
   return (
     <div className="overlay" onMouseDown={(e) => e.target === e.currentTarget && props.onClose()}>
-      <div className="modal" role="dialog" aria-modal="true" style={props.width ? { width: `min(${props.width}px, 100%)` } : undefined}>
+      <div className="modal" ref={box} tabIndex={-1} role="dialog" aria-modal="true" style={props.width ? { width: `min(${props.width}px, 100%)` } : undefined}>
         <div className="modal-h">
           {props.icon}
           <div className="grow">
@@ -321,6 +326,21 @@ export function Modal(props: { title: ReactNode; sub?: ReactNode; icon?: ReactNo
       </div>
     </div>
   );
+}
+
+/** Lets a plain row or label work like a link or a button: Tab, Enter, Space, and a role for screen readers. */
+export function pressable(onPress: () => void, role: "link" | "button" = "link") {
+  return {
+    role,
+    tabIndex: 0,
+    onClick: onPress,
+    onKeyDown: (e: RKE<HTMLElement>) => {
+      // keys pressed on a button inside the row belong to that button
+      if (e.target !== e.currentTarget || (e.key !== "Enter" && e.key !== " ")) return;
+      e.preventDefault();
+      onPress();
+    },
+  };
 }
 
 export function Empty({ icon, children }: { icon: string; children: ReactNode }) {

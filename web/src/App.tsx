@@ -84,6 +84,7 @@ export function App() {
         {inviteMatch ? (
           <InviteScreen
             token={decodeURIComponent(inviteMatch[1])}
+            version={boot.version}
             onDone={() => {
               go("/chats", true);
               load();
@@ -93,6 +94,7 @@ export function App() {
         ) : resetMatch ? (
           <ResetScreen
             token={decodeURIComponent(resetMatch[1])}
+            version={boot.version}
             onDone={() => {
               go("/chats", true);
               load();
@@ -100,7 +102,7 @@ export function App() {
             onSignIn={() => go("/", true)}
           />
         ) : (
-          <AuthScreen setup={boot.setupNeeded} workspace={boot.workspace} hosted={boot.hosted ?? null} emailReset={!!boot.emailReset} onDone={load} />
+          <AuthScreen setup={boot.setupNeeded} workspace={boot.workspace} version={boot.version} hosted={boot.hosted ?? null} emailReset={!!boot.emailReset} onDone={load} />
         )}
       </>
     );

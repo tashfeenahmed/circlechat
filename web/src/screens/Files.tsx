@@ -1227,7 +1227,7 @@ export function FilesScreen({
                     </button>
                   </div>
                 ) : (
-                  "No files yet. Attach a file in any chat with the paperclip button, by pasting, or by dragging it in."
+                  "No files yet. Attach a file in any chat with the + button, by pasting, or by dragging it in."
                 )}
               </Empty>
             </div>

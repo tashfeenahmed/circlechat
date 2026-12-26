@@ -3,7 +3,7 @@
 import { useEffect, useState, type FormEvent, type ReactNode } from "react";
 import { api, type Memory } from "../api.ts";
 import { useBus, useStore } from "../store.tsx";
-import { AgentAv, Empty, Icon, Toggle, UserAv, shortWhen, hhmm } from "../ui/ui.tsx";
+import { AgentAv, Empty, Icon, Toggle, UserAv, shortWhen, hhmm, pressable } from "../ui/ui.tsx";
 import { ChatAvatar, chatTitle } from "./Chats.tsx";
 
 export function MemoryScreen({ filter, scopeId }: { filter: string; scopeId: string }) {
@@ -53,7 +53,7 @@ export function MemoryScreen({ filter, scopeId }: { filter: string; scopeId: str
   };
 
   const navRow = (key: string, on: boolean, icon: ReactNode, name: string, p: string, to: string) => (
-    <div key={key} className={"row-chat" + (on ? " on" : "")} onClick={() => go(to)}>
+    <div key={key} className={"row-chat" + (on ? " on" : "")} aria-current={on ? "page" : undefined} {...pressable(() => go(to))}>
       {icon}
       <div className="mid">
         <div className="t">

@@ -16,6 +16,7 @@ import {
   type InstructionVersionSummary,
   type Memory,
 } from "../api.ts";
+import { agentGreeting } from "../starters.ts";
 import { useBus, usePhone, useStore } from "../store.tsx";
 import { cropSquareAvatar } from "../ui/avatarCrop.ts";
 import { diffLines } from "../ui/diff.ts";
@@ -40,6 +41,7 @@ import {
   ago,
   dollars,
   hhmm,
+  pressable,
   statusLabel,
   tintVars,
   vis,
@@ -110,7 +112,7 @@ function AgentsList({ active }: { active?: string }) {
       </div>
       <div className="scroll" style={{ marginTop: 8 }}>
         {agents.map((a) => (
-          <div key={a.id} className={"row-chat" + (a.id === active ? " on" : "")} onClick={() => go(`/agents/${a.id}`)}>
+          <div key={a.id} className={"row-chat" + (a.id === active ? " on" : "")} aria-current={a.id === active ? "page" : undefined} {...pressable(() => go(`/agents/${a.id}`))}>
             <AgentAv a={a} size={48} />
             <div className="mid">
               <div className="t">
@@ -943,7 +945,7 @@ function NewSessionModal({ a, chats, onClose }: { a: Agent; chats: Chat[]; onClo
     <Modal title="New session" sub={`${a.name} forgets the conversation in that chat, but keeps its memory.`} onClose={onClose} width={460}>
       {chats.length === 0 && <div className="small muted">{a.name} isn't in any chat yet.</div>}
       {chats.map((c) => (
-        <div key={c.id} className="row-chat" style={{ margin: 0 }} onClick={() => start(c.id)}>
+        <div key={c.id} className="row-chat" style={{ margin: 0 }} {...pressable(() => start(c.id), "button")}>
           <ChatAvatar c={c} size={40} />
           <div className="mid">
             <div className="t">
@@ -1310,11 +1312,6 @@ export function TemplateGrid({
 }
 
 // ================================================================ add an agent
-const GREETINGS = (name: string, job: string, autonomy: Agent["autonomy"] = "ask") =>
-  `Hi everyone, I'm ${name || "your new agent"}!${job ? ` I'll help with ${job.toLowerCase()}.` : ""} ${
-    autonomy === "ask" ? "I'll ask before I change anything." : autonomy === "act" ? "I'll get on with it and tell you what I did." : "I'll work on my own and keep you posted."
-  }`;
-
 export function AddAgentScreen() {
   const { chats, agents, agent, path, go, fail, toast, reloadAgents, reloadChats, isBuilder, isAdmin, hosted } = useStore();
   const rnd = <T,>(l: T[]) => l[Math.floor(Math.random() * l.length)];
@@ -1841,7 +1838,7 @@ export function AddAgentScreen() {
               <Blob style={f.style} colour={f.colour} src={pendingAvatar?.previewUrl} size={40} />
               <div className="stackm">
                 <div className="bub agent tail" style={{ background: tint.tint }}>
-                  {GREETINGS(f.name, f.roleTitle, f.autonomy)}
+                  {agentGreeting(f.name, f.roleTitle, f.autonomy)}
                 </div>
               </div>
             </div>

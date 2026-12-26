@@ -38,15 +38,20 @@ function OAuthButtons({ providers, inviteToken }: { providers: OAuthProviderId[]
   );
 }
 
+/** "CircleChat 2.3", or only the name while the server has not said its version. */
+const productName = (version?: string) => `CircleChat ${/^\d+\.\d+/.exec(version ?? "")?.[0] ?? ""}`.trim();
+
 export function AuthScreen({
   setup,
   workspace,
+  version,
   hosted,
   emailReset = false,
   onDone,
 }: {
   setup: boolean;
   workspace: string;
+  version?: string;
   hosted?: { signInUrl: string } | null;
   emailReset?: boolean;
   onDone: () => void;
@@ -333,7 +338,7 @@ export function AuthScreen({
           <p className="small muted">{setup ? "Your server, your data." : `${workspace || "CircleChat"} · your server, your data`}</p>
         </form>
         )}
-        <p className="small muted">{hosted ? "CircleChat 2.1 · hosted by CircleChat Cloud in the EU · open source (AGPL-3.0)" : "CircleChat 2.1 · self-hosted · open source (AGPL-3.0)"}</p>
+        <p className="small muted">{productName(version)} · {hosted ? "hosted by CircleChat Cloud in the EU" : "self-hosted"} · open source (AGPL-3.0)</p>
       </div>
       <AuthSide />
     </div>
@@ -348,7 +353,7 @@ interface InviteInfo {
   email?: string;
 }
 
-export function InviteScreen({ token, onDone, onSignIn }: { token: string; onDone: () => void; onSignIn: () => void }) {
+export function InviteScreen({ token, version, onDone, onSignIn }: { token: string; version?: string; onDone: () => void; onSignIn: () => void }) {
   const oauthErrCode = new URLSearchParams(location.search).get("oauth_error") ?? "";
   const [info, setInfo] = useState<InviteInfo | null>(null);
   const [dead, setDead] = useState(false);
@@ -481,7 +486,7 @@ export function InviteScreen({ token, onDone, onSignIn }: { token: string; onDon
             </button>
           </form>
         )}
-        <p className="small muted">CircleChat 2.1 · open source (AGPL-3.0)</p>
+        <p className="small muted">{productName(version)} · open source (AGPL-3.0)</p>
       </div>
       <AuthSide />
     </div>
@@ -494,7 +499,7 @@ interface ResetInfo {
   workspace: string;
 }
 
-export function ResetScreen({ token, onDone, onSignIn }: { token: string; onDone: () => void; onSignIn: () => void }) {
+export function ResetScreen({ token, version, onDone, onSignIn }: { token: string; version?: string; onDone: () => void; onSignIn: () => void }) {
   const [info, setInfo] = useState<ResetInfo | null>(null);
   const [dead, setDead] = useState(false);
   const [loading, setLoading] = useState(true);
@@ -588,7 +593,7 @@ export function ResetScreen({ token, onDone, onSignIn }: { token: string; onDone
             </button>
           </form>
         )}
-        <p className="small muted">CircleChat 2.1 · open source (AGPL-3.0)</p>
+        <p className="small muted">{productName(version)} · open source (AGPL-3.0)</p>
       </div>
       <AuthSide />
     </div>

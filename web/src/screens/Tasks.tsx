@@ -5,7 +5,7 @@ import { api, type Agent, type Task, type TaskComment, type TaskPriority } from 
 import { useBus, useStore } from "../store.tsx";
 import { AgentAv, Empty, Icon, PriorityMark, UserAv, WorkingMark, dayLabel } from "../ui/ui.tsx";
 import { Markdown } from "../ui/Markdown.tsx";
-import { MentionPopover, TaskBox, chatTitle, detectMentionQuery, filterMentionAgents, type MentionQuery } from "./Chats.tsx";
+import { MentionPopover, TaskBox, chatTitle, detectMentionQuery, filterMentionAgents, mentionAria, type MentionQuery } from "./Chats.tsx";
 
 const COLUMNS: [string, Task["status"][]][] = [
   ["Needs you", ["needs_you"]],
@@ -15,13 +15,18 @@ const COLUMNS: [string, Task["status"][]][] = [
 ];
 
 const PRIO_RANK: Record<string, number> = { urgent: 0, high: 1, medium: 2, low: 3, "": 4 };
-const sortTasks = (list: Task[]) =>
-  list.slice().sort((a, b) => {
+/** Most urgent first, then newest first. The steps of one plan stay together, in the plan's order. */
+const sortTasks = (list: Task[]) => {
+  const planAt = new Map<string, number>();
+  for (const t of list) if (t.planId) planAt.set(t.planId, Math.min(t.createdAt, planAt.get(t.planId) ?? Infinity));
+  const at = (t: Task) => planAt.get(t.planId) ?? t.createdAt;
+  return list.slice().sort((a, b) => {
     const pa = PRIO_RANK[a.priority ?? ""] ?? 4;
     const pb = PRIO_RANK[b.priority ?? ""] ?? 4;
     if (pa !== pb) return pa - pb;
-    return b.createdAt - a.createdAt;
+    return at(b) - at(a) || a.planId.localeCompare(b.planId) || a.createdAt - b.createdAt;
   });
+};
 
 export function TasksScreen({ chatId, taskId }: { chatId?: string; taskId?: string }) {
   const { chats, agent, user, go, fail } = useStore();
@@ -647,6 +652,7 @@ function TaskDetailPanel({ taskId, onClose }: { taskId: string; onClose: () => v
             value={commentText}
             placeholder={task.assigneeType === "agent" && agent(task.assigneeId) ? `Add a comment. Mention @${agent(task.assigneeId)!.handle} to wake them…` : "Add a comment…"}
             aria-label="Add a comment"
+            {...mentionAria(!!mention && matches.length > 0, sel)}
             onChange={(e) => {
               setCommentText(e.target.value);
               detect(e.target.value, e.target.selectionStart);

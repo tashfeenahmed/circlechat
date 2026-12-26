@@ -3,7 +3,7 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { api, type Agent, type Chat, type MessageFile, type Task } from "../api.ts";
 import { useStore } from "../store.tsx";
-import { AgentAv, Empty, Filters, Icon, UserAv, shortWhen } from "../ui/ui.tsx";
+import { AgentAv, Empty, Filters, Icon, UserAv, pressable, shortWhen } from "../ui/ui.tsx";
 import { ChatAvatar, TaskBox, chatTitle } from "./Chats.tsx";
 
 interface Results {
@@ -87,7 +87,7 @@ export function SearchScreen({ q: initial }: { q: string }) {
               <div className="sect">Agents</div>
               <div style={{ display: "grid", gridTemplateColumns: "repeat(3, 1fr)", gap: 10 }}>
                 {r.agents.map((a) => (
-                  <div key={a.id} className="group row" style={{ padding: "12px 14px", gap: 10, cursor: "pointer" }} onClick={() => go(`/agents/${a.id}`)}>
+                  <div key={a.id} className="group row" style={{ padding: "12px 14px", gap: 10, cursor: "pointer" }} {...pressable(() => go(`/agents/${a.id}`))}>
                     <AgentAv a={agent(a.id) ?? a} size={40} />
                     <div style={{ minWidth: 0 }}>
                       <b style={{ fontWeight: 600 }}>{hl(a.name, q)}</b>
@@ -103,7 +103,7 @@ export function SearchScreen({ q: initial }: { q: string }) {
               <div className="sect">Chats</div>
               <div className="group">
                 {r.chats.map((c) => (
-                  <div key={c.id} className="row-chat" style={{ margin: 0 }} onClick={() => go(`/chats/${c.id}`)}>
+                  <div key={c.id} className="row-chat" style={{ margin: 0 }} {...pressable(() => go(`/chats/${c.id}`))}>
                     <ChatAvatar c={c} />
                     <div className="mid">
                       <div className="t">
@@ -126,7 +126,7 @@ export function SearchScreen({ q: initial }: { q: string }) {
                   const a = m.authorType === "agent" ? agent(m.authorId) : undefined;
                   const who = a ? a.name : m.authorType === "user" ? (m.authorId === me.id ? "You" : (user(m.authorId)?.name ?? "someone")) : "CircleChat";
                   return (
-                    <div key={m.id} className="it" style={{ alignItems: "flex-start", cursor: "pointer" }} onClick={() => go(`/chats/${m.chatId}`)}>
+                    <div key={m.id} className="it" style={{ alignItems: "flex-start", cursor: "pointer" }} {...pressable(() => go(`/chats/${m.chatId}`))}>
                       {a ? (
                         <AgentAv a={a} size={38} dot={false} />
                       ) : m.authorType === "user" ? (
@@ -167,7 +167,9 @@ export function SearchScreen({ q: initial }: { q: string }) {
                   return (
                     <li key={t.id} style={{ padding: "8px 0", borderTop: i ? "1px solid var(--line)" : undefined, cursor: "pointer" }} onClick={() => go(`/tasks/${t.chatId}`)}>
                       <TaskBox t={t} />
-                      <span className={t.status === "done" ? "done-t" : ""}>{hl(t.title, q)}</span>
+                      <span className={t.status === "done" ? "done-t" : ""} {...pressable(() => go(`/tasks/${t.chatId}`))}>
+                        {hl(t.title, q)}
+                      </span>
                       <span className="who small muted">{c ? chatTitle(c, agent) : ""}</span>
                     </li>
                   );

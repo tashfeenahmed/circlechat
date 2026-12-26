@@ -3,7 +3,7 @@
 import { useEffect, useState } from "react";
 import { api, type Approval } from "../api.ts";
 import { useBus, useStore, isPhone } from "../store.tsx";
-import { AgentAv, Empty, Filters, Icon, shortWhen, hhmm, ago } from "../ui/ui.tsx";
+import { AgentAv, Empty, Filters, Icon, shortWhen, hhmm, ago, pressable } from "../ui/ui.tsx";
 import { SkillCard } from "../ui/skillParts.tsx";
 import { decide, decisionText, chatTitle } from "./Chats.tsx";
 
@@ -56,7 +56,7 @@ export function NeedsScreen({ id }: { id?: string }) {
             const a = agent(ap.agentId);
             const c = chat(ap.chatId);
             return (
-              <div key={ap.id} className={"row-chat" + (ap.id === id ? " on" : "")} onClick={() => go(`/needs/${ap.id}`)}>
+              <div key={ap.id} className={"row-chat" + (ap.id === id ? " on" : "")} aria-current={ap.id === id ? "page" : undefined} {...pressable(() => go(`/needs/${ap.id}`))}>
                 <AgentAv a={a} />
                 <div className="mid">
                   <div className="t">
