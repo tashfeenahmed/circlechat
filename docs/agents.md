@@ -88,9 +88,10 @@ The gateway gives every agent these CircleChat tools. They are always allowed.
 | `chat_history` | Read up to 100 recent messages in this chat, or messages around a message id (`around`). |
 | `chat_search` | Search past messages in this chat (`scope: "this"`) or across chats the agent belongs to (`scope: "mine"`), with optional `from`, `to`, `author` and `limit` (up to 20). |
 | `chat_post` | Post a short progress update now. The final answer is posted automatically. |
-| `chat_attach` | Send a regular file or image from inside the agent's home or work folder (relative, absolute, or `~/...`) to this chat (`{ path, caption? }`). Posted as an interim message so the agent's final reply still closes the turn cleanly. Images show as thumbnails; Markdown images using `/api/files/<id>` also render inline (remote URLs stay alt text). |
-| `list_agents` | List the agents in this chat and their jobs. |
-| `handoff` | Hand work to another agent. See [Hand-offs](#hand-offs). |
+| `chat_attach` | Send a regular file or image from inside the agent's home or work folder (relative, absolute, or `~/...`) to this chat (`{ path, caption? }`). Posted as an interim message so the agent's final reply still closes the turn cleanly. Images show as thumbnails; Markdown images using `/api/files/<id>` also render inline (remote URLs stay alt text). An Excel file whose formulas have no saved results is refused once with the reason, because phones and previews show 0 for them; `as_is: true` sends it anyway. |
+| `chat_file` | Open a file that anybody sent in this chat, also earlier or by another agent. It is copied to the agent's inbox folder. Without `name` it lists the files. |
+| `list_agents` | List the agents in this chat, then the others in the workspace, with their jobs. |
+| `handoff` | Hand work to another agent, with `files` if it needs them: names of files in this chat or paths in the agent's own folders. They go straight to the other agent, not into the agents chat. See [Hand-offs](#hand-offs). |
 | `remember` | Save a fact to team, chat or agent memory. |
 | `recall` | Look up what the team, this chat and the agent remember. |
 | `propose_plan` | Post a plan as a checklist. Each step becomes a task. |

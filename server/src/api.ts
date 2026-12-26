@@ -2582,6 +2582,9 @@ export function buildApi(app: App): Hono<Env> {
       throw new HttpError(404, "no such file");
     }
     if (!existsSync(diskPath)) throw new HttpError(404, "file missing");
+    // The browser may keep the file but must ask each time: somebody else may use this browser, or the person left the chat.
+    const cache = { "cache-control": "private, no-cache", etag: `"${f.sha256}"` };
+    if (f.sha256 && (c.req.header("if-none-match") ?? "").includes(f.sha256)) return new Response(null, { status: 304, headers: cache });
     const st = statSync(diskPath);
     const inline = INLINE_IMAGE_MIMES.has(f.mime) && c.req.query("download") !== "1";
     const stream = Readable.toWeb(createReadStream(diskPath)) as unknown as ReadableStream;
@@ -2592,7 +2595,7 @@ export function buildApi(app: App): Hono<Env> {
         "content-disposition": contentDisposition(inline ? "inline" : "attachment", f.name),
         "content-length": String(st.size),
         "x-content-type-options": "nosniff",
-        "cache-control": "private, max-age=3600",
+        ...cache,
       },
     });
   });

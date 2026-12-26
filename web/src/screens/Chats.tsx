@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Chat list, conversation, composer with @mentions, group info drawer, new chat.
 import { EventLogo, eventSettingsText } from "./Events.tsx";
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ClipboardEvent as RCE, type CSSProperties, type DragEvent as RDE, type KeyboardEvent as RKE, type MutableRefObject, type ReactNode, type TouchEvent as RTE } from "react";
+import { Fragment, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ClipboardEvent as RCE, type CSSProperties, type DragEvent as RDE, type KeyboardEvent as RKE, type MutableRefObject, type ReactNode, type TouchEvent as RTE } from "react";
 import { api, loadTemplates, uploadChatFile, type Agent, type AgentTemplate, type AppEvent, type Approval, type Chat, type Doing, type Member, type Message, type MessageFile, type ReactionSummary, type Schedule, type Task } from "../api.ts";
+import { attachmentKey, changeAttachments, dropAttachments, nextAttachmentId, onAttachments, pendingAttachments, shortFileName, type PendingAttachment } from "../attachments.ts";
 import { clampDraft, MAX_DRAFT_LEN } from "../drafts.ts";
 import { firstPhoneChat, isOwnWords, openedChatBefore, pickInitialChat, rememberChatOpened, startersToShow, type StarterTask } from "../starters.ts";
 import { useBus, useStore, isPhone, usePhone } from "../store.tsx";
@@ -1887,7 +1888,7 @@ function Bubble({
                       <Icon n="file" size="sm" />
                     </span>
                     <span className="file-chip-info">
-                      <span className="file-chip-name">{f.name}</span>
+                      <span className="file-chip-name"><FileName name={f.name} /></span>
                       <span className="file-chip-size">{formatBytes(f.size)}</span>
                     </span>
                     <span className="file-chip-dl" aria-hidden="true">
@@ -2601,7 +2602,7 @@ function EmailCard({ m, onOpenLightbox }: { m: Message; onOpenLightbox: (images:
                   <Icon n="file" size="sm" />
                 </span>
                 <span className="file-chip-info">
-                  <span className="file-chip-name">{f.name}</span>
+                  <span className="file-chip-name"><FileName name={f.name} /></span>
                   <span className="file-chip-size">{formatBytes(f.size)}</span>
                 </span>
                 <span className="file-chip-dl" aria-hidden="true">
@@ -2615,7 +2616,7 @@ function EmailCard({ m, onOpenLightbox }: { m: Message; onOpenLightbox: (images:
                   <Icon n="file" size="sm" />
                 </span>
                 <span className="file-chip-info">
-                  <span className="file-chip-name">{s.name}</span>
+                  <span className="file-chip-name"><FileName name={s.name} /></span>
                   <span className="file-chip-size">{s.reason || "too large"}</span>
                 </span>
               </span>
@@ -3005,20 +3006,17 @@ export function MentionPopover({
   );
 }
 
-// ---------------------------------------------------------------- composer
-interface PendingAttachment {
-  localId: string;
-  name: string;
-  size: number;
-  isImage: boolean;
-  previewUrl?: string;
-  status: "uploading" | "ready" | "error";
-  progress: number;
-  uploaded?: MessageFile;
-  error?: string;
-  abort?: () => void;
+/** A file name that breaks after "_", "-" or "…" when it needs two lines, not inside "v2.pdf". */
+function FileName({ name }: { name: string }) {
+  return (shortFileName(name).match(/[^_…-]*[_…-]|[^_…-]+$/g) ?? []).map((part, i) => (
+    <Fragment key={i}>
+      {i > 0 && <wbr />}
+      {part}
+    </Fragment>
+  ));
 }
 
+// ---------------------------------------------------------------- composer
 const MAX_ATTACHMENTS = 10;
 
 function Composer({
@@ -3049,7 +3047,8 @@ function Composer({
   const [mention, setMention] = useState<MentionQuery | null>(null);
   const [plusOpen, setPlusOpen] = useState(false);
   const [sel, setSel] = useState(0);
-  const [attachments, setAttachments] = useState<PendingAttachment[]>([]);
+  const attKey = attachmentKey(me.id, chat.id);
+  const attachments = useSyncExternalStore(onAttachments, () => pendingAttachments(attKey));
   const [dictSnap, setDictSnap] = useState<DictationSnapshot>({ phase: "idle", listening: false, transcribing: false, elapsedMs: 0, interim: "", error: "" });
   const [micNotice, setMicNotice] = useState(false);
   const ta = useRef<HTMLTextAreaElement>(null);
@@ -3058,33 +3057,22 @@ function Composer({
   const plusBtnRef = useRef<HTMLButtonElement>(null);
   const plusMenuRef = useRef<HTMLDivElement>(null);
   const plusItemRefs = useRef<(HTMLButtonElement | null)[]>([]);
-  const attachmentsRef = useRef(attachments);
-  attachmentsRef.current = attachments;
   const textRef = useRef(text);
   textRef.current = text;
   const selRef = useRef<{ start: number; end: number }>({ start: text.length, end: text.length });
   const pendingFocusCaretRef = useRef<number | null>(null);
   const dictRef = useRef<DictationController | null>(null);
   const micMonitorRef = useRef<MicLevelMonitor | null>(null);
-  const seqRef = useRef(0);
   const canDictate = useMemo(() => isSpeechRecognitionSupported(), []);
 
   useEffect(() => {
     if (replyTo) ta.current?.focus();
   }, [replyTo]);
 
-  useEffect(() => {
-    return () => {
-      for (const a of attachmentsRef.current) {
-        a.abort?.();
-        if (a.previewUrl) URL.revokeObjectURL(a.previewUrl);
-      }
-    };
-  }, []);
-
   const addFiles = useCallback(
     (incoming: File[]) => {
-      const slots = MAX_ATTACHMENTS - attachmentsRef.current.length;
+      const setAttachments = (change: (cur: PendingAttachment[]) => PendingAttachment[]) => changeAttachments(attKey, change);
+      const slots = MAX_ATTACHMENTS - pendingAttachments(attKey).length;
       if (slots <= 0) {
         toast(`You can attach up to ${MAX_ATTACHMENTS} files per message`, true);
         return;
@@ -3092,7 +3080,7 @@ function Composer({
       const list = incoming.slice(0, slots);
       if (incoming.length > slots) toast(`Only the first ${slots} file${slots === 1 ? "" : "s"} were added (max ${MAX_ATTACHMENTS})`, true);
       for (const file of list) {
-        const localId = `att-${++seqRef.current}`;
+        const localId = nextAttachmentId();
         const isImg = isImageMime(file.type);
         const previewUrl = isImg ? URL.createObjectURL(file) : undefined;
         const job = uploadChatFile(chat.id, file, (pct) => {
@@ -3139,7 +3127,7 @@ function Composer({
           });
       }
     },
-    [chat.id, toast],
+    [attKey, chat.id, toast],
   );
 
   useEffect(() => {
@@ -3149,14 +3137,7 @@ function Composer({
     };
   }, [addFiles, addFilesRef]);
 
-  const removeAttachment = (localId: string) => {
-    const target = attachmentsRef.current.find((a) => a.localId === localId);
-    if (target) {
-      target.abort?.();
-      if (target.previewUrl) URL.revokeObjectURL(target.previewUrl);
-    }
-    setAttachments((cur) => cur.filter((a) => a.localId !== localId));
-  };
+  const removeAttachment = (localId: string) => dropAttachments(attKey, localId);
 
   const onPaste = (e: RCE<HTMLTextAreaElement>) => {
     const items = Array.from(e.clipboardData?.items ?? []);
@@ -3451,8 +3432,7 @@ function Composer({
       setMention(null);
       slash.close();
       setTypingDraftChatId("");
-      for (const a of attachmentsRef.current) if (a.previewUrl) URL.revokeObjectURL(a.previewUrl);
-      setAttachments([]);
+      dropAttachments(attKey);
       onCancelReply();
     } catch (e) {
       fail(e);
@@ -3550,7 +3530,7 @@ function Composer({
               )}
               <div className="attach-meta">
                 <span className="attach-name" title={att.name}>
-                  {att.name}
+                  <FileName name={att.name} />
                 </span>
                 <span className="attach-sub">
                   {att.status === "uploading"

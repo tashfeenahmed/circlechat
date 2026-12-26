@@ -5,6 +5,7 @@ import { mkdirSync, existsSync, readFileSync, lstatSync, unlinkSync, openSync, r
 import { join, resolve, dirname, relative, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createRequire } from "node:module";
+import { cleanFileName, fileDiskPath } from "../files.ts";
 
 const here = dirname(fileURLToPath(import.meta.url));
 export const REPO_ROOT = resolve(here, "../../..");
@@ -109,6 +110,15 @@ export function copyFileInHome(home: string, destPath: string, srcPath: string):
     closeSync(srcFd);
     closeSync(dstFd);
   }
+}
+
+/** Copy a chat file into the agent's inbox folder for this chat. Returns the path as the agent sees it. */
+export function putInInbox(dataDir: string, agent: { id: string; sandbox: "docker" | "local" }, chatId: string, file: { id: string; name: string }): string {
+  const { home } = agentDirs(dataDir, agent.id);
+  const rel = `inbox/${chatId}/${file.id}-${cleanFileName(file.name)}`;
+  const dest = join(home, rel);
+  copyFileInHome(home, dest, fileDiskPath(dataDir, file.id));
+  return agent.sandbox === "docker" ? `/home/agent/${rel}` : dest;
 }
 
 function openWriteInHome(home: string, path: string): number {

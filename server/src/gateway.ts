@@ -17,11 +17,22 @@ import { id, token, Vault } from "./crypto.ts";
 import { appendToolCall } from "./toollog.ts";
 import { connectionHeaders, formEncode, preset, isOAuthAppPreset } from "./apps.ts";
 import { OAuthInvalidGrantError, getDecryptedOAuthProvider, refreshAccessToken, type OAuthProviderId } from "./oauth.ts";
-import { searchTerms, snippetAround, toMessageFileMeta, type Services, type Agent } from "./services.ts";
+import { searchTerms, snippetAround, toMessageFileMeta, type Services, type Agent, type FileRecord } from "./services.ts";
 import { describeTriggerSchedule, formatInZone, nextTriggerRunAt, watchSummary, type Triggers } from "./triggers.ts";
 import { WATCH_INTERVALS } from "./watch.ts";
-import { agentDirs } from "./agents/engines.ts";
-import { saveFromAgentHome, readFromAgentHome, maxUploadBytes, formatBytes, MAX_FILES_PER_MESSAGE } from "./files.ts";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
+import { agentDirs, putInInbox, writeInHome } from "./agents/engines.ts";
+import {
+  saveFromAgentHome,
+  readFromAgentHome,
+  removeFileOnDisk,
+  fileDiskPath,
+  formulasWithoutResult,
+  maxUploadBytes,
+  formatBytes,
+  MAX_FILES_PER_MESSAGE,
+} from "./files.ts";
 import { replaceMarkdownSection, MAX_PAGE_BODY, type PageStore } from "./pages.ts";
 import type { SkillStore } from "./skills.ts";
 import { skillTools } from "./skillsTools.ts";
@@ -456,6 +467,36 @@ export class Gateway {
     return tools.filter((t) => this.decide(t, ctx.chatId, ctx.agent.autonomy) !== "off");
   }
 
+  /** The newest file with this name that the agent can open here. Part of a name is enough when only one file fits. */
+  private findChatFile(ctx: CallContext, name: string): FileRecord | undefined {
+    const files = this.svc.filesForAgent(ctx.agent.id, ctx.chatId);
+    const want = name.trim().replace(/^.*\//, "").toLowerCase();
+    if (!want) return undefined;
+    const exact = files.find((f) => f.name.toLowerCase() === want || f.id === name.trim());
+    if (exact) return exact;
+    const part = files.filter((f) => f.name.toLowerCase().includes(want));
+    return new Set(part.map((f) => f.name)).size === 1 ? part[0] : undefined;
+  }
+
+  /** Copy a file of this chat, or one the agent made, into another agent's inbox. Returns the path there. */
+  private giveFile(ctx: CallContext, to: Agent, chatId: string, name: string): string {
+    const dataDir = this.opts.dataDir;
+    if (!dataDir) throw new Error("file storage is not configured");
+    const own = agentDirs(dataDir, ctx.agent.id).home;
+    let made: { name: string; data: Buffer };
+    try {
+      made = readFromAgentHome(own, ctx.agent.sandbox, name, this.opts.maxUploadBytes ?? maxUploadBytes());
+    } catch (e) {
+      const f = this.findChatFile(ctx, name);
+      if (f) return putInInbox(dataDir, to, chatId, f);
+      throw new Error(`Nothing was handed over. ${name.slice(0, 200)}: ${(e as Error).message}`);
+    }
+    const rel = `inbox/${chatId}/${id("f_")}-${made.name}`;
+    const { home } = agentDirs(dataDir, to.id);
+    writeInHome(home, join(home, rel), made.data);
+    return to.sandbox === "docker" ? `/home/agent/${rel}` : join(home, rel);
+  }
+
   private coreTools(): ToolDef[] {
     const svc = this.svc;
     return [
@@ -586,7 +627,14 @@ export class Gateway {
         name: "chat_attach",
         category: "core",
         description: "Send a file or image from your home folder to this chat (pass a path relative to your home or work folder, e.g. 'scores.csv' or 'work/chart.png').",
-        inputSchema: S({ path: str("path to a file inside your home or work folder"), caption: str("optional message text") }, ["path"]),
+        inputSchema: S(
+          {
+            path: str("path to a file inside your home or work folder"),
+            caption: str("optional message text"),
+            as_is: { type: "boolean", description: "send an Excel file although its formulas have no saved results" },
+          },
+          ["path"],
+        ),
         run: async (a, ctx) => {
           if (!this.opts.dataDir) throw new Error("file storage is not configured");
           const { home } = agentDirs(this.opts.dataDir, ctx.agent.id);
@@ -599,6 +647,15 @@ export class Gateway {
             fid,
             this.opts.maxUploadBytes ?? maxUploadBytes(),
           );
+          if (a.as_is !== true && /\.xls[xm]$/i.test(saved.name)) {
+            const n = formulasWithoutResult(readFileSync(fileDiskPath(this.opts.dataDir, fid)));
+            if (n) {
+              removeFileOnDisk(this.opts.dataDir, fid);
+              throw new Error(
+                `Not sent yet: ${n} ${n === 1 ? "formula has" : "formulas have"} no saved result, so a phone or a preview shows them empty or as 0. Work out each result and save it with its formula (xlsxwriter: write_formula(cell, formula, format, result). openpyxl can't: after saving, put the results into the <v> of these cells in xl/worksheets/*.xml). Keep the formulas and the file name, then attach it again. If all results really are 0 or you must not change the file, pass as_is: true.`,
+              );
+            }
+          }
           const rec = svc.insertFile({
             id: fid,
             chatId: ctx.chatId,
@@ -625,27 +682,57 @@ export class Gateway {
         },
       },
       {
+        name: "chat_file",
+        category: "core",
+        description:
+          "Open a file that anybody sent in this chat, also earlier or by another agent (chat_history shows them as [files: name]). It is copied to your inbox folder and you get the path. Without a name you get the list of files.",
+        inputSchema: S({ name: str("file name as shown in the chat; leave out for the list") }),
+        run: async (a, ctx) => {
+          if (!this.opts.dataDir) throw new Error("file storage is not configured");
+          const about = (f: FileRecord) => `${f.name} (${formatBytes(f.size)}, from ${this.authorName(f.uploaderType, f.uploaderId)}, ${new Date(f.createdAt).toISOString()})`;
+          if (!String(a.name ?? "").trim()) {
+            const files = svc.filesForAgent(ctx.agent.id, ctx.chatId);
+            return files.slice(0, 50).map((f) => `- ${about(f)}`).join("\n") || "No files were sent in this chat.";
+          }
+          const f = this.findChatFile(ctx, String(a.name));
+          if (!f) throw new Error(`No file called "${String(a.name).slice(0, 200)}" in this chat. Call chat_file without a name for the list.`);
+          return `${about(f)} is now at ${putInInbox(this.opts.dataDir, ctx.agent, ctx.chatId, f)}`;
+        },
+      },
+      {
         name: "list_agents",
         category: "core",
-        description: "List the agents in this chat and what they do.",
+        description: "List the agents you can work with and what they do. You can hand work to all of them, also to those who are not in this chat.",
         inputSchema: S({}),
-        run: async (_a, ctx) =>
-          svc
-            .chatAgents(ctx.chatId)
-            .map((x) => `@${x.handle}: ${x.name}, ${x.roleTitle}`)
-            .join("\n"),
+        run: async (_a, ctx) => {
+          const line = (x: Agent) => `@${x.handle}: ${x.name}, ${x.roleTitle}`;
+          const here = svc.chatAgents(ctx.chatId);
+          const others = svc.agents().filter((x) => !here.some((y) => y.id === x.id));
+          return [...here.map(line), ...(others.length ? ["Not in this chat, reach them with handoff:", ...others.map(line)] : [])].join("\n");
+        },
       },
       {
         name: "handoff",
         category: "core",
         description: "Hand a piece of work to another agent. They get your message in their own session and reply in the visible agents chat.",
-        inputSchema: S({ agent: str("handle of the agent, e.g. pip"), message: str("what you need, with context") }, ["agent", "message"]),
+        inputSchema: S(
+          {
+            agent: str("handle of the agent, e.g. pip"),
+            message: str("what you need, with context"),
+            files: { type: "array", items: { type: "string" }, description: "optional files they need: names of files in this chat, or paths in your home or work folder" },
+          },
+          ["agent", "message"],
+        ),
         run: async (a, ctx) => {
           const target = svc.agent(String(a.agent).replace(/^@/, ""));
           if (!target) return `No agent called @${a.agent}`;
           if (target.id === ctx.agent.id) return "You can't hand off to yourself.";
           const hop = this.currentHop(ctx) + 1;
           const backChat = svc.agentsChat(ctx.agent.id, target.id);
+          // Everybody can read the agents chat, so the files go straight to the other agent and not into that chat.
+          const names = (Array.isArray(a.files) ? a.files : []).map(String).slice(0, MAX_FILES_PER_MESSAGE);
+          const paths = names.map((n) => this.giveFile(ctx, target, backChat, n));
+          const text = paths.length ? `${a.message}\n\nAttached files (in your home folder):\n${paths.map((p) => `- ${p}`).join("\n")}` : String(a.message);
           svc.insertMessage({
             chatId: ctx.chatId,
             authorType: "system",
@@ -667,7 +754,7 @@ export class Gateway {
             chatId: backChat,
             fromType: "agent",
             fromId: ctx.agent.id,
-            text: String(a.message),
+            text,
             hop,
             goalId: this.currentGoal(ctx),
           });

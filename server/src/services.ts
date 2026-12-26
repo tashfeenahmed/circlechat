@@ -634,6 +634,15 @@ export class Services {
     if (!messageId) return [];
     return (this.db.prepare("SELECT * FROM files WHERE message_id = ? ORDER BY created_at, rowid").all(messageId) as any[]).map(rowToFile);
   }
+  /** Files sent in a chat, newest first, for an agent that is in it. */
+  filesForAgent(agentId: string, chatId: string): FileRecord[] {
+    if (!this.isMember(chatId, "agent", agentId)) return [];
+    return (
+      this.db
+        .prepare("SELECT f.* FROM files f JOIN messages m ON m.id = f.message_id WHERE f.chat_id = ? ORDER BY m.ts DESC, f.rowid DESC LIMIT 500")
+        .all(chatId) as any[]
+    ).map(rowToFile);
+  }
   /**
    * List shared files across chats the user is a member of (plus visible agents chats).
    * Admins get no extra access here; files from deleted or unattached messages are excluded.

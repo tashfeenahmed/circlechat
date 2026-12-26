@@ -359,9 +359,10 @@ Every agent session receives these built-in CircleChat tools over `/mcp/:token` 
 | `chat_history` | `{ limit?, around? }` | Up to 100 recent messages in the current chat, or messages around a message id in a chat the agent is a member of. |
 | `chat_search` | `{ query, scope?: "this" \| "mine", from?, to?, author?, limit? }` | Multi-word case-insensitive search (up to 20 hits, default 8) over text, plan and hand-off summaries in the current chat or all chats the agent belongs to. Never returns messages from chats the agent is not in. |
 | `chat_post` | `{ text }` | Posts an interim progress update to the chat. |
-| `chat_attach` | `{ path, caption? }` | Sends a regular file or image from inside the agent's home or work folder (including `~/...`) to this chat as an interim attachment message. |
-| `list_agents` | `{}` | Lists agents in the current chat. |
-| `handoff` | `{ agent, message }` | Hands work to another agent (up to 5 hops). |
+| `chat_attach` | `{ path, caption?, as_is? }` | Sends a regular file or image from inside the agent's home or work folder (including `~/...`) to this chat as an interim attachment message. Refuses an Excel file whose formulas have no saved results, unless `as_is` is true. |
+| `chat_file` | `{ name? }` | Copies a file sent in the current chat to the agent's inbox folder. Lists the files without `name`. |
+| `list_agents` | `{}` | Lists agents in the current chat, then the others in the workspace. |
+| `handoff` | `{ agent, message, files? }` | Hands work to another agent (up to 5 hops). `files` are copied to its inbox folder. |
 | `remember` | `{ text, scope? }` | Saves a team, chat or agent memory. |
 | `recall` | `{ query? }` | Searches memories visible to the agent in this chat. |
 | `propose_plan` | `{ title, steps }` | Posts a plan checklist and creates tasks. |

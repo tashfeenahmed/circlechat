@@ -14,6 +14,12 @@ All notable changes to CircleChat are listed here. The format follows [Keep a Ch
 ### Fixed
 
 - **Hosting page:** "Updating" and "Last backup" change by themselves when the work is done. Before, they stayed until you loaded the page again.
+- **Every agent in a group can open the files there:** ask one agent about a file you gave to another one, or let an agent check what another agent made. Before, it asked you to send the file again. Agents also give files along when they hand work to each other, and they know the agents who are not in the chat.
+- **Excel files from agents show their numbers on a phone:** formulas are now sent together with their results. Before, previews on phones and in mail showed 0 until Excel opened the file.
+- **File names keep their end:** you can tell `Quote_v2.docx` from `Quote_v2.xlsx` in a chat, also on a phone.
+- **Files you have attached but not sent yet stay** when you look into another chat first.
+- **A file dropped next to the chat** no longer replaces CircleChat with that file.
+- **Shared computers:** the browser asks CircleChat each time before it shows a file it kept. Before, the next person to sign in on the same browser could open a file from it for up to an hour, if they knew its address.
 - **Workspace that doesn't answer:** the browser no longer says "You are offline" when your internet works. The page opens the workspace by itself when it is back, and hosted workspaces get a link to their page in CircleChat Cloud.
 - **A group message always reaches an agent:** a message that names nobody goes to an agent that is ready when none has spoken in the group yet. Before, nobody answered. When the chosen agent can't start, another one in the group answers, and the chat says so.
 - **OpenClaw starts again after a restart or an update:** it took its own removed container for a running one and refused to start for 90 seconds. It also has more time to start on a small server, and gets its first message only when it is ready. No new image is needed.

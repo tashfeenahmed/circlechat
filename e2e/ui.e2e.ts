@@ -681,6 +681,43 @@ test("attach files and images in chat, open lightbox, and search by file name", 
   }
 });
 
+test("files wait in the message box while you look into another chat, long names stay different, a stray drop is ignored", async () => {
+  const pip = (await api.get("/api/agents")).json.agents.find((a: any) => a.handle === "pip");
+  const chat = (await api.post("/api/chats", { name: "Quotes Room", agents: [pip.id] })).json.chat;
+  await api.post("/api/chats", { name: "Another Room", agents: [pip.id] });
+  await page.goto(`${h.url}/chats/${chat.id}`, { waitUntil: "networkidle0" });
+  const names = ["docx", "xlsx"].map((e) => `Quote_for_the_large_garden_in_Douglas_with_gravel_path_v2.${e}`);
+  await page.waitForSelector('textarea[aria-label="Message"]');
+  // dropped into the chat: attached. Dropped next to it: nothing happens, and the browser does not open the file.
+  const drop = (selector: string, files: string[]) =>
+    page.$eval(
+      selector,
+      (el, files) => {
+        const data = new DataTransfer();
+        for (const n of files) data.items.add(new File(["x"], n));
+        return el.dispatchEvent(new DragEvent("drop", { dataTransfer: data, bubbles: true, cancelable: true }));
+      },
+      files,
+    );
+  assert.equal(await drop(".row-chat", ["stray.txt"]), false, "the browser is told not to open it");
+  await drop('textarea[aria-label="Message"]', names);
+  const waiting = () => page.$$eval(".attach-bar .attach-item", (els) => els.map((e) => (e as HTMLElement).innerText));
+  await waitFor(async () => (await waiting()).filter((t) => / B/.test(t)).length === 2, "two uploaded files, without the stray one");
+  const open = (name: string) => page.$$eval(".row-chat", (els, name) => (els.find((e) => (e as HTMLElement).innerText.includes(name)) as HTMLElement).click(), name);
+  await open("Another Room");
+  await waitFor(async () => (await waiting()).length === 0, "the other chat has an empty box");
+  await open("Quotes Room");
+  await waitFor(async () => (await waiting()).length === 2, "the files are still there");
+  await page.type('textarea[aria-label="Message"]', "Both quotes");
+  await page.keyboard.press("Enter");
+  await waitFor(async () => (await page.$$(".att-files .file-chip")).length === 2, "both files sent");
+  assert.equal((await waiting()).length, 0, "the box is empty after sending");
+  const shown = await page.$$eval(".file-chip-name", (els) => els.map((e) => ({ text: (e as HTMLElement).innerText, cut: e.scrollWidth > e.clientWidth })));
+  assert.match(shown[0].text, /v2\.docx$/);
+  assert.match(shown[1].text, /v2\.xlsx$/);
+  assert.ok(shown.every((x) => !x.cut), "nothing is cut off");
+});
+
 test("agent Markdown renders local /api/files images as thumbnails with lightbox, never remote URLs", async () => {
   const pip = (await api.get("/api/agents")).json.agents.find((a: any) => a.handle === "pip");
   const chat = (await api.post("/api/chats", { name: "Agent Images", agents: [pip.id] })).json.chat;

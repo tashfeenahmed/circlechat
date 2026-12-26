@@ -10,7 +10,7 @@ import { promisify } from "node:util";
 import type { DB } from "../db.ts";
 import { now, getSetting, json } from "../db.ts";
 import { AcpConnection, DEFAULT_SESSION_OPEN_TIMEOUT_MS, errorText, isPreparing, type PermissionRequest, type PermissionOutcome } from "./acp.ts";
-import { engineById, agentDirs, copyFileInHome, sandboxMemory, type EngineContext, type LaunchSpec, type ModelProvider } from "./engines.ts";
+import { engineById, agentDirs, putInInbox, sandboxMemory, type EngineContext, type LaunchSpec, type ModelProvider } from "./engines.ts";
 import type { Services, Agent, Delivery } from "../services.ts";
 import { CANT_ANSWER, MENTION_ALL, mentions } from "../services.ts";
 import { cleanFileName, fileDiskPath, formatBytes, MAX_DELIVERY_COPY_BYTES } from "../files.ts";
@@ -993,7 +993,6 @@ export class AgentWorker {
     if (!d.sourceMessageId) return "";
     const files = this.svc.filesForMessage(d.sourceMessageId);
     if (!files.length) return "";
-    const { home } = agentDirs(this.rt.opts.dataDir, a.id);
     const lines: string[] = [];
     let copiedBytes = 0;
     for (const f of files) {
@@ -1007,13 +1006,10 @@ export class AgentWorker {
         lines.push(`- ${clean} (${f.mime}, ${formatBytes(f.size)}) (skipped: exceeds ${Math.round(MAX_DELIVERY_COPY_BYTES / (1024 * 1024))} MB per-delivery limit)`);
         continue;
       }
-      const relInbox = `inbox/${d.chatId}/${f.id}-${clean}`;
-      const hostDest = join(home, "inbox", d.chatId, `${f.id}-${clean}`);
       try {
-        copyFileInHome(home, hostDest, src);
+        const path = putInInbox(this.rt.opts.dataDir, a, d.chatId, f);
         copiedBytes += f.size;
-        const visiblePath = a.sandbox === "docker" ? `/home/agent/${relInbox}` : hostDest;
-        lines.push(`- ${visiblePath} (${f.mime}, ${formatBytes(f.size)})`);
+        lines.push(`- ${path} (${f.mime}, ${formatBytes(f.size)})`);
       } catch {
         lines.push(`- ${clean} (${f.mime}, ${formatBytes(f.size)}) (skipped: could not copy)`);
       }
@@ -1038,7 +1034,7 @@ export class AgentWorker {
         "Rules:",
         "- Chat: what you write after your last tool call is posted as your answer. Put all of it there, without talk about your steps. Keep it short, friendly, plain and free of decorative emoji. Say \"you\" to the person who asks, not their name. Never show ids or paths on your computer: give the title or the file name, or attach the file. Only @mention another agent when you need them; never reply just to say thanks or OK.",
         "- Memory & history: look back at this chat first, then use chat_search / chat_history before saying you don't know. Use remember / recall for long-term notes, handoff for other agents, and propose_plan / task_* for tasks.",
-        "- Files: attachments people send are copied into your inbox/ folder (paths listed under 'Attached files'). Send files from your home or work folder with chat_attach.",
+        "- Files: attachments people send are copied into your inbox/ folder (paths listed under 'Attached files'). To open any other file of this chat, also one from another agent, call chat_file with its name. Send files from your home or work folder with chat_attach, and give files to another agent with handoff. In Excel files, save the result of every formula with it, or a phone shows 0.",
         '- Pages & visuals: use page_create / page_update / page_append / page_replace_section / page_get / page_list / page_comment for living docs and dashboards. Chat and pages render ```mermaid diagrams, ```callout (info/good/warn), and ```chart JSON (bar, line, area, pie, or stat: {"type":"bar","title":"Sales","x":["Mon"],"series":[{"name":"Rev","data":[12]}],"unit":"$"}).',
         "- Schedules & watches: manage recurring schedules, reminders and page watches with schedule_create / schedule_list / schedule_update / schedule_delete. Omit tz unless asked (defaults to the requester's zone), and confirm changes in one sentence.",
         this.rt.gateway.events
