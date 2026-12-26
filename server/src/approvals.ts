@@ -14,7 +14,7 @@ export interface AlwaysAskRule {
 }
 
 export const DEFAULT_ALWAYS_ASK_RULES: readonly AlwaysAskRule[] = [
-  { id: "preset_email_send", kind: "tool", value: "email_send", label: "Send email to a new recipient" },
+  { id: "preset_email_send", kind: "tool", value: "email_send", label: "Send email, also from Gmail or Outlook" },
   { id: "preset_browser_fill_login", kind: "tool", value: "browser_fill_login", label: "Fill a saved website login" },
   { id: "preset_browser_fill_code", kind: "tool", value: "browser_fill_code", label: "Fill a website 2FA code" },
   { id: "preset_browser_upload", kind: "tool", value: "browser_upload", label: "Upload a file to a website" },
@@ -26,6 +26,8 @@ const MAX_ALWAYS_ASK_RULES = 100;
 const DESTRUCTIVE_NAME_RE = /(?:^|_)(delete|destroy|remove|purge|drop|wipe|terminate|erase|revoke)(?:_|$)/i;
 const PAYMENT_NAME_RE = /(?:^|_)(pay|payment|charge|refund|transfer|payout|wire|withdraw|capture_payment|create_charge|create_refund|create_payout|create_transfer|send_money|billing_charge)(?:_|$)/i;
 const PAYMENT_HTTP_RE = /(?:^|_)(stripe|paddle|paypal)_(post|put|patch|delete)$/i;
+/** A connected mail app sends as a person: the same rule as our own email_send. Drafts are not a send. */
+const APP_EMAIL_SEND_RE = /^(?:gmail|googlesuper|outlook|outlook_mail|zoho_mail)_(?!.*(?:chat|channel|teams))(?:[a-z0-9]+_)*(?:send|reply|forward)(?:_|$)/;
 const PAYMENT_TAGS = new Set(["payment", "payments", "billing", "refund", "transfer", "payout", "financial"]);
 const DESTRUCTIVE_TAGS = new Set(["destructive", "destructivehint", "delete", "danger"]);
 
@@ -103,6 +105,7 @@ export function matchesAlwaysAsk(
     if (!val) continue;
     if (r.kind === "tool") {
       if (nameLow === val || policyLow === val) return r;
+      if (val === "email_send" && cat !== "read" && (APP_EMAIL_SEND_RE.test(nameLow) || APP_EMAIL_SEND_RE.test(policyLow))) return r;
       continue;
     }
     // Tag rules never block/gate purely read-only tools.
