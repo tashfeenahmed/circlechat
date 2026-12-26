@@ -86,7 +86,7 @@ These need no session.
 | POST | `/api/agents/:id/restart` | Builder | | Stops and starts the process. |
 | POST | `/api/agents/:id/cancel` | Builder, or a member of the chat it is working in | | Cancels the current turn. |
 | POST | `/api/agents/:id/new-session` | Builder | `{ chatId? }` | Forgets the session for one chat, or all chats. Memory is kept. |
-| GET | `/api/agents/:id/activity` | Any | `?limit=300` | `{ status, activity, queued }`: the activity log and waiting deliveries, limited to chats you can see. Engine output with no chat is for builders. |
+| GET | `/api/agents/:id/activity` | Any | `?limit=300` | `{ status, activity, queued }`: the activity log and waiting deliveries, limited to chats you are in, also for admins. Engine output with no chat is for builders. |
 | GET | `/api/agents/:id/browser` | Builder, or member of the chat the agent is working in | | `{ status, availability, logins, actions }`: live browser status (including `currentAction` and `needsPerson`), workspace availability, saved logins shared with this agent (never secrets), and up to 15 recent browser actions. |
 | POST | `/api/agents/:id/browser/start` | Builder, or member of the chat the agent is working in | | Starts the agent's browser container if stopped. Returns `{ status }`. |
 | POST | `/api/agents/:id/browser/stop` | Builder | | Stops the agent's browser container. Returns `{ status }`. |
@@ -417,7 +417,7 @@ For live browser viewing and human control, connect to `/ws/browser/:agentId` (o
 | `reaction` | `chatId`, `messageId`, `emoji`, `userId`, `added`, `reactions` (`[{ emoji, count, names }]`) |
 | `chat` | `chat` (created, renamed or members changed) |
 | `typing` | `chatId`, `agentId`, `on`, `doing?` (`kind`: `search`, `read` or `write`; `text`; `site?`): what the agent does on the web right now |
-| `agent_status` | `agentId`, `status` |
+| `agent_status` | `agentId`, `status` (`state`, `detail`, `since`, `heartbeat`, `chatId?`). When the agent works in a chat you are not in, `detail` is empty, `chatId` is missing and `elsewhere` is `true`. The same holds wherever the API returns an agent |
 | `agent_activity` | `agentId`, `chatId`, `entry`, `append?` |
 | `browser_status` | `agentId`, `chatId?`, `status` (includes `currentAction` and `needsPerson`) |
 | `browser_action` | `agentId`, `chatId?`, `action` (`id`, `ts`, `kind`, `text`, `label?`, `rect?`, `preview?`, `masked?`, `host?`; never includes typed text for masked fields) |

@@ -11,6 +11,8 @@ import { id, token, hashPassword, verifyPassword, sha256 } from "./crypto.ts";
 import { appendToolCall, verifyChain } from "./toollog.ts";
 import { getAlwaysAskRules, getAutoApprovalsEnabled, resetAlwaysAskRules, saveAlwaysAskRules, setAutoApprovalsEnabled } from "./approvals.ts";
 import { ENGINES, agentDirs } from "./agents/engines.ts";
+import type { AgentStatus } from "./bus.ts";
+import type { BrowserStatus } from "./browser/types.ts";
 import { inspectAgentFolder, copySkills, readAgentSkills, writeAgentSkills, validateSkillPath, stripSecretLines, MAX_IMPORT_FILE_BYTES, MAX_IMPORT_MEMORIES, MAX_SKILL_FILES, MAX_SKILL_FILE_BYTES } from "./importer.ts";
 import { slug } from "./gateway.ts";
 import { MENTION_ALL, looksSecret, isValidPriority, REACTION_SET, toMessageFileMeta, type Agent } from "./services.ts";
@@ -113,6 +115,24 @@ export function canViewAgentBrowser(app: App, user: { id: string; role: Role }, 
     if (ch && (ch.kind === "agents" || app.svc.isMember(cid, "user", user.id))) return true;
   }
   return false;
+}
+
+/** The chats a person may read: the ones they are in, and the agents-only chats. Admins get no extra here. */
+export function inChat(app: App, userId: string, chatId: string): boolean {
+  const ch = app.svc.chat(chatId);
+  return !!ch && (ch.kind === "agents" || app.svc.isMember(chatId, "user", userId));
+}
+
+/** An agent's status for one person. Outside the chat it works in, they only learn that it is busy. */
+export function statusFor(app: App, user: { id: string; role: Role }, s: AgentStatus): AgentStatus {
+  if (s.chatId ? inChat(app, user.id, s.chatId) : !s.detail || RANK[user.role] >= RANK.builder) return s;
+  return { state: s.state, detail: "", since: s.since, heartbeat: s.since, ...(s.chatId ? { elsewhere: true } : {}) };
+}
+
+/** The same for its browser: builders may still open the live view, but lists and events don't name the page. */
+export function browserStatusFor(app: App, user: { id: string }, s: BrowserStatus): BrowserStatus {
+  if (!s.chatId || inChat(app, user.id, s.chatId)) return s;
+  return { state: s.state, url: "", title: "", controlBy: s.controlBy, viewers: s.viewers, lastActiveAt: s.lastActiveAt };
 }
 
 export class HttpError extends Error {
@@ -1673,10 +1693,10 @@ export function buildApi(app: App): Hono<Env> {
 
   // ---------------------------------------------------------------- agents
   const HIDDEN_BROWSER = { state: "stopped", url: "", title: "", controlBy: null, viewers: 0, lastActiveAt: 0 };
-  const agentOut = (a: any, u?: User) => ({
+  const agentOut = (a: any, u: User) => ({
     ...a,
-    status: app.runtime.statusOf(a.id),
-    browser: !u || canViewAgentBrowser(app, u, a.id) ? app.browser.statusOf(a.id) : HIDDEN_BROWSER,
+    status: statusFor(app, u, app.runtime.statusOf(a.id)),
+    browser: canViewAgentBrowser(app, u, a.id) ? browserStatusFor(app, u, app.browser.statusOf(a.id)) : HIDDEN_BROWSER,
     monthCostMicros: svc.monthCostMicros(a.id),
   });
   api.get("/api/agent-templates", (c) => c.json({ templates: AGENT_TEMPLATES }));
@@ -1784,7 +1804,7 @@ export function buildApi(app: App): Hono<Env> {
   api.post("/api/agents", async (c) => {
     const u = c.get("user");
     requireRole(u, "builder");
-    return c.json({ agent: agentOut(createAgent(u, await c.req.json())) });
+    return c.json({ agent: agentOut(createAgent(u, await c.req.json()), u) });
   });
   const updateAgent = async (u: { id: string; name: string }, a: Agent, b: any): Promise<Agent> => {
     const f = validAgentFields(b, true);
@@ -1818,7 +1838,7 @@ export function buildApi(app: App): Hono<Env> {
     requireRole(u, "builder");
     const a = svc.agent(c.req.param("id"));
     if (!a) throw new HttpError(404, "no such agent");
-    return c.json({ agent: agentOut(await updateAgent(u, a, await c.req.json())) });
+    return c.json({ agent: agentOut(await updateAgent(u, a, await c.req.json()), u) });
   });
   api.get("/api/agents/:id/instructions/history", (c) => {
     requireRole(c.get("user"), "builder");
@@ -1841,7 +1861,7 @@ export function buildApi(app: App): Hono<Env> {
     if (!a) throw new HttpError(404, "no such agent");
     const updated = svc.restoreInstructionVersion(a.id, c.req.param("vid"), u.id);
     if (!updated) throw new HttpError(404, "no such version");
-    return c.json({ agent: agentOut(updated) });
+    return c.json({ agent: agentOut(updated, c.get("user")) });
   });
   api.put("/api/agents/:id/avatar", async (c) => {
     requireRole(c.get("user"), "builder");
@@ -1884,7 +1904,7 @@ export function buildApi(app: App): Hono<Env> {
       throw bad((e as Error).message || "could not save picture");
     }
     db.prepare("UPDATE agents SET avatar = ? WHERE id = ?").run(saved.field, a.id);
-    return c.json({ agent: agentOut(svc.agent(a.id)) });
+    return c.json({ agent: agentOut(svc.agent(a.id), c.get("user")) });
   });
   api.delete("/api/agents/:id/avatar", (c) => {
     requireRole(c.get("user"), "builder");
@@ -1892,7 +1912,7 @@ export function buildApi(app: App): Hono<Env> {
     if (!a) throw new HttpError(404, "no such agent");
     db.prepare("UPDATE agents SET avatar = '' WHERE id = ?").run(a.id);
     removeAgentAvatar(app.cfg.dataDir, a.id);
-    return c.json({ agent: agentOut(svc.agent(a.id)) });
+    return c.json({ agent: agentOut(svc.agent(a.id), c.get("user")) });
   });
   api.get("/api/agents/:id/avatar", (c) => {
     const key = c.req.param("id");
@@ -1956,7 +1976,7 @@ export function buildApi(app: App): Hono<Env> {
       await w.ensureStarted();
       if (svc.queued(a.id).length) void w.pump().catch(() => {});
     }
-    return c.json({ status: app.runtime.statusOf(a.id) });
+    return c.json({ status: statusFor(app, u, app.runtime.statusOf(a.id)) });
   });
   api.post("/api/agents/:id/new-session", async (c) => {
     requireRole(c.get("user"), "builder");
@@ -2032,9 +2052,9 @@ export function buildApi(app: App): Hono<Env> {
     const u = c.get("user");
     const ids = chatIdsFor(u);
     const builder = RANK[u.role] >= RANK.builder;
-    const ok = (cid: string | undefined) => (cid ? seesChat(u, cid, ids) : builder);
+    const ok = (cid: string | undefined) => (cid ? ids.has(cid) : builder);
     return c.json({
-      status: app.runtime.statusOf(a.id),
+      status: statusFor(app, u, app.runtime.statusOf(a.id)),
       activity: app.runtime
         .worker(a.id)
         .recentActivity(Number(c.req.query("limit") ?? 300))
@@ -2097,7 +2117,7 @@ export function buildApi(app: App): Hono<Env> {
         mems++;
       } catch {}
     }
-    return c.json({ agent: agentOut(svc.agent(aid)), imported: { memories: mems, skills } });
+    return c.json({ agent: agentOut(svc.agent(aid), c.get("user")), imported: { memories: mems, skills } });
   });
   api.get("/api/agents/:id/export", (c) => {
     requireRole(c.get("user"), "builder");
@@ -2280,7 +2300,7 @@ export function buildApi(app: App): Hono<Env> {
     warnings.push(...library.warnings);
 
     return c.json({
-      agent: agentOut(svc.agent(aid)),
+      agent: agentOut(svc.agent(aid), c.get("user")),
       summary: { memories: memsAdded, skills: skillsWritten + library.added, skipped, warnings },
     });
   });

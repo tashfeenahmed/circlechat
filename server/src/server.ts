@@ -7,7 +7,7 @@ import { WebSocketServer, WebSocket } from "ws";
 import { join } from "node:path";
 import { existsSync, readFileSync } from "node:fs";
 import type { App } from "./app.ts";
-import { buildApi, staticHandler, authenticateApiKey, canViewAgentBrowser, type Role } from "./api.ts";
+import { buildApi, staticHandler, authenticateApiKey, browserStatusFor, canViewAgentBrowser, inChat, statusFor, type Role } from "./api.ts";
 import { REPO_ROOT } from "./agents/engines.ts";
 import { resolveListenAddress } from "./hosting.ts";
 import type { BrowserInputEvent, BrowserScreencastMode } from "./browser/types.ts";
@@ -309,10 +309,7 @@ export function createHttpServer(app: App, opts?: { webDistDir?: string }): Http
   const attach = (ws: WebSocket, user: { id: string; name: string; role: Role }) => {
     const connId = `ws_${nextConnId++}`;
     const uid = user.id;
-    const visible = (chatId: string) => {
-      const c = app.svc.chat(chatId);
-      return !!c && (c.kind === "agents" || app.svc.isMember(chatId, "user", uid));
-    };
+    const visible = (chatId: string) => inChat(app, uid, chatId);
     const currentRole = (): Role | null => {
       const r = app.db.prepare("SELECT role FROM users WHERE id = ?").get(uid) as { role: Role } | undefined;
       return r?.role ?? null;
@@ -334,6 +331,10 @@ export function createHttpServer(app: App, opts?: { webDistDir?: string }): Http
         ws.send(JSON.stringify(e));
         return;
       }
+      if (e.type === "agent_status") {
+        ws.send(JSON.stringify({ ...e, status: statusFor(app, { id: uid, role }, e.status) }));
+        return;
+      }
       if (e.type === "browser_status" || e.type === "browser_action") {
         if (role === "member") {
           if (e.chatId) {
@@ -341,6 +342,10 @@ export function createHttpServer(app: App, opts?: { webDistDir?: string }): Http
           } else if (!canViewAgentBrowser(app, { id: uid, role }, e.agentId)) {
             return;
           }
+        } else if (e.chatId && !visible(e.chatId)) {
+          // a builder outside the chat may open the live view, but isn't told here which page is open
+          if (e.type === "browser_status") ws.send(JSON.stringify({ type: e.type, agentId: e.agentId, status: browserStatusFor(app, { id: uid }, { ...e.status, chatId: e.chatId }) }));
+          return;
         }
         ws.send(JSON.stringify(e));
         return;
@@ -360,12 +365,12 @@ export function createHttpServer(app: App, opts?: { webDistDir?: string }): Http
       }
       if (e.type === "delivery") {
         const d = e.delivery as { chatId?: string } | undefined;
-        if (d?.chatId ? !seesChat(d.chatId) : !builder) return;
+        if (d?.chatId ? !visible(d.chatId) : !builder) return;
         ws.send(JSON.stringify(e));
         return;
       }
       if (e.type === "agent_activity") {
-        if (e.chatId ? !seesChat(e.chatId) : !builder) return;
+        if (e.chatId ? !visible(e.chatId) : !builder) return;
         ws.send(JSON.stringify(e));
         return;
       }
