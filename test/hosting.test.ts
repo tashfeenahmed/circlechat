@@ -240,7 +240,7 @@ test("cli: backup, export and set-password-hash work on a live data folder", asy
 
 import { hostingFetch, resolveHostingUrl, setHosting, signSsoToken } from "../server/src/hosting.ts";
 import { fakeServer } from "./helpers.ts";
-import { EMPTY_HOSTING_NOTICES, formatHostingDate, parseHostingNotices, paymentFailedText } from "../web/src/hostingNotices.ts";
+import { EMPTY_HOSTING_NOTICES, formatHostingDate, parseHostingNotices, paymentFailedText, upgradeWithoutPreview } from "../web/src/hostingNotices.ts";
 
 const SECRET = "instance-secret-0123456789abcdef";
 const sso = (h: any, p: Record<string, unknown>, secret = SECRET) => fetch(`${h.url}/sso?token=${encodeURIComponent(signSsoToken(secret, { i: "inst_1", e: "tash@lumen.test", x: Date.now() + 60_000, ...p } as any))}`, { redirect: "manual" });
@@ -465,4 +465,63 @@ test("hosted proxy: passes through payment_failed_until, resize_running, and 409
     await h.close();
     await cp.close();
   }
+});
+
+test("upgrade: the question comes from the control plane, admins only, and the confirm passes its date on", async () => {
+  const lines = ["Hosted Plus costs €79 a month.", "Nothing is charged now.", "It is offline for about 1 to 2 minutes."];
+  const cp = await fakeServer((req) => {
+    if (req.headers.authorization !== `Bearer ${SECRET}`) return { status: 401, body: { error: "unauthorized" } };
+    if (req.url === "/api/hosted/inst_1/plan-preview/hosted-plus" && req.method === "GET") return { body: { lines, prorationDate: 1798300000 } };
+    if (req.url === "/api/hosted/inst_1/plan" && req.method === "POST") return { status: 409, body: { error: "out_of_stock", message: "No bigger server is free." } };
+    return { status: 404, body: { error: "not found" } };
+  });
+  const h = await startApp();
+  try {
+    const owner = await setupOwner(h);
+    setHosting(h.app, { consoleUrl: cp.url, instanceId: "inst_1", secret: SECRET });
+    await owner.post("/api/users", { email: "m@lumen.test", name: "Mo", role: "member", password: "member password" });
+    const member = new Client(h.url);
+    await member.post("/api/login", { email: "m@lumen.test", password: "member password" });
+
+    assert.equal((await member.get("/api/hosting/plan-preview/hosted-plus")).status, 403);
+    const q = await owner.get("/api/hosting/plan-preview/hosted-plus");
+    assert.equal(q.status, 200);
+    assert.deepEqual(q.json.lines, lines);
+    const refused = await owner.post("/api/hosting/plan", { plan: "hosted-plus", prorationDate: q.json.prorationDate });
+    assert.equal(refused.status, 409);
+    assert.equal(refused.json.message, "No bigger server is free.", "the page shows this, not a guess");
+    assert.deepEqual(cp.calls.at(-1)!.body, { plan: "hosted-plus", prorationDate: 1798300000 });
+  } finally {
+    await h.close();
+    await cp.close();
+  }
+});
+
+test("upgrade without a preview (older control plane, or no answer): the question says only what is always true", () => {
+  const plus = { label: "Hosted Plus", monthly: 79, totalCents: 75840, perMonthCents: 6320 };
+  const offline = "Your workspace moves to a bigger server. It is offline for about 1 to 2 minutes.";
+  assert.deepEqual(upgradeWithoutPreview(plus, false), {
+    lines: [
+      "Hosted Plus costs €79 a month.",
+      "Nothing is charged now. Your next payment is €79. If your free trial is over, the difference for the days until then is added.",
+      offline,
+    ],
+  });
+  // charged at once, amount unknown: never from here
+  assert.deepEqual(upgradeWithoutPreview(plus, true), {
+    lines: [
+      "Hosted Plus costs €758.40 a year (€63.20 a month).",
+      "The difference for the rest of your year is charged when you confirm. In a free trial nothing is charged before it ends.",
+      "You see the amount on the billing page first.",
+      offline,
+    ],
+    billingPage: true,
+  });
+});
+
+test("upgrade: Settings, Hosting asks first and only the question starts the move", () => {
+  const src = readFileSync(new URL("../web/src/screens/Settings.tsx", import.meta.url), "utf8");
+  assert.equal(src.split('"/api/hosting/plan"').length, 2, "one place starts the move");
+  assert.match(src, /onClick=\{\(\) => askUpgrade\(p\)\}/);
+  assert.match(src, /upgrade\.lines\.map/);
 });

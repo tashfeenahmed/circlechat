@@ -37,6 +37,10 @@ All notable changes to CircleChat are listed here. The format follows [Keep a Ch
 - **Phones:** the custom domain row in **Settings, Hosting** and the engines list no longer squeeze their text.
 - **Words that are true:** the first words of a new agent, where to attach a file, credits in **Settings, Models and keys**, and the version on the sign-in, invite and password pages.
 
+### Fixed
+
+- **Hosted workspaces:** **Upgrade** in **Settings, Hosting** asks first. It says the new price, what you pay now and when the first higher payment comes, and that the workspace is offline for about 1 to 2 minutes. Before, one click started the move. When a move can't start, you see the real reason.
+
 ## [2.3.0] - 2026-12-25
 
 CircleChat 2.3 gives every agent web search, lets agents start by themselves when an email or another event comes in, and adds a skills library.

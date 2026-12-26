@@ -347,7 +347,7 @@ All admin only.
 |---|---|---|---|---|
 | GET | `/api/workspace/export` | Owner | | Downloads the full export as `.tar.gz`. See [Deployment](deployment.md#backups). |
 | POST | `/api/workspace/delete` | Owner | `{ password, confirm }` | `confirm` must be the workspace name. Deletes everything and returns the server to first-run setup. Not available on hosted installs. |
-| any | `/api/hosting/*` | Admin | | Hosted installs only: forwarded to the control plane with the instance secret added on the server (never the `chat-apps` paths). `GET /api/hosting/` may include optional `payment_failed_until` (ISO timestamp) and `resize_running` (boolean) fields for admin notices, and `POST /api/hosting/plan` passes through `409` conflicts when a server resize is already running. |
+| any | `/api/hosting/*` | Admin | | Hosted installs only: forwarded to the control plane with the instance secret added on the server (never the `chat-apps` paths). `GET /api/hosting/` may include optional `payment_failed_until` (ISO timestamp) and `resize_running` (boolean) fields for admin notices, `GET /api/hosting/plan-preview/<plan>` answers with the question before an upgrade (`lines`, and `prorationDate` for a yearly plan), and `POST /api/hosting/plan` starts the move and passes through `409` with the reason when it can't start. |
 | GET | `/api/search` | Any | `?q=` (at least 2 characters) | `{ agents, chats, messages, tasks }` from chats you can see. Messages match body text and attached file names, and include `files` when present. |
 
 ## Built-in agent tools (MCP)
