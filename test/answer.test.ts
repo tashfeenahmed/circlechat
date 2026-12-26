@@ -28,6 +28,7 @@ const LEFT_OUT: [string, Part[]][] = [
     ),
   ],
   ["a stray call", turn("That browser call was an unnecessary stray; I'll search the chat and memory properly.", ["chat_search"], POSTER)],
+  ["a script that is gone", turn("The helper script I wrote earlier is gone, so I'll recreate it in the workspace and read the file.", ["terminal"], POSTER)],
   ["pages that would not open", turn("Both pages returned errors in the browser. I'll check whether the current page reads, and search for other operators.", ["browser_read"], POSTER)],
   ["one short announcement", turn("Let me check the file first.", ["read_file"], POSTER)],
   ["several in a row", turn("Let me look at the page.", ["browser_open"], "Good. Now I'll take a screenshot.", ["browser_screenshot"], "That worked.", ["terminal"], POSTER)],

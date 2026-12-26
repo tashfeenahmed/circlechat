@@ -24,7 +24,7 @@ export function toolName(title: string): string {
 }
 
 const LOOK =
-  "check(?! with| in\\b)|checking|double-check|look(?! after| forward)|looking|try|trying|retry|read|reading|open|opening|search|searching|fetch|load|reload|render|rendering|re-render|test|testing|take (?:a|another|one more) (?:look|screenshot)|see|verify|inspect|list|find|run|running|rerun|scan|grep|review|convert|install|examine|explore|figure out|fall back|pull up|browse|query|gather|collect|view|start with|start by";
+  "check(?! with| in\\b)|checking|double-check|look(?! after| forward)|looking|try|trying|retry|read|reading|open|opening|search|searching|fetch|load|reload|render|rendering|re-render|test|testing|take (?:a|another|one more) (?:look|screenshot)|see|verify|inspect|list|find|run|running|rerun|scan|grep|review|convert|install|examine|explore|figure out|fall back|pull up|browse|query|gather|collect|view|start with|start by|(?:recreate|rebuild|redo|rewrite) (?:it|that|them)";
 const MAKE = "create|creating|build|building|write(?! to)|writing|make|making|draw|draft|generate|generating|export|set up";
 const MADE = "script|file|html|css|svg|pdf|image|picture|chart|diagram|draft|code|test|poster|document|table|layout|page|version";
 const OPENER = "(?:(?:ok(?:ay)?|alright|all right|right|good|great|perfect|hmm|now|next|first|so|then|and|instead|actually|sure)[,:]?\\s+)*";
@@ -34,7 +34,7 @@ const NEXT_STEP = new RegExp(
 );
 const TROUBLE = new RegExp(
   "\\b(?:library|package|module|dependency|fonts?|renderer|viewport|screenshot|browser|command|script|tool|terminal|shell|sandbox|container|import|syntax|converter|(?:tool|browser|api) call|selector|element|pip|npm|python|playwright|chromium|puppeteer|weasyprint)\\b.*" +
-    "(?:n't (?:installed|available|work|working|there|load|support)|not (?:installed|available|working|supported)|didn't work|doesn't work|missing|unavailable|failed|fails|only shows|stray|unnecessary|timed out|cut off|crashed|blank|error)" +
+    "(?:n't (?:installed|available|work|working|there|load|support)|not (?:installed|available|working|supported)|didn't work|doesn't work|missing|unavailable|gone|failed|fails|only shows|stray|unnecessary|timed out|cut off|crashed|blank|error)" +
     // a page that would not open, said on the way to the next try
     "|^(?:(?:the|that|this|both|all|these|those|it)\\s+)?(?:pages?|sites?|links?|urls?)?\\s*(?:(?:returned|gave|threw|came back with|showed?)\\s+(?:me\\s+)?(?:an?\\s+)?(?:\\w+\\s+)?errors?|(?:didn't|won't|wouldn't|doesn't|did not|will not) (?:load|open)|(?:is|are|was|were) blocked)\\b",
   "i",
