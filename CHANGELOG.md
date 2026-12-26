@@ -33,6 +33,7 @@ All notable changes to CircleChat are listed here. The format follows [Keep a Ch
 - **After a server restart,** the agent that has a message waiting starts first, and the others follow one after another.
 - **Answers without working notes:** short remarks such as "I'll try the browser instead" stay in the activity log. When CircleChat is not sure, the text stays in the answer.
 - **Plain words for people:** the live status says "Working on files" instead of a command. Agents answer in the language of the last message, say "you", and don't show ids or folders of their own computer.
+- **Common tools are in the Hermes image:** charts, PDF reading, Word, Excel and PowerPoint files, zip and Python tests work at once. Before, each agent installed them while you waited, about 550 MB in every agent's folder. The image gets about 460 MB larger: select **Update** next to Hermes in **Settings, Engines**.
 - **Servers prepared ahead:** `node server/src/prepare-images.ts` installs the agent browser and the web search before the first person comes. Before, the first page an agent opened could take over a minute.
 - **App list:** when the app catalog refuses a workspace, for example because it needs a paid plan, the app says so and no longer asks to try again in a few minutes.
 
