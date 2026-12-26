@@ -3,7 +3,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { agentReply, mockAgent, setupOwner, startApp } from "./helpers.ts";
-import { describeCron, nextRun, normalizeAgentCron, parseCron } from "../server/src/triggers.ts";
+import { describeCron, nextRun, nextTriggerRunAt, normalizeAgentCron, parseCron } from "../server/src/triggers.ts";
 import { fitArgs, withoutTitle } from "../server/src/gateway.ts";
 import { answerOf, sayOnce } from "../server/src/agents/answer.ts";
 import * as web from "../web/src/schedule.ts";
@@ -109,6 +109,58 @@ test("agents: pages keep their text, notes can be found and forgotten, tasks hav
     await c.patch(`/api/triggers/${hook.id}`, { prompt: "Greet {{guest}}" });
     send({ guest: "Ola", people: 6 });
     assert.equal(given(), "Greet Ola");
+  } finally {
+    await h.close();
+  }
+});
+
+test("schedules: one date can be left out, and a moved one asks for new words", async () => {
+  const h = await startApp();
+  try {
+    const c = await setupOwner(h);
+    const pip = await mockAgent(c, "pip");
+    const chat = (await c.post("/api/chats", { dmAgent: pip.id })).json.chat.id;
+    const tool = async (line: string) => {
+      const m = (await c.post(`/api/chats/${chat}/messages`, { body: `!tool ${line}` })).json.message;
+      return (await agentReply(c, chat, pip.id, m.ts)).body as string;
+    };
+    // the first Wednesday, Dublin time, that is at least two days away
+    const day = (ts: number) => new Date(ts).toISOString().slice(0, 10);
+    let wed = Date.parse(day(Date.now())) + 2 * 86400_000;
+    while (new Date(wed).getUTCDay() !== 3) wed += 86400_000;
+    const [d1, d2] = [0, 7].map((n) => day(wed + n * 86400_000));
+    await tool(`schedule_create {"name":"Lesson","prompt":"Say: lesson at 5pm today","cron":"0 17 * * 3","tz":"Europe/Dublin"}`);
+    const get = () => h.app.triggers.list().find((t) => t.name.startsWith("Lesson"))!;
+    const { id } = get();
+    const nextDay = () => day(nextTriggerRunAt(get())!);
+    assert.equal(nextDay(), d1);
+
+    assert.match(await tool(`schedule_update {"id":"${id}","skip":"${d1}"}`), /Skips Wed \d+ \w{3}, active\)\. Next run/);
+    assert.equal(nextDay(), d2);
+    assert.match(await tool("schedule_list {}"), /Skips Wed/);
+    assert.match((await c.get("/api/triggers")).json.triggers[0].scheduleText, /Skips Wed/, "people see it too");
+    const card = (await c.get(`/api/chats/${chat}/messages`)).json.messages.find((m: any) => m.kind === "schedule");
+    assert.match(card.meta.scheduleText, /Skips Wed/);
+
+    assert.match(await tool(`schedule_update {"id":"${id}","skip":"${day(wed + 86400_000)}"}`), /does not run on Thu/);
+    assert.match(await tool(`schedule_update {"id":"${id}","skip":"next week"}`), /is not a date/);
+    assert.match(await tool(`schedule_update {"id":"${id}","skip":"2020-01-01"}`), /in the past/);
+    await tool(`schedule_update {"id":"${id}","skip":"${d2}"}`);
+    assert.deepEqual(get().skip, [d1, d2], "the first one stays");
+    await tool(`schedule_update {"id":"${id}","unskip":"${d2}"}`);
+    assert.deepEqual(get().skip, [d1]);
+
+    const moved = await tool(`schedule_update {"id":"${id}","name":"Lesson Mondays","cron":"0 18 * * 1"}`);
+    assert.match(moved, /Not changed[\s\S]*new prompt:\s*"Say: lesson at 5pm today"/);
+    assert.deepEqual(get().skip, [], "it doesn't run on Wednesdays any more");
+    assert.doesNotMatch(await tool(`schedule_update {"id":"${id}","cron":"0 19 * * 1","prompt":"Say: lesson at 7pm today"}`), /Not changed/);
+    assert.doesNotMatch(await tool(`schedule_update {"id":"${id}","name":"Lesson"}`), /Not changed/);
+
+    await tool(`schedule_update {"id":"${id}","cron":"0 17 * * 3","prompt":"Say: lesson at 5pm today","skip":"${d1}"}`);
+    const at = (d: string) => new Date(nextRun("0 17 * * 3", "Europe/Dublin", new Date(`${d}T00:00:00Z`))!.getTime() + 1000);
+    assert.equal(h.app.triggers.tick(at(d1)), 0, "left out");
+    assert.equal(h.app.triggers.tick(at(d2)), 1, "the next one runs");
+    assert.deepEqual(get().skip, [], "an old date goes away by itself");
   } finally {
     await h.close();
   }

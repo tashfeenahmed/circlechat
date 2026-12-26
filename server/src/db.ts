@@ -170,7 +170,7 @@ CREATE TABLE IF NOT EXISTS triggers (
   watch_url TEXT NOT NULL DEFAULT '', watch_config TEXT NOT NULL DEFAULT '{}', watch_state TEXT NOT NULL DEFAULT '{}',
   quiet INTEGER NOT NULL DEFAULT 0, purpose TEXT NOT NULL DEFAULT '',
   event_config TEXT NOT NULL DEFAULT '', event_state TEXT NOT NULL DEFAULT '{}', event_remote TEXT NOT NULL DEFAULT '',
-  created_at INTEGER NOT NULL
+  skip TEXT NOT NULL DEFAULT '[]', created_at INTEGER NOT NULL
 );
 CREATE TABLE IF NOT EXISTS trigger_runs (
   id TEXT PRIMARY KEY, trigger_id TEXT NOT NULL REFERENCES triggers(id) ON DELETE CASCADE,
@@ -576,6 +576,7 @@ const ADDED_COLUMNS: [table: string, column: string, definition: string][] = [
   ["triggers", "event_config", "TEXT NOT NULL DEFAULT ''"],
   ["triggers", "event_state", "TEXT NOT NULL DEFAULT '{}'"],
   ["triggers", "event_remote", "TEXT NOT NULL DEFAULT ''"],
+  ["triggers", "skip", "TEXT NOT NULL DEFAULT '[]'"],
   ["catalog_states", "card", "TEXT NOT NULL DEFAULT ''"],
   ["agent_sessions", "skills_seen", "TEXT NOT NULL DEFAULT ''"],
   ["agent_sessions", "briefed", "TEXT NOT NULL DEFAULT ''"],

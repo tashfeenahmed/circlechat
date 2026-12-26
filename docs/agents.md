@@ -104,7 +104,7 @@ The gateway gives every agent these CircleChat tools. They are always allowed.
 | `task_comment` | Add a comment to a task in a chat the agent is in. |
 | `schedule_create` | Create a recurring schedule (`cron`, accepting 5 fields, day/month names or macros), one-off reminder (`at`, accepting ISO date-times or natural forms such as `"tomorrow 15:30"`, `"15:30"`, `"9am"` or `"in 30 minutes"`), or page change watch (`watch: { url, every, after?, before?, ignoreNumbers? }`) for this agent in the current chat, and post a schedule card. Defaults to the requester's time zone and normalizes common zone aliases. |
 | `schedule_list` | List the schedules and page watches in the current chat with their words, next run, last checked/changed and state. |
-| `schedule_update` | Update, pause or resume a schedule or page watch this agent created in the current chat. |
+| `schedule_update` | Update, pause or resume a schedule or page watch, or skip one date of a schedule, that this agent created in the current chat. |
 | `schedule_delete` | Delete a schedule or page watch this agent created in the current chat. |
 | `page_create` | Create a living Markdown page or dashboard (`{ title, body, icon?, scope? }`) and post a page card in the chat. |
 | `page_update` | Replace a page's body and/or title (`{ pageId, body?, title?, note? }`), saving a new version and posting an update card. |

@@ -82,6 +82,8 @@ export interface Trigger {
   prompt: string;
   enabled: boolean;
   untilTs: number;
+  /** Dates a repeating schedule leaves out, "2026-12-30" in its own zone. */
+  skip: string[];
   pausedReason: PausedReason;
   failStreak: number;
   runAt: number;
@@ -101,6 +103,7 @@ export interface Trigger {
   createdAt: number;
 }
 
+const MAX_SKIPS = 60;
 export const QUIET_MARK = "NOTHING_TO_REPORT";
 const QUIET_RULE = `If there is nothing useful to tell the people here and nothing for you to do, answer with only ${QUIET_MARK} and nothing is posted. Otherwise do the work, then say in a few words what happened and what you did.`;
 /** True when the agent said it has nothing to report. */
@@ -132,6 +135,7 @@ function row(r: any): Trigger {
     prompt: r.prompt,
     enabled: !!r.enabled,
     untilTs: Number(r.until_ts ?? 0),
+    skip: json<string[]>(r.skip, []),
     pausedReason: (r.paused_reason ?? "") as PausedReason,
     failStreak: Number(r.fail_streak ?? 0),
     runAt: Number(r.run_at ?? 0),
@@ -226,7 +230,7 @@ export class Triggers {
   create(
     t: Omit<
       Trigger,
-      "id" | "createdAt" | "enabled" | "tz" | "untilTs" | "pausedReason" | "failStreak" | "runAt" | "createdByType" | "createdById" | "requestedBy" | "watchUrl" | "watchConfig" | "watchState" | "quiet" | "purpose" | "event" | "eventRemote"
+      "id" | "createdAt" | "enabled" | "tz" | "untilTs" | "skip" | "pausedReason" | "failStreak" | "runAt" | "createdByType" | "createdById" | "requestedBy" | "watchUrl" | "watchConfig" | "watchState" | "quiet" | "purpose" | "event" | "eventRemote"
     > & {
       quiet?: boolean;
       purpose?: string;
@@ -443,6 +447,8 @@ export class Triggers {
       watchState,
     };
     if (n.kind === "schedule" && n.runAt === 0) parseCron(n.schedule);
+    // another day or a one-off time: a skipped date on which it doesn't run any more means nothing
+    if (n.skip.length) n.skip = n.schedule && !n.watchUrl ? n.skip.filter((d) => runsOnDate(n.schedule, d)) : [];
     if (patch.chatId !== undefined || patch.agentId !== undefined) {
       if (!this.svc.agent(n.agentId)) throw new Error("unknown agent");
       if (!this.svc.chat(n.chatId)) throw new Error("unknown chat");
@@ -452,7 +458,7 @@ export class Triggers {
     const clearLast = patch.schedule !== undefined || patch.tz !== undefined || patch.runAt !== undefined || patch.watch !== undefined;
     this.db
       .prepare(
-        `UPDATE triggers SET name = ?, secret = ?, schedule = ?, tz = ?, filter = ?, chat_id = ?, agent_id = ?, prompt = ?, enabled = ?, until_ts = ?, paused_reason = ?, fail_streak = ?, run_at = ?, watch_url = ?, watch_config = ?, watch_state = ?, quiet = ?${clearLast ? ", last_run_minute = ''" : ""} WHERE id = ?`,
+        `UPDATE triggers SET name = ?, secret = ?, schedule = ?, tz = ?, filter = ?, chat_id = ?, agent_id = ?, prompt = ?, enabled = ?, until_ts = ?, paused_reason = ?, fail_streak = ?, run_at = ?, watch_url = ?, watch_config = ?, watch_state = ?, quiet = ?, skip = ?${clearLast ? ", last_run_minute = ''" : ""} WHERE id = ?`,
       )
       .run(
         n.name,
@@ -472,6 +478,7 @@ export class Triggers {
         n.watchConfig ? JSON.stringify(n.watchConfig) : "{}",
         JSON.stringify(n.watchState ?? {}),
         n.quiet ? 1 : 0,
+        JSON.stringify(n.skip),
         tid,
       );
     const updated = this.get(tid)!;
@@ -633,7 +640,7 @@ export class Triggers {
     agentId: string,
     chatId: string,
     tid: string,
-    input: { name?: string; prompt?: string; cron?: string; at?: string; watch?: WatchPatch; tz?: string; until?: string; enabled?: boolean; quiet?: boolean },
+    input: { name?: string; prompt?: string; cron?: string; at?: string; watch?: WatchPatch; tz?: string; until?: string; enabled?: boolean; quiet?: boolean; skip?: string; unskip?: string },
     by = "",
   ): Trigger {
     const t = this.get(tid);
@@ -664,6 +671,19 @@ export class Triggers {
     const modeCount = (input.cron && String(input.cron).trim() ? 1 : 0) + (input.at && String(input.at).trim() ? 1 : 0) + (input.watch ? 1 : 0);
     if (modeCount > 1) {
       throw new Error("provide at most one of cron, at, or watch");
+    }
+    const skip = dateList(input.skip);
+    const unskip = dateList(input.unskip);
+    if (skip.length || unskip.length) {
+      if (t.kind !== "schedule" || t.runAt > 0 || t.watchUrl || input.at || input.watch) throw new Error("Only a repeating schedule can skip a date. Delete a one-off reminder, or pause a watch or an app event.");
+      const cron = input.cron && String(input.cron).trim() ? normalizeAgentCron(String(input.cron)) : t.schedule;
+      const today = wallMinuteKey(new Date(now()), tz).slice(0, 10);
+      for (const d of skip) {
+        if (d < today) throw new Error(`${d} is in the past. Today is ${today}.`);
+        if (!runsOnDate(cron, d)) throw new Error(`It does not run on ${dateWords(d)} (${d}), so there is nothing to skip. It runs: ${describeCron(cron, tz)}.`);
+      }
+      patch.skip = [...new Set([...t.skip, ...skip])].filter((d) => !unskip.includes(d)).sort();
+      if (patch.skip.length > MAX_SKIPS) throw new Error(`A schedule can skip at most ${MAX_SKIPS} dates. Pause it, or change its days.`);
     }
     if (input.watch !== undefined && input.watch !== null) {
       patch.watch = input.watch;
@@ -1058,7 +1078,15 @@ export class Triggers {
   tick(at = new Date()): number {
     let fired = 0;
     for (const t of this.list()) {
-      if (t.kind !== "schedule" || !t.enabled) continue;
+      if (t.kind !== "schedule") continue;
+      const today = t.skip.length ? wallMinuteKey(at, t.tz).slice(0, 10) : "";
+      if (t.skip.some((d) => d < today)) {
+        t.skip = t.skip.filter((d) => d >= today);
+        this.db.prepare("UPDATE triggers SET skip = ? WHERE id = ?").run(JSON.stringify(t.skip), t.id);
+        this.refreshScheduleCards(t.id);
+        this.emitTrigger(this.get(t.id));
+      }
+      if (!t.enabled || t.skip.includes(today)) continue;
       // One-off reminder: fires once at or after runAt, then marks itself ended.
       if (t.runAt > 0) {
         if (at.getTime() < t.runAt) continue;
@@ -1080,7 +1108,7 @@ export class Triggers {
       if (alreadyRanMinute(lr?.last_run_minute ?? "", minute)) continue;
       if (!cronMatches(parseCron(t.schedule), at, t.tz)) continue;
       this.db.prepare("UPDATE triggers SET last_run_minute = ? WHERE id = ?").run(minute, t.id);
-      const isFinal = t.untilTs > 0 && nextRun(t.schedule, t.tz, at, t.untilTs) === null;
+      const isFinal = t.untilTs > 0 && nextRun(t.schedule, t.tz, at, t.untilTs, t.skip) === null;
       if (t.watchUrl) {
         void this.checkWatch(t.id, { isFinal }).catch(() => {});
       } else {
@@ -1335,8 +1363,24 @@ export function cronMatches(c: Cron, d: Date, tz = ""): boolean {
   return c[0].has(p.minute) && c[1].has(p.hour) && dayFits(c, p);
 }
 
-/** Next UTC instant strictly after `after` when `expr` matches in `tz` (and <= `untilTs` if > 0). */
-export function nextRun(expr: string, tz = "", after: Date = new Date(), untilTs = 0): Date | null {
+/** "2026-12-30", or several with commas. */
+function dateList(raw: unknown): string[] {
+  const dates = String(raw ?? "").split(/[\s,]+/).filter(Boolean);
+  for (const d of dates) {
+    const t = /^\d{4}-\d{2}-\d{2}$/.test(d) ? Date.parse(d) : NaN;
+    if (!Number.isFinite(t) || new Date(t).toISOString().slice(0, 10) !== d) throw new Error(`"${d.slice(0, 40)}" is not a date. Write it like 2026-12-30.`);
+  }
+  return dates;
+}
+const dateWords = (d: string) => formatInZone(Date.parse(d), "UTC").split(",")[0];
+
+/** Does this schedule run on this date at all? */
+function runsOnDate(expr: string, date: string): boolean {
+  return dayFits(parseCron(expr), zonedParts(new Date(Date.parse(date)), "UTC"));
+}
+
+/** Next UTC instant strictly after `after` when `expr` matches in `tz` (and <= `untilTs` if > 0), without the dates in `skip`. */
+export function nextRun(expr: string, tz = "", after: Date = new Date(), untilTs = 0, skip: string[] = []): Date | null {
   if (!isValidTimeZone(tz)) throw new Error(`unknown time zone "${tz}"`);
   const c = parseCron(expr);
   let t = Math.floor(after.getTime() / 60_000) * 60_000 + 60_000;
@@ -1344,7 +1388,7 @@ export function nextRun(expr: string, tz = "", after: Date = new Date(), untilTs
   const limit = untilTs > 0 ? Math.min(untilTs, maxLimit) : maxLimit;
   while (t <= limit) {
     const p = zonedParts(new Date(t), tz);
-    if (!dayFits(c, p)) {
+    if (!dayFits(c, p) || (skip.length && skip.includes(formatWallKey(p).slice(0, 10)))) {
       // Jump safely toward the next local day without overshooting a DST shift.
       t += (p.hour < 22 ? (22 - p.hour) * 60 - p.minute : 60 - p.minute) * 60_000;
       continue;
@@ -1667,20 +1711,22 @@ export function minIntervalMinutes(c: Cron): number {
   return best;
 }
 
-export function describeTriggerSchedule(t: Pick<Trigger, "kind" | "schedule" | "tz" | "runAt"> & { watchUrl?: string; watchConfig?: WatchConfig | null; event?: EventConfig | null }): string {
+export function describeTriggerSchedule(t: Pick<Trigger, "kind" | "schedule" | "tz" | "runAt" | "skip"> & { watchUrl?: string; watchConfig?: WatchConfig | null; event?: EventConfig | null }): string {
   if (t.event) return t.event.label.toLowerCase().includes(t.event.appName.toLowerCase()) ? t.event.label : `${t.event.label} in ${t.event.appName}`;
   if (t.kind !== "schedule") return "";
   if (t.watchUrl) return WATCH_CHECK_LABEL[t.watchConfig?.every ?? "1h"];
   if (t.runAt > 0) return `Once, ${formatInZone(t.runAt, t.tz)}${t.tz ? `, ${t.tz}` : ", server time"}`;
-  return t.schedule ? describeCron(t.schedule, t.tz) : "";
+  if (!t.schedule) return "";
+  const more = t.skip.length - 4;
+  return describeCron(t.schedule, t.tz) + (t.skip.length ? `. Skips ${t.skip.slice(0, 4).map(dateWords).join(", ")}${more > 0 ? ` and ${more} more` : ""}` : "");
 }
 
-export function nextTriggerRunAt(t: Pick<Trigger, "kind" | "enabled" | "schedule" | "tz" | "untilTs" | "runAt">, after = new Date()): number | null {
+export function nextTriggerRunAt(t: Pick<Trigger, "kind" | "enabled" | "schedule" | "tz" | "untilTs" | "runAt" | "skip">, after = new Date()): number | null {
   if (t.kind !== "schedule" || !t.enabled) return null;
   if (t.runAt > 0) return t.runAt;
   if (!t.schedule) return null;
   try {
-    return nextRun(t.schedule, t.tz, after, t.untilTs)?.getTime() ?? null;
+    return nextRun(t.schedule, t.tz, after, t.untilTs, t.skip)?.getTime() ?? null;
   } catch {
     return null;
   }

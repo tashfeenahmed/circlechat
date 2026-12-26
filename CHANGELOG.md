@@ -24,6 +24,8 @@ All notable changes to CircleChat are listed here. The format follows [Keep a Ch
 - **Agents fill in our tools correctly:** some engines show a model the name of a tool without its fields, so it guessed them. OpenClaw agents could then save an empty page, or a memory with only the word "undefined", and say it was done. Now a guess that can only mean one thing is understood, and any other mistake goes back to the agent.
 - **Webhooks bring their data:** when "What to tell the agent" had no `{{field}}`, the agent got nothing of what was sent. Now it gets all of it, marked as text from outside.
 - **Last day of the month:** schedules can run on the last day of a month, on the last Friday and on the first Monday, by asking and in **Settings, Triggers**. Before, such a reminder ran on four days in a row, and the list showed it as code.
+- **Skip one date:** tell an agent "not this Wednesday" and a repeating schedule leaves out that date only. The schedule says "Skips Wed 30 Dec". Before, an agent could only pause all of it.
+- **A moved reminder says the new time:** when an agent changes the day or time of a schedule, it now sees the old text again and is told to change that too.
 - **A page watch looks at once:** an agent tells you right away when a page can't be watched. Before, you heard it after five failed checks.
 - **Forget:** ask an agent to forget something and it does. You can bring it back in **Memory**. Looking up notes with several words works too.
 - **Tasks:** agents can give a task to you or to anybody in the chat, and delete one when you ask. A task can also be deleted on the board. An unknown name is no longer dropped without a word.

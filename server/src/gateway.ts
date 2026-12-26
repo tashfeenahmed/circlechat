@@ -1181,7 +1181,8 @@ export class Gateway {
               name: "schedule_update",
               category: "core" as const,
               askWhenAskAutonomy: true,
-              description: "Update or pause/resume a schedule, page watch or app event you created in this chat.",
+              description:
+                "Update or pause/resume a schedule, page watch or app event you created in this chat, or skip one date of it. When you change the day or time, also give a new prompt and name if they say the old one.",
               inputSchema: S(
                 {
                   id: str("schedule id"),
@@ -1201,12 +1202,15 @@ export class Gateway {
                   ),
                   tz: str("new IANA time zone"),
                   until: str("new ISO end date-time, or empty string to clear"),
+                  skip: str("a date on which a repeating schedule must not run, e.g. '2026-12-30' (several: with commas). The other days stay as they are"),
+                  unskip: str("a skipped date on which it must run after all"),
                   enabled: { type: "boolean", description: "true to resume, false to pause" },
                   quiet: { type: "boolean", description: "true: post only when there is something useful to say" },
                 },
                 ["id"],
               ),
               run: async (a, ctx) => {
+                const before = this.triggers!.get(String(a.id ?? ""));
                 const t = this.triggers!.updateByAgent(ctx.agent.id, ctx.chatId, String(a.id ?? ""), {
                   name: a.name,
                   prompt: a.prompt,
@@ -1217,13 +1221,21 @@ export class Gateway {
                   until: a.until,
                   enabled: a.enabled,
                   quiet: a.quiet,
+                  skip: a.skip,
+                  unskip: a.unskip,
                 }, ctx.requester.type === "user" ? ctx.requester.id : "");
                 const w = watchSummary(t);
                 if (w) {
                   return `Watch ${t.id} updated: "${t.name}" (${w.host}, ${describeTriggerSchedule(t)}, ${t.enabled ? "active" : t.pausedReason || "paused"}).`;
                 }
                 const nr = nextTriggerRunAt(t);
-                return `Schedule ${t.id} updated: "${t.name}" (${describeTriggerSchedule(t)}, ${t.enabled ? "active" : t.pausedReason || "paused"}).${nr ? ` Next run: ${formatInZone(nr, t.tz)}.` : ""}`;
+                // the time is new and the words are not: "lesson at 5pm today" would go out at the new time
+                const otherTime = !!before && (before.schedule !== t.schedule || before.runAt !== t.runAt || before.tz !== t.tz);
+                const moved =
+                  otherTime && a.prompt === undefined
+                    ? `\nNot changed: what you will be told when it runs. If this names the old day or time, call schedule_update again now with a new prompt:\n"${t.prompt}"`
+                    : "";
+                return `Schedule ${t.id} updated: "${t.name}" (${describeTriggerSchedule(t)}, ${t.enabled ? "active" : t.pausedReason || "paused"}).${nr ? ` Next run: ${formatInZone(nr, t.tz)}.` : ""}${moved}`;
               },
             },
             {
