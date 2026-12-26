@@ -103,8 +103,10 @@ test("what counts as stop", () => {
 test("every engine image has the usual tools for code, and what an agent installs stays", () => {
   for (const id of readdirSync(join(REPO_ROOT, "engines"))) {
     const df = readFileSync(join(REPO_ROOT, "engines", id, "Dockerfile"), "utf8");
-    for (const tool of ["python3-pip", "python3-venv", "python3-pytest", "zip", "unzip"])
+    // Hermes has a newer pytest, next to the libraries for charts and Office files
+    for (const tool of ["python3-pip", "python3-venv", ...(id === "hermes" ? [] : ["python3-pytest"]), "zip", "unzip"])
       assert.match(df, new RegExp(`apt-get install[^&]*\\s${tool}\\s`), `${id}: ${tool}`);
+    if (id === "hermes") assert.match(df, /pytest==/);
     assert.match(df, /PIP_BREAK_SYSTEM_PACKAGES=1/, id);
     assert.match(df, /PATH=\S*\/home\/agent\/\.local\/bin/, id);
   }
