@@ -8,6 +8,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DEFAULT_SESSION_OPEN_TIMEOUT_MS } from "../server/src/agents/runtime.ts";
 import { PREPARING } from "../server/src/agents/acp.ts";
+import { statusFor } from "../server/src/api.ts";
 import { ENGINES } from "../server/src/agents/engines.ts";
 import { mockAgent, setupOwner, startApp, waitFor, type Client, type Harness } from "./helpers.ts";
 
@@ -199,7 +200,7 @@ test("people who talk in a mirrored Slack chat don't start an agent that nobody 
 });
 
 /** A small engine whose behaviour is a script: what it does at its first, second, ... start and prompt. */
-function scripted(plan: { exits?: number; refusals?: number; error?: { code: number; message: string; data?: unknown } }) {
+function scripted(plan: { exits?: number; refusals?: number; openMs?: number; error?: { code: number; message: string; data?: unknown } }) {
   const dir = mkdtempSync(join(tmpdir(), "cc-scripted-"));
   const file = join(dir, "engine.mjs");
   const count = join(dir, "prompts");
@@ -216,7 +217,7 @@ process.stdin.on("data", (c) => {
   for (let i; (i = buf.indexOf("\\n")) >= 0; ) {
     const m = JSON.parse(buf.slice(0, i)); buf = buf.slice(i + 1);
     if (m.method === "initialize") send({ id: m.id, result: { protocolVersion: 1, agentCapabilities: {} } });
-    if (m.method === "session/new") send({ id: m.id, result: { sessionId: "s1" } });
+    if (m.method === "session/new") setTimeout(() => send({ id: m.id, result: { sessionId: "s1" } }), plan.openMs ?? 0);
     if (m.method === "session/prompt") {
       const n = times("prompts");
       if (n <= (plan.refusals ?? 0)) send({ id: m.id, error: { code: -32603, message: "Internal error", data: { details: "Agent main has not completed startup inspection and preparation. Sessions remain unavailable until then." } } });
@@ -331,5 +332,115 @@ test("agents get ready one after another, and after the one that has a message w
     assert.equal(w.starts[0], "nova");
   } finally {
     await w.h.close();
+  }
+});
+
+/** What a person in the chat sees of the agent, in order: its state, and whether it is typing. */
+function signs(h: Harness, agentId: string, chat: string) {
+  const seen: string[] = [];
+  h.app.bus.onEvent((e: any) => {
+    if (e.agentId !== agentId) return;
+    if (e.type === "agent_status") seen.push([e.status.state, e.status.detail, e.status.chatId === chat ? "here" : ""].filter(Boolean).join(" | "));
+    if (e.type === "typing" && e.chatId === chat) seen.push(e.on ? "typing" : "not typing");
+  });
+  return seen;
+}
+const GETTING_READY = "working | Getting ready | here";
+
+test("people see at once that their message was taken, while the engine and the session get ready", async () => {
+  const w = await dmWith({ openMs: 600 });
+  try {
+    const tom = (await w.c.post("/api/users", { email: "tom@lumen.test", name: "Tom", role: "admin", password: "long-enough-pass" })).json.user;
+    const outside: any[] = [];
+    w.h.app.bus.onEvent((e: any) => e.type === "agent_status" && outside.push(statusFor(w.h.app, tom, e.status)));
+    const seen = signs(w.h, w.pip.id, w.chat);
+    await w.c.post(`/api/chats/${w.chat}/messages`, { body: "hello?" });
+    await waitFor(() => seen.length >= 2, "the first signs", 200);
+    assert.deepEqual(seen.slice(0, 2), [GETTING_READY, "typing"]);
+    assert.equal(w.h.app.svc.queued(w.pip.id).length, 1, "no turn runs yet");
+    await waitFor(() => seen.at(-1) === "idle", "the end of the turn");
+    assert.ok((await w.all()).some((m) => m.body === "here I am"));
+    assert.deepEqual([...new Set(seen)], [GETTING_READY, "typing", "working | Reading your message | here", "not typing", "idle"]);
+    assert.equal(seen.filter((x) => x === "idle" || x === "typing").length, 2, "never idle before the answer");
+    for (const s of outside.filter((x) => x.state === "working")) assert.ok(s.elsewhere && !s.chatId && !s.detail, JSON.stringify(s));
+  } finally {
+    await w.close();
+  }
+});
+
+test("a message that gets no turn ends the typing sign: failed, given to another agent, stopped, cancelled", async () => {
+  const w = await dmWith({ exits: 2 });
+  try {
+    const seen = signs(w.h, w.pip.id, w.chat);
+    await w.c.post(`/api/chats/${w.chat}/messages`, { body: "hello?" });
+    await waitFor(() => seen.includes("not typing"), "the end of typing");
+    assert.match(seen.at(-1) === "not typing" ? seen.at(-2)! : seen.at(-1)!, /^crashed \| Could not start/);
+    assert.equal(w.h.app.svc.queued(w.pip.id).length, 1);
+  } finally {
+    await w.close();
+  }
+
+  const g = await world();
+  try {
+    await g.say("@claw hello");
+    await g.answer("@claw hello");
+    await g.quiet();
+    await sleep(g.h, g.claw.id);
+    await g.h.app.runtime.worker(g.pip.id).ensureStarted();
+    g.broken.add("claw");
+    const [claw, pip] = [signs(g.h, g.claw.id, g.group), signs(g.h, g.pip.id, g.group)];
+    await g.say("what about the hedge?");
+    await g.answer("what about the hedge?");
+    await g.quiet();
+    assert.deepEqual(claw.filter((x) => x.endsWith("typing")), ["typing", "not typing"]);
+    assert.match(g.h.app.runtime.statusOf(g.claw.id).state, /crashed/);
+    assert.deepEqual(pip.filter((x) => x.endsWith("typing")), ["typing", "not typing"]);
+    assert.equal(pip.at(-1), "idle");
+  } finally {
+    await g.h.close();
+  }
+
+  const s = await dmWith({ openMs: 1_500 });
+  try {
+    const seen = signs(s.h, s.pip.id, s.chat);
+    await s.c.post(`/api/chats/${s.chat}/messages`, { body: "hello?" });
+    await waitFor(() => (s.h.app.runtime.worker(s.pip.id) as any).opening.size, "the session to open");
+    await s.c.post(`/api/agents/${s.pip.id}/pause`);
+    assert.deepEqual(seen.slice(-2), ["not typing", "stopped"]);
+    assert.equal(s.h.app.svc.queued(s.pip.id).length, 1, "the message is kept");
+
+    seen.length = 0;
+    void s.h.app.runtime.worker(s.pip.id).pump();
+    await waitFor(() => (s.h.app.runtime.worker(s.pip.id) as any).opening.size, "the session to open again");
+    assert.equal((await s.c.post(`/api/agents/${s.pip.id}/cancel`)).status, 200);
+    assert.equal(seen.at(-2), "not typing");
+    assert.equal(s.h.app.svc.queued(s.pip.id).length, 0);
+    await waitFor(() => seen.at(-1) === "idle", "the engine to be ready");
+    assert.equal(s.engine.prompts(), 0, "nothing ran");
+    await s.c.post(`/api/chats/${s.chat}/messages`, { body: "again" });
+    await waitFor(async () => (await s.all()).some((m) => m.body === "here I am"), "the answer to the next message");
+    assert.equal(s.engine.prompts(), 1);
+  } finally {
+    await s.close();
+  }
+});
+
+test("a session that opens too slowly: another agent answers, and the slow one doesn't look busy", async () => {
+  const slow = scripted({ openMs: 60_000 });
+  const h = await startApp({ sessionOpenTimeoutMs: 1_500, engineLaunchOverride: (id, ctx) => (ctx.handle === "claw" ? slow.launch(id, ctx) : undefined) });
+  try {
+    const c = await setupOwner(h);
+    const [claw, pip] = [await mockAgent(c, "claw"), await mockAgent(c, "pip")];
+    const group = (await c.post("/api/chats", { name: "Garden", agents: [claw.id, pip.id] })).json.chat.id as string;
+    await h.app.runtime.worker(pip.id).ensureStarted();
+    h.app.svc.post({ chatId: group, authorType: "agent", authorId: claw.id, body: "hi" }); // so it is the last speaker
+    const seen = signs(h, claw.id, group);
+    await c.post(`/api/chats/${group}/messages`, { body: "what about the hedge?" });
+    await waitFor(async () => (await c.get(`/api/chats/${group}/messages`)).json.messages.some((m: any) => m.authorId === pip.id), "the other agent's answer");
+    assert.deepEqual(seen.filter((x) => x.endsWith("typing")), ["typing", "not typing"]);
+    assert.equal(h.app.runtime.statusOf(claw.id).state, "crashed");
+  } finally {
+    await h.close();
+    slow.cleanup();
   }
 });

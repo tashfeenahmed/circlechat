@@ -52,6 +52,8 @@ const RUNNING = 2;
 /** What people read when an agent fails. The technical text is in its activity log. */
 const NOT_STARTED = "Could not start. A new message or a restart tries again";
 const DIED = "Stopped unexpectedly";
+const GETTING_READY = "Getting ready";
+const readingOf = (d: Delivery) => (d.fromType === "user" ? "Reading your message" : d.fromType === "agent" ? "Reading a message" : "Starting");
 /** The engine's own reason when it says something to a person, else nothing. */
 function plainReason(e: Error): string {
   if (/took too long/.test(e.message)) return "it took too long";
@@ -84,6 +86,9 @@ export class AgentWorker {
   private activeSession?: string;
   private activeChat?: string;
   private activeDelivery?: Delivery;
+  /** a message it took while the engine or the session is not ready yet, so no turn runs */
+  private taken?: Delivery;
+  private typingIn?: string;
   private activity: ActivityEntry[] = [];
   private restarts = 0;
   private containerName = "";
@@ -99,6 +104,9 @@ export class AgentWorker {
   currentRequester?: { type: string; id: string };
   get currentChat(): string | undefined {
     return this.activeChat;
+  }
+  get gettingReady(): boolean {
+    return !!this.taken;
   }
   logPath: string;
 
@@ -131,7 +139,7 @@ export class AgentWorker {
   /** A tool call begins. Short plain words for the live status, only when they change. */
   using(tool: string, kind = ""): void {
     const text = plainDoing(tool, kind);
-    if (this.status.state === "working" && this.status.detail !== text) this.setState("working", text, this.activeChat);
+    if (this.activeChat && this.status.state === "working" && this.status.detail !== text) this.setState("working", text, this.activeChat);
   }
   /**
    * The gateway knows the name of our tool when the engine hides it behind one of its own. Only the engine
@@ -145,8 +153,17 @@ export class AgentWorker {
   show(d: Doing): void {
     if (!this.activeChat || this.doing?.text === d.text) return;
     this.doing = d;
-    this.svc.bus.emitEvent({ type: "typing", chatId: this.activeChat, agentId: this.agentId, on: true, doing: d });
+    this.startTyping(this.activeChat, d);
     if (this.status.state === "working") this.setState("working", d.text, this.activeChat);
+  }
+  private startTyping(chatId: string, doing?: Doing): void {
+    this.typingIn = chatId;
+    this.svc.bus.emitEvent({ type: "typing", chatId, agentId: this.agentId, on: true, ...(doing ? { doing } : {}) });
+  }
+  endTyping(): void {
+    if (!this.typingIn) return;
+    this.svc.bus.emitEvent({ type: "typing", chatId: this.typingIn, agentId: this.agentId, on: false });
+    this.typingIn = undefined;
   }
   private noteWeb(d: Doing): void {
     if (d.kind === "search") this.turnWeb.searches++;
@@ -178,6 +195,11 @@ export class AgentWorker {
     };
   }
   private setState(state: AgentState, detail = "", chatId?: string): void {
+    // somebody waits for this start: they see that their message was taken, not an agent that does nothing
+    if (this.taken && (state === "starting" || state === "idle")) {
+      if (this.status.state === "working") return;
+      [state, detail, chatId] = ["working", GETTING_READY, this.taken.chatId];
+    }
     this.status = { state, detail, since: now(), heartbeat: now(), chatId };
     this.svc.bus.emitEvent({ type: "agent_status", agentId: this.agentId, status: this.status });
   }
@@ -357,7 +379,7 @@ export class AgentWorker {
       onPreparing: (on) => {
         // no turn runs yet: the message still waits, also when the server stops now
         if (this.activeDelivery) this.svc.setDeliveryState(this.activeDelivery.id, on ? "queued" : "injected");
-        if (on && this.status.state !== "starting") this.setState("starting", "Getting ready", this.activeChat);
+        if (on && this.status.state !== "starting") this.setState("starting", GETTING_READY, this.activeChat);
       },
     });
     this.conn = conn;
@@ -478,6 +500,7 @@ export class AgentWorker {
     this.idleTimer = undefined;
     clearTimeout(this.restartTimer);
     this.restartTimer = undefined;
+    if (!this.rt.isShuttingDown) this.endTyping();
     const conn = this.conn;
     const proc = this.proc;
     if (conn && this.activeSession) conn.cancel(this.activeSession);
@@ -540,6 +563,15 @@ export class AgentWorker {
   }
 
   cancelTurn(): void {
+    if (this.taken) {
+      // The engine goes on getting ready, for the next message.
+      this.svc.setDeliveryState(this.taken.id, "failed", "cancelled");
+      this.log({ kind: "lifecycle", text: "cancelled before the turn began" }, this.taken.chatId);
+      this.taken = undefined;
+      this.endTyping();
+      this.setState("starting", GETTING_READY);
+      return;
+    }
     if (this.conn && this.activeSession) this.conn.cancel(this.activeSession);
   }
 
@@ -798,21 +830,30 @@ export class AgentWorker {
       this.setState("budget", "spending limit reached");
       return "done";
     }
+    this.taken = d;
+    this.setState("working", this.conn && !this.conn.isClosed && this.sessions.has(d.chatId) ? readingOf(d) : GETTING_READY, d.chatId);
+    this.startTyping(d.chatId);
     const preparing = this.prepareSession(d, a);
     this.rt.preparing.add(preparing);
     const prepared = await preparing.finally(() => this.rt.preparing.delete(preparing));
-    if (!prepared) return "unhealthy";
-    if (prepared === "moved") return "done";
+    const cancelled = this.taken !== d;
+    this.taken = undefined;
+    if (!prepared || prepared === "moved" || cancelled || this.stopping || this.rt.isShuttingDown) {
+      if (!this.rt.isShuttingDown) this.endTyping();
+      if (!this.stopping && !this.rt.isShuttingDown && (this.status.state === "working" || this.status.state === "starting")) {
+        if (this.conn && !this.conn.isClosed) this.setState("idle");
+        else this.setState("crashed", NOT_STARTED);
+      }
+      return prepared ? "done" : "unhealthy";
+    }
     const { conn, session } = prepared;
-    if (this.stopping || this.rt.isShuttingDown) return "done";
     this.svc.setDeliveryState(d.id, "injected");
     this.activeDelivery = d;
     this.currentRequester = { type: d.fromType, id: d.fromId };
     this.activeSession = session.sessionId;
     this.activeChat = d.chatId;
     this.said.set(session.sessionId, []);
-    this.setState("working", d.fromType === "user" ? "Reading your message" : d.fromType === "agent" ? "Reading a message" : "Starting", d.chatId);
-    this.svc.bus.emitEvent({ type: "typing", chatId: d.chatId, agentId: a.id, on: true });
+    if (this.status.state !== "working" || this.status.detail !== readingOf(d)) this.setState("working", readingOf(d), d.chatId);
     this.turnSkills = [];
     this.turnWeb = { searches: 0, sites: [] };
     this.doing = null;
@@ -921,10 +962,8 @@ export class AgentWorker {
       this.said.delete(session.sessionId);
       this.activeSession = undefined;
       this.activeDelivery = undefined;
-      if (!this.stopping && !this.rt.isShuttingDown) {
-        this.svc.bus.emitEvent({ type: "typing", chatId: d.chatId, agentId: a.id, on: false });
-        if (this.conn && !this.conn.isClosed) this.setState("idle");
-      }
+      if (!this.rt.isShuttingDown) this.endTyping();
+      if (!this.stopping && !this.rt.isShuttingDown && this.conn && !this.conn.isClosed) this.setState("idle");
       this.activeChat = undefined;
     }
     return "done";
@@ -1311,7 +1350,7 @@ export class AgentRuntime {
     if (w?.brokenStart || this.svc.overBudget(a.id)) return CANT_ANSWER;
     const state = w?.status.state;
     if (state === "idle") return 0;
-    if (state === "working") return 1;
+    if (state === "working" && !w?.gettingReady) return 1;
     if (state === "waiting_approval") return 4;
     if (state === "crashed") return 5;
     if (this.db.prepare("SELECT 1 FROM agent_sessions WHERE agent_id = ? LIMIT 1").get(a.id)) return RUNNING;
@@ -1446,6 +1485,7 @@ export class AgentRuntime {
 
   /** Stop accepting new deliveries and clear pending approval timers immediately. */
   beginShutdown(): void {
+    for (const w of this.workers.values()) w.endTyping();
     this.shuttingDown = true;
     this.offBus?.();
     this.offBus = undefined;
