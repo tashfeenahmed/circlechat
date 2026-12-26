@@ -1075,7 +1075,7 @@ export class AgentWorker {
       parts.push(
         ...setup,
         `Chat: ${chat?.name ?? ""} (${chat?.kind === "dm" ? "one to one" : chat?.kind === "agents" ? "agents only, people can read it" : "group"}).`,
-        people.length ? `People here: ${people.join(", ")}.` : "",
+        people.length ? `People here: ${people.join(", ")}. A name does not tell you if someone is a he or a she: write "they", or the name, until you know.` : "",
         agents.length ? `Other agents here: ${agents.join(", ")}.` : "",
         mem.length ? `What you remember:\n${mem.join("\n")}` : "",
       );
