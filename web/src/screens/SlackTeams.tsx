@@ -269,7 +269,7 @@ export function SlackAndTeams() {
 function AgentPick({ value, onChange }: { value: string; onChange: (id: string) => void }) {
   const { agents } = useStore();
   return (
-    <select className="input sm" style={{ width: "auto" }} aria-label="Agent that answers" value={value} onChange={(e) => onChange(e.target.value)}>
+    <select className="input sm" style={{ width: "auto", maxWidth: "100%", paddingRight: 36 }} aria-label="Agent that answers" value={value} onChange={(e) => onChange(e.target.value)}>
       {agents.map((a) => (
         <option key={a.id} value={a.id}>
           {a.name}
