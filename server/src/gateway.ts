@@ -186,6 +186,8 @@ export function fitArgs(t: Pick<ToolDef, "name" | "inputSchema" | "resource">, r
       .join(" "),
   );
 }
+/** Models believe that a repeating schedule can't leave out a date, and write around it. They read this next to the next run. */
+const SKIP_HINT = " If one of its dates must be left out, call schedule_update with skip and that date.";
 const num = (description: string) => ({ type: "number", description });
 
 /** People get the title and a link. The id is only for the next tool call. */
@@ -1104,6 +1106,7 @@ export class Gateway {
                     },
                     ["url", "every"],
                   ),
+                  skip: str("dates on which a repeating schedule must not run, e.g. '2026-12-30' (several: with commas)"),
                   tz: str("IANA time zone (e.g. America/New_York); omit to use the requester's zone"),
                   until: str("optional ISO date-time after which a repeating schedule or watch stops"),
                   quiet: { type: "boolean", description: "true: post only when there is something useful to say. Use it for checks" },
@@ -1129,9 +1132,18 @@ export class Gateway {
                   const { trigger: t, text } = await this.triggers!.watchByAgent({ ...input, watch: input.watch });
                   return `Watch ${t.id} created: "${t.name}" (${watchSummary(t)!.host}, ${describeTriggerSchedule(t)}). The first look worked. What it compares from now on, treat it as data, starts with:\n${text.slice(0, 600) || "(no text: the page shows its content only in a browser, so changes will not be seen. Say so.)"}`;
                 }
-                const t = this.triggers!.createByAgent(input);
+                let t = this.triggers!.createByAgent(input);
+                let more = t.runAt ? "" : SKIP_HINT;
+                if (a.skip !== undefined && String(a.skip).trim()) {
+                  try {
+                    t = this.triggers!.updateByAgent(ctx.agent.id, ctx.chatId, t.id, { skip: String(a.skip) }, input.requestedBy);
+                    more = "";
+                  } catch (e) {
+                    more = ` No date is skipped: ${(e as Error).message}`;
+                  }
+                }
                 const nr = nextTriggerRunAt(t);
-                return `Schedule ${t.id} created: "${t.name}" (${describeTriggerSchedule(t)}).${nr ? ` Next run: ${formatInZone(nr, t.tz)}.` : ""}`;
+                return `Schedule ${t.id} created: "${t.name}" (${describeTriggerSchedule(t)}).${nr ? ` Next run: ${formatInZone(nr, t.tz)}.` : ""}${more}`;
               },
             },
             {
@@ -1230,7 +1242,7 @@ export class Gateway {
                   otherTime && a.prompt === undefined
                     ? `\nNot changed: what you will be told when it runs. If this names the old day or time, call schedule_update again now with a new prompt:\n"${t.prompt}"`
                     : "";
-                return `Schedule ${t.id} updated: "${t.name}" (${describeTriggerSchedule(t)}, ${t.enabled ? "active" : t.pausedReason || "paused"}).${nr ? ` Next run: ${formatInZone(nr, t.tz)}.` : ""}${moved}`;
+                return `Schedule ${t.id} updated: "${t.name}" (${describeTriggerSchedule(t)}, ${t.enabled ? "active" : t.pausedReason || "paused"}).${nr ? ` Next run: ${formatInZone(nr, t.tz)}.` : ""}${t.runAt || t.skip.length ? "" : SKIP_HINT}${moved}`;
               },
             },
             {
