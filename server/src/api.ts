@@ -119,10 +119,9 @@ export function canViewAgentBrowser(app: App, user: { id: string; role: Role }, 
   return RANK[user.role] >= RANK.builder || (!!working && inChat(app, user.id, working));
 }
 
-/** The chats a person may read: the ones they are in, and the agents-only chats. Admins get no extra here. */
+/** The chats a person may read: the ones they are in, and what agents say to each other for those. Admins get no extra here. */
 export function inChat(app: App, userId: string, chatId: string): boolean {
-  const ch = app.svc.chat(chatId);
-  return !!ch && (ch.kind === "agents" ? isActiveUser(app.db, userId) : app.svc.isMember(chatId, "user", userId));
+  return app.svc.canRead(userId, chatId);
 }
 
 /** An agent's status for one person. Outside the chat it works in, they only learn that it is busy. */
@@ -260,6 +259,13 @@ export function buildApi(app: App): Hono<Env> {
     setCookie(c, "cc_session", t, { httpOnly: true, sameSite: "Lax", path: "/", maxAge: 30 * 86400, secure: isHttps(c) });
     return t;
   };
+  /** Somebody came in with an invite: the groups they are in now say so. */
+  const tellJoined = (chats: string[], uid: string) => {
+    for (const cid of chats) {
+      app.bus.emitEvent({ type: "chat", chat: svc.chat(cid) });
+      if (svc.chat(cid)?.kind === "group") svc.tellMember(cid, `${app.gateway.authorName("user", uid)} joined.`, { userId: uid });
+    }
+  };
   const requireRole = (u: User, role: Role) => {
     if (RANK[u.role] < RANK[role]) throw new HttpError(403, `Only ${role}s and above can do that`);
   };  // What a person may see: chats they're in, plus the visible agents-only chats. Admins see everything.
@@ -362,7 +368,11 @@ export function buildApi(app: App): Hono<Env> {
   });
   api.post("/api/logout", (c) => {
     const t = getCookie(c, "cc_session");
-    if (t) db.prepare("DELETE FROM sessions WHERE token = ?").run(t);
+    if (t) {
+      const s = db.prepare("SELECT user_id FROM sessions WHERE token = ?").get(t) as { user_id: string } | undefined;
+      db.prepare("DELETE FROM sessions WHERE token = ?").run(t);
+      if (s) app.bus.emitEvent({ type: "signed_out", userId: s.user_id });
+    }
     deleteCookie(c, "cc_session", { path: "/" });
     return c.json({ ok: true });
   });
@@ -447,7 +457,7 @@ export function buildApi(app: App): Hono<Env> {
       throw e;
     }
     app.bus.emitEvent({ type: "person", userId: uid, left: false });
-    for (const cid of joined) app.bus.emitEvent({ type: "chat", chat: svc.chat(cid) });
+    tellJoined(joined, uid);
     login(c, uid);
     return c.json({ user: userById(uid) });
   });
@@ -929,7 +939,7 @@ export function buildApi(app: App): Hono<Env> {
         return c.redirect(oauthErrorRedirect(c, purpose, meta, "account_exists"), 302);
       }
       app.bus.emitEvent({ type: "person", userId: uid, left: false });
-      for (const cid of joined) app.bus.emitEvent({ type: "chat", chat: svc.chat(cid) });
+      tellJoined(joined, uid);
       login(c, uid);
       return c.redirect("/chats", 302);
     }
@@ -1097,6 +1107,7 @@ export function buildApi(app: App): Hono<Env> {
       } catch {}
       throw e;
     }
+    app.bus.emitEvent({ type: "signed_out", userId: row.user_id });
     loginLimiter.clear(`acct:${row.email}`);
     login(c, row.user_id);
     return c.json({ user: userById(row.user_id) });
@@ -1444,7 +1455,11 @@ export function buildApi(app: App): Hono<Env> {
   api.patch("/api/me", async (c) => {
     const u = c.get("user");
     const b = await c.req.json();
-    if (b.name) db.prepare("UPDATE users SET name = ? WHERE id = ?").run(String(b.name).slice(0, 60), u.id);
+    const newName = String(b.name ?? "").trim().slice(0, 60);
+    if (newName && newName !== u.name) {
+      db.prepare("UPDATE users SET name = ? WHERE id = ?").run(newName, u.id);
+      app.bus.emitEvent({ type: "person", userId: u.id, left: false });
+    }
     if (b.tz !== undefined) {
       const tz = String(b.tz).trim();
       if (!isValidTimeZone(tz)) throw bad(`unknown time zone "${tz}"`);
@@ -1461,8 +1476,17 @@ export function buildApi(app: App): Hono<Env> {
       const current = getCookie(c, "cc_session") ?? "";
       db.prepare("DELETE FROM sessions WHERE user_id = ? AND token != ?").run(u.id, current);
       if (b.revokeKeys === true) db.prepare("UPDATE api_keys SET revoked_at = ? WHERE user_id = ? AND revoked_at IS NULL").run(now(), u.id);
+      app.bus.emitEvent({ type: "signed_out", userId: u.id });
     }
     return c.json({ user: userById(u.id) });
+  });
+  // a lost phone, or a computer that somebody else uses
+  api.post("/api/me/sign-out-others", (c) => {
+    requireSession(c);
+    const u = c.get("user");
+    const r = db.prepare("DELETE FROM sessions WHERE user_id = ? AND token != ?").run(u.id, getCookie(c, "cc_session") ?? "");
+    app.bus.emitEvent({ type: "signed_out", userId: u.id });
+    return c.json({ ok: true, signedOut: Number(r.changes) });
   });
 
   // ---------------------------------------------------------------- personal API keys (session only)
@@ -1500,6 +1524,7 @@ export function buildApi(app: App): Hono<Env> {
       .prepare("UPDATE api_keys SET revoked_at = ? WHERE id = ? AND user_id = ? AND revoked_at IS NULL")
       .run(now(), c.req.param("id"), c.get("user").id);
     if (!res.changes) throw new HttpError(404, "not found");
+    app.bus.emitEvent({ type: "signed_out", userId: c.get("user").id });
     return c.json({ ok: true });
   });
 
@@ -1586,7 +1611,10 @@ export function buildApi(app: App): Hono<Env> {
     const target = userById(c.req.param("id"));
     if (!target) throw new HttpError(404, "not found");
     if (target.role === "owner") throw bad("the owner's role can't be changed");
-    if (b.role && ["admin", "builder", "member"].includes(b.role)) db.prepare("UPDATE users SET role = ? WHERE id = ?").run(b.role, target.id);
+    if (b.role && b.role !== target.role && ["admin", "builder", "member"].includes(b.role)) {
+      db.prepare("UPDATE users SET role = ? WHERE id = ?").run(b.role, target.id);
+      app.bus.emitEvent({ type: "person", userId: target.id, left: false });
+    }
     return c.json({ user: userById(target.id) });
   });
   api.delete("/api/users/:id", (c) => {
@@ -1619,6 +1647,7 @@ export function buildApi(app: App): Hono<Env> {
       .prepare("UPDATE api_keys SET revoked_at = ? WHERE id = ? AND user_id = ? AND revoked_at IS NULL")
       .run(now(), c.req.param("keyId"), target.id);
     if (!res.changes) throw new HttpError(404, "not found");
+    app.bus.emitEvent({ type: "signed_out", userId: target.id });
     return c.json({ ok: true });
   });
   api.post("/api/users/:id/reset-link", (c) => {
@@ -2015,7 +2044,7 @@ export function buildApi(app: App): Hono<Env> {
     const action = c.req.param("action");
     // builders run agents; anyone in the chat an agent is working in may stop that turn
     const u = c.get("user");
-    const inThatChat = action === "cancel" && !!w.status.chatId && svc.isMember(w.status.chatId, "user", u.id);
+    const inThatChat = action === "cancel" && !!w.status.chatId && svc.takesPart(u.id, w.status.chatId);
     if (!inThatChat) requireRole(u, "builder");
     if (action === "pause") await w.stop();
     if (action === "cancel") w.cancelTurn();
@@ -2367,7 +2396,7 @@ export function buildApi(app: App): Hono<Env> {
   const canSee = (u: User, cid: string) => {
     const chat = svc.chat(cid);
     if (!chat) throw new HttpError(404, "no such chat");
-    if (chat.kind === "agents" || svc.isMember(cid, "user", u.id)) return chat;
+    if (svc.canRead(u.id, cid)) return chat;
     throw new HttpError(403, "You're not in that chat");
   };
   setupRoutes(api, app, {
@@ -2417,17 +2446,26 @@ export function buildApi(app: App): Hono<Env> {
   api.patch("/api/chats/:id", async (c) => {
     const chat = canSee(c.get("user"), c.req.param("id"));
     const b = await c.req.json();
-    if (b.name) db.prepare("UPDATE chats SET name = ? WHERE id = ?").run(String(b.name).slice(0, 80), chat.id);
+    if (b.name) {
+      db.prepare("UPDATE chats SET name = ? WHERE id = ?").run(String(b.name).slice(0, 80), chat.id);
+      app.bus.emitEvent({ type: "chat", chat: svc.chat(chat.id) });
+    }
     return c.json({ chat: svc.chat(chat.id) });
   });
   api.post("/api/chats/:id/members", async (c) => {
-    const chat = canSee(c.get("user"), c.req.param("id"));
+    const u = c.get("user");
+    const chat = canSee(u, c.req.param("id"));
     const b = await c.req.json();
     const type = b.type === "agent" ? "agent" : "user";
     const mid = type === "agent" ? svc.agent(String(b.id))?.id : userById(String(b.id))?.id;
     if (!mid) throw bad("not found");
-    if (b.remove) svc.removeMember(chat.id, type, mid);
-    else svc.addMember(chat.id, type, mid);
+    if (!!b.remove === svc.isMember(chat.id, type, mid)) {
+      const who = app.gateway.authorName(type, mid);
+      if (b.remove) svc.removeMember(chat.id, type, mid);
+      else svc.addMember(chat.id, type, mid);
+      if (chat.kind === "group")
+        svc.tellMember(chat.id, mid === u.id ? `${who} left.` : `${u.name} ${b.remove ? "removed" : "added"} ${who}.`, type === "user" && !b.remove ? { userId: mid } : undefined);
+    }
     return c.json({ chat: svc.chat(chat.id) });
   });
   api.get("/api/chats/:id/messages", (c) => {
@@ -2787,7 +2825,7 @@ export function buildApi(app: App): Hono<Env> {
     if (ap.state !== "pending") throw new HttpError(409, `already ${ap.state}`);
     // who may answer: admins, the person whose request led to this, or anyone in the chat it was asked in
     const requester = ap.detail?.requester;
-    if (RANK[u.role] < RANK.admin && !(requester?.type === "user" && requester.id === u.id) && !(ap.chatId && svc.isMember(ap.chatId, "user", u.id)))
+    if (RANK[u.role] < RANK.admin && !(requester?.type === "user" && requester.id === u.id) && !(ap.chatId && svc.takesPart(u.id, ap.chatId)))
       throw new HttpError(403, "You can't answer this one");
     const b = await c.req.json();
     const decision = String(b.decision);
@@ -3957,8 +3995,7 @@ export function buildApi(app: App): Hono<Env> {
   });
   const canManageSchedule = (u: User, cid: string, t: any) => {
     if (!svc.chat(cid)) throw new HttpError(404, "no such chat");
-    const chat = svc.chat(cid);
-    const inChat = chat.kind === "agents" || svc.isMember(cid, "user", u.id);
+    const inChat = svc.canRead(u.id, cid);
     if (!isAdmin(u) && !inChat) throw new HttpError(403, "You're not in that chat");
     if (!t || t.chatId !== cid) throw new HttpError(404, "no such schedule");
     if (isAdmin(u) || (RANK[u.role] >= RANK.builder && inChat) || (t.requestedBy && t.requestedBy === u.id && inChat)) return;

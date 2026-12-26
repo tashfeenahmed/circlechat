@@ -8,6 +8,7 @@ import { attachmentKey, changeAttachments, dropAttachments, nextAttachmentId, on
 import { clampDraft, MAX_DRAFT_LEN } from "../drafts.ts";
 import { firstPhoneChat, isOwnWords, openedChatBefore, pickInitialChat, rememberChatOpened, startersToShow, type StarterTask } from "../starters.ts";
 import { useBus, useStore, isPhone, usePhone } from "../store.tsx";
+import { mentionPeople, type PersonHit } from "../mentionPeople.ts";
 import { Lightbox, type LightboxImage } from "../ui/Lightbox.tsx";
 import { Markdown, extractLocalMdImages } from "../ui/Markdown.tsx";
 import { PagePreview, isPageFile } from "../ui/PagePreview.tsx";
@@ -91,7 +92,8 @@ export function ChatAvatar({ c, size = 48 }: { c: Chat; size?: number }) {
 }
 
 export function ChatList({ active }: { active?: string }) {
-  const { chats, agent, user, me, go, drafts, typingDraftChatId, reloadChats, fail } = useStore();
+  const { chats, chatsLoaded, agent, user, me, go, drafts, typingDraftChatId, reloadChats, fail } = useStore();
+  const phone = usePhone();
   const [filter, setFilter] = useState<ChatFilter>("all");
   const [q, setQ] = useState("");
   const [menu, setMenu] = useState<"" | "group" | "dm">("");
@@ -338,11 +340,12 @@ export function ChatList({ active }: { active?: string }) {
         ]}
       />
       <div className="scroll">
-        {shown.length === 0 && (
+        {shown.length === 0 && !(phone && chatsLoaded && chats.length === 0) && (
           <div className="small muted" style={{ padding: "20px 24px" }}>
-            {chats.length === 0 ? "No chats yet. Start one with the + button." : "Nothing here."}
+            {!chatsLoaded ? "" : chats.length === 0 ? "No chats yet." : "Nothing here."}
           </div>
         )}
+        {phone && chatsLoaded && chats.length === 0 && <FirstChat />}
         {pinned.length > 0 && (
           <>
             <div className="list-sect">Pinned</div>
@@ -387,11 +390,11 @@ export function ChatList({ active }: { active?: string }) {
 
 // ================================================================ screen
 export function ChatsScreen({ chatId, info, msgId, browserAgentId }: { chatId?: string; info?: boolean; msgId?: string; browserAgentId?: string }) {
-  const { chats, hasSentMessages, go, me } = useStore();
+  const { chats, chatsLoaded, hasSentMessages, go, me } = useStore();
   useEffect(() => {
     if (chatId) return rememberChatOpened(me.id);
     if (!chats.length) return;
-    const own = chats.filter((c) => !c.source);
+    const own = chats.filter((c) => !c.source && c.kind !== "agents"); // what agents say to each other is not where a person starts
     if (!isPhone()) {
       const target = pickInitialChat(own, hasSentMessages);
       if (target) go(`/chats/${target.id}`, true);
@@ -409,7 +412,7 @@ export function ChatsScreen({ chatId, info, msgId, browserAgentId }: { chatId?: 
         <Conversation key={chatId} chatId={chatId} info={!!info} msgId={msgId} browserAgentId={info ? undefined : browserAgentId} />
       ) : (
         <div className="big-empty">
-          <Empty icon="chat">Pick a chat, or start a new one.</Empty>
+          {chatsLoaded && !chats.some((c) => c.kind !== "agents") ? <FirstChat /> : <Empty icon="chat">Pick a chat, or start a new one.</Empty>}
         </div>
       )}
     </div>
@@ -417,6 +420,38 @@ export function ChatsScreen({ chatId, info, msgId, browserAgentId }: { chatId?: 
 }
 
 // ================================================================ first steps
+/** Somebody new who is in no chat yet: who there is to write to. */
+function FirstChat() {
+  const { agents, me, go, fail, reloadChats } = useStore();
+  const open = async (a: Agent) => {
+    try {
+      const cid = await openDm(a.id);
+      await reloadChats();
+      go(`/chats/${cid}`);
+    } catch (e) {
+      fail(e);
+    }
+  };
+  if (!agents.length) return null;
+  return (
+    <div className="first-chat">
+      <h3>Hi {me.name.split(/\s+/)[0]}, who do you want to ask?</h3>
+      <div className="small muted">Pick an agent and write to it. Only you can read that chat.</div>
+      {agents.map((a) => (
+        <div key={a.id} className="row-chat" {...pressable(() => open(a), "button")}>
+          <AgentAv a={a} size={40} />
+          <div className="mid">
+            <div className="t">
+              <b>{a.name}</b>
+            </div>
+            <div className="p">{a.roleTitle || "Agent"}</div>
+          </div>
+        </div>
+      ))}
+    </div>
+  );
+}
+
 const IDEAS = [
   "What can you do for our team?",
   "Find the 3 best tools for running a small team and compare them",
@@ -425,7 +460,7 @@ const IDEAS = [
 ];
 /** Shown until a person has written in the chat: one tap starts a real conversation. */
 function StartHere({ chatId, agents }: { chatId: string; agents: Agent[] }) {
-  const { go, fail } = useStore();
+  const { go, fail, isBuilder, isAdmin } = useStore();
   const [busy, setBusy] = useState(false);
   const [templates, setTemplates] = useState<AgentTemplate[]>([]);
   const lead = agents[0];
@@ -471,12 +506,16 @@ function StartHere({ chatId, agents }: { chatId: string; agents: Agent[] }) {
         ))}
       </div>
       <div className="start-more">
-        <button className="btn sm ghost" onClick={() => go("/agents/new")}>
-          <Icon n="plus" size="sm" /> Add another agent
-        </button>
-        <button className="btn sm ghost" onClick={() => go("/people")}>
-          <Icon n="users" size="sm" /> Invite a teammate
-        </button>
+        {isBuilder && (
+          <button className="btn sm ghost" onClick={() => go("/agents/new")}>
+            <Icon n="plus" size="sm" /> Add another agent
+          </button>
+        )}
+        {isAdmin && (
+          <button className="btn sm ghost" onClick={() => go("/people")}>
+            <Icon n="users" size="sm" /> Invite a teammate
+          </button>
+        )}
       </div>
     </div>
   );
@@ -2184,7 +2223,7 @@ function CentredNote({ m }: { m: Message }) {
     const from = agent(m.meta.from);
     const to = agent(m.meta.to);
     return (
-      <div className="pill-c click" title="Open the agents chat" onClick={() => m.meta.agentsChat && go(`/chats/${m.meta.agentsChat}`)}>
+      <div className={"pill-c" + (m.meta.agentsChat ? " click" : "")} title={m.body} onClick={() => m.meta.agentsChat && go(`/chats/${m.meta.agentsChat}`)}>
         {from && <AgentAv a={from} size={28} dot={false} />}
         <span style={{ maxWidth: 460, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{m.body}</span>
         <Icon n="arrow" size="sm" />
@@ -2960,7 +2999,7 @@ export interface MentionQuery {
 
 export function detectMentionQuery(value: string, caret: number): MentionQuery | null {
   const before = value.slice(0, caret);
-  const mm = /(^|[^\w@])@([a-z0-9_-]*)$/i.exec(before);
+  const mm = /(^|[^\p{L}\p{N}_@])@([\p{L}\p{M}\p{N}_-]*)$/iu.exec(before);
   return mm ? { q: mm[2], start: caret - mm[2].length - 1 } : null;
 }
 
@@ -2980,6 +3019,8 @@ export function MentionPopover({
   sel,
   onPick,
   onAddAgent,
+  people = [],
+  onPickPerson,
   className = "card mention-pop",
 }: {
   agents: Agent[];
@@ -2987,19 +3028,21 @@ export function MentionPopover({
   sel: number;
   onPick: (a: Agent | "all") => void;
   onAddAgent?: () => void;
+  people?: PersonHit[];
+  onPickPerson?: (p: PersonHit) => void;
   className?: string;
 }) {
   return (
     <div className={className}>
       <div className="small muted" style={{ fontWeight: 600, padding: "6px 10px" }}>
-        Agents in this chat
+        {onPickPerson ? "In this chat" : "Agents in this chat"}
       </div>
-      {matches.length === 0 && (
+      {matches.length + people.length === 0 && (
         <div className="small muted" style={{ padding: "6px 10px" }}>
-          {agents.length ? "No agent by that name here." : "No agents in this chat yet."}
+          {onPickPerson ? "Nobody by that name here." : agents.length ? "No agent by that name here." : "No agents in this chat yet."}
         </div>
       )}
-      <div role="listbox" id="mention-list" aria-label="Agents in this chat">
+      <div role="listbox" id="mention-list" aria-label={onPickPerson ? "In this chat" : "Agents in this chat"}>
         {matches.map((a, i) =>
           a === "all" ? (
             <div
@@ -3051,6 +3094,27 @@ export function MentionPopover({
             </div>
           ),
         )}
+        {people.map((p, j) => (
+          <div
+            key={p.user.id}
+            id={`mention-${matches.length + j}`}
+            role="option"
+            aria-selected={matches.length + j === sel}
+            className={"row-chat" + (matches.length + j === sel ? " on" : "")}
+            onMouseDown={(e) => {
+              e.preventDefault();
+              onPickPerson?.(p);
+            }}
+          >
+            <UserAv u={p.user} size={40} />
+            <div className="mid">
+              <div className="t">
+                <b>{p.user.name}</b>
+              </div>
+              <div className="p">@{p.handle} · agents don't answer this</div>
+            </div>
+          </div>
+        ))}
       </div>
       {onAddAgent && (
         <div
@@ -3105,7 +3169,7 @@ function Composer({
   voiceModeOpen?: boolean;
   onDictationStart?: () => void;
 }) {
-  const { me, fail, toast, drafts, setTypingDraftChatId, setDraft, clearDraft, voiceSettings } = useStore();
+  const { me, users, fail, toast, drafts, setTypingDraftChatId, setDraft, clearDraft, voiceSettings } = useStore();
   const phone = usePhone();
   const [text, setText] = useState(() => drafts[chat.id] ?? "");
   const [sending, setSending] = useState(false);
@@ -3371,6 +3435,10 @@ function Composer({
 
   const matches = useMemo(() => (mention ? filterMentionAgents(agents, mention.q, chat.kind === "group") : []), [mention, agents, chat.kind]);
 
+  const inChat = useMemo(() => new Set(chat.members.filter((m) => m.type === "user" && m.id !== me.id).map((m) => m.id)), [chat.members, me.id]);
+  const people = useMemo(() => (mention && chat.kind === "group" ? mentionPeople(users.filter((u) => inChat.has(u.id)), agents, mention.q) : []), [mention, chat.kind, users, inChat, agents]);
+  const hits = matches.length + people.length;
+
   const slash = useSkillPicker({ agents, text, setText: updateText, ta });
 
   const detect = (value: string, caret: number) => {
@@ -3379,11 +3447,11 @@ function Composer({
     setMention(m);
     if (m) setSel(0);
   };
-  const pick = (a: Agent | "all") => {
+  const pick = (a: Agent | "all") => insertHandle(a === "all" ? "all" : a.handle);
+  const insertHandle = (h: string) => {
     if (!mention) return;
     const el = ta.current!;
     const caret = el.selectionStart;
-    const h = a === "all" ? "all" : a.handle;
     const next = text.slice(0, mention.start) + "@" + h + " " + text.slice(caret);
     updateText(next);
     setMention(null);
@@ -3508,15 +3576,21 @@ function Composer({
   };
   const onKey = (e: RKE<HTMLTextAreaElement>) => {
     if (slash.onKey(e)) return;
-    if (mention && (matches.length > 0 || e.key === "Escape")) {
+    if (mention && (hits > 0 || e.key === "Escape")) {
       if (e.key === "ArrowDown") {
         e.preventDefault();
-        setSel((s) => (s + 1) % matches.length);
+        setSel((s) => (s + 1) % hits);
         return;
       }
       if (e.key === "ArrowUp") {
         e.preventDefault();
-        setSel((s) => (s - 1 + matches.length) % matches.length);
+        setSel((s) => (s - 1 + hits) % hits);
+        return;
+      }
+      const person = people[sel - matches.length];
+      if ((e.key === "Enter" || e.key === "Tab") && person) {
+        e.preventDefault();
+        insertHandle(person.handle);
         return;
       }
       if ((e.key === "Enter" || e.key === "Tab") && matches[sel]) {
@@ -3554,6 +3628,8 @@ function Composer({
           matches={matches}
           sel={sel}
           onPick={pick}
+          people={people}
+          onPickPerson={chat.kind === "group" ? (p) => insertHandle(p.handle) : undefined}
           onAddAgent={
             chat.kind === "group"
               ? () => {
@@ -3758,6 +3834,7 @@ function Composer({
                 ))}
             </div>
             <textarea
+              dir="auto"
               ref={ta}
               rows={1}
               value={text}
@@ -3765,7 +3842,7 @@ function Composer({
               placeholder={placeholder}
               aria-label="Message"
               {...slash.aria}
-              {...mentionAria(!!mention && matches.length > 0, sel)}
+              {...mentionAria(!!mention && hits > 0, sel)}
               onChange={(e) => {
                 selRef.current = { start: e.target.selectionStart, end: e.target.selectionEnd };
                 updateText(e.target.value);
@@ -3817,6 +3894,8 @@ function GroupInfo({ chat, onClose }: { chat: Chat; onClose: () => void }) {
   const [schedules, setSchedules] = useState<Schedule[]>([]);
   const [memCount, setMemCount] = useState(0);
   const [name, setName] = useState(chat.name);
+  useEffect(() => setName(chat.name), [chat.name]); // somebody else renamed it
+  const [leaving, setLeaving] = useState(false);
   const loadSchedules = useCallback(() => {
     api
       .get(`/api/chats/${chat.id}/schedules`)
@@ -3969,6 +4048,30 @@ function GroupInfo({ chat, onClose }: { chat: Chat; onClose: () => void }) {
             </div>
           )}
         </div>
+        {chat.kind === "group" && userMembers.length > 1 && userMembers.some((m) => m.id === me.id) && (
+          <button type="button" className="btn sm ghost" style={{ marginTop: 8 }} onClick={() => setLeaving(true)}>
+            Leave this chat
+          </button>
+        )}
+        {leaving && (
+          <Modal
+            title={`Leave ${chat.name}?`}
+            onClose={() => setLeaving(false)}
+            width={420}
+            footer={
+              <>
+                <button className="btn ghost" style={{ marginLeft: "auto" }} onClick={() => setLeaving(false)}>
+                  Cancel
+                </button>
+                <button className="btn primary" onClick={() => api.post(`/api/chats/${chat.id}/members`, { type: "user", id: me.id, remove: true }).catch(fail)}>
+                  Leave
+                </button>
+              </>
+            }
+          >
+            You no longer see this chat. Somebody in it can add you again.
+          </Modal>
+        )}
         <div className="sect">Schedules and events</div>
         <div className="sched-panel-list">
           {schedules.length === 0 && <div className="sched-panel-empty small muted">No schedules or events in this chat.</div>}
@@ -4137,13 +4240,20 @@ function NewChatModal({ onClose }: { onClose: () => void }) {
   const [name, setName] = useState("");
   const [sel, setSel] = useState<Member[]>([]);
   const [busy, setBusy] = useState(false);
+  // nobody wants to think of a name first
+  const fromMembers = sel
+    .map((m) => (m.type === "agent" ? agents.find((a) => a.id === m.id)?.name : users.find((u) => u.id === m.id)?.name.split(/\s+/)[0]))
+    .filter(Boolean)
+    .join(", ")
+    .slice(0, 80);
+  const chatName = name.trim() || fromMembers;
   const has = (m: Member) => sel.some((x) => x.id === m.id && x.type === m.type);
   const flip = (m: Member) => setSel(has(m) ? sel.filter((x) => !(x.id === m.id && x.type === m.type)) : [...sel, m]);
   const create = async () => {
     setBusy(true);
     try {
       const r = await api.post("/api/chats", {
-        name,
+        name: chatName,
         agents: sel.filter((m) => m.type === "agent").map((m) => m.id),
         users: sel.filter((m) => m.type === "user").map((m) => m.id),
       });
@@ -4166,7 +4276,7 @@ function NewChatModal({ onClose }: { onClose: () => void }) {
           <button className="btn ghost" style={{ marginLeft: "auto" }} onClick={onClose}>
             Cancel
           </button>
-          <button className="btn primary" disabled={!name.trim() || busy} onClick={create}>
+          <button className="btn primary" disabled={!chatName || busy} onClick={create}>
             Start the chat
           </button>
         </>
@@ -4177,7 +4287,7 @@ function NewChatModal({ onClose }: { onClose: () => void }) {
           <label className="label" htmlFor="cn">
             Name
           </label>
-          <input id="cn" className="input" value={name} onChange={(e) => setName(e.target.value)} placeholder="Launch crew" autoFocus onKeyDown={(e) => e.key === "Enter" && name.trim() && create()} />
+          <input id="cn" className="input" value={name} onChange={(e) => setName(e.target.value)} placeholder={fromMembers || "Launch crew"} autoFocus onKeyDown={(e) => e.key === "Enter" && name.trim() && create()} />
         </div>
         <div>
           <label className="label">Agents</label>

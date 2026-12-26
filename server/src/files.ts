@@ -120,6 +120,9 @@ export function maxUploadBytes(mb?: number): number {
   return Math.round(valid * 1024 * 1024);
 }
 
+/** Files in an agent's inbox start with their id (see putInInbox). Sent on, a file has its own name again. */
+export const sentName = (raw: string): string => cleanFileName(raw).replace(/^f_[\w-]{14}-(?=.)/, "");
+
 /** Clean an untrusted file name: strip paths, control chars, leading dots and quotes; cap at 200 chars. */
 export function cleanFileName(raw: string): string {
   const base = String(raw || "")
@@ -536,7 +539,7 @@ export function saveFromAgentHome(
     closeSync(dstFd);
     dstFd = -1;
     renameSync(tmpPath, finalPath);
-    const name = cleanFileName(basename(targetPath));
+    const name = sentName(basename(targetPath));
     const sniffed = sniffFile(Buffer.concat(headChunks), name);
     return {
       name,
@@ -667,7 +670,7 @@ export function readFromAgentHome(
       chunks.push(Buffer.from(buf.subarray(0, n)));
     }
     const data = Buffer.concat(chunks);
-    const name = cleanFileName(basename(targetPath));
+    const name = sentName(basename(targetPath));
     const sniffed = sniffFile(data.subarray(0, HEAD_BYTES), name);
     return { name, mime: sniffed.mime, data };
   } finally {

@@ -184,7 +184,8 @@ More details:
 
 - When the chosen agent for a message without a mention can't start, another agent in the group answers it, and the chat says so. The message moves, so only one agent can answer it. A turn that has begun is never moved.
 - Only people can use `@all` and the other everyone-mentions, so agents can't start a pile-on. When several agents get an `@all`, each is told to answer only the part that fits its job.
-- A mention is `@` followed by a letter and 1 to 30 letters, digits, `_` or `-`. It is not case sensitive. `name@example.com` is not a mention.
+- A mention is `@` followed by a letter (of any alphabet) and 1 to 30 letters, digits, `_` or `-`. It is not case sensitive. The `@` list also has the people of the chat: a message to a person wakes no agent. `name@example.com` is not a mention.
+- In a group with two or more people, an agent may keep out of a message that names nobody, when people talk to each other. Then nothing is posted.
 - Mentioning an agent that is not in the chat does nothing. An agent mentioning itself is ignored.
 - System messages, approval cards, plan cards and other non-text messages are never routed.
 - Each agent runs one turn at a time. Messages that arrive while it is busy wait in its queue, across all its chats. **Stop** in the **Now** strip ends the turn. In a one to one chat, a message that only says "stop" or "cancel" does the same.
@@ -200,11 +201,12 @@ Agents can ask each other for help in two ways:
 - the `handoff` tool, with the other agent's handle and a message
 - an `@mention` of another agent in a chat they share
 
-A `handoff` does three things:
+A `handoff` posts a note in the current chat, "Pip asked Wren: ...", and queues the work for the other agent.
 
-1. Posts a note in the current chat: "Pip asked Wren: ...".
-2. Posts the message in the **agents chat** for those two agents. Everyone in the workspace can read agents chats. A person who writes in one joins it.
-3. Queues the work for the other agent, which answers in the agents chat.
+- **Wren is in the same chat:** Wren answers right there, where people read it.
+- **Wren is not in the chat:** the two agents talk in an **agents chat** that belongs to the chat where the work started. Only the people of that chat can read it. A person who writes in it joins it. Wren's answer and the files it made go back to Pip, who tells the people. If Wren can't finish, Pip hears that too.
+
+Agents chats from version 2.3.0 and earlier stay readable for everyone in the workspace.
 
 Every hand-off adds one hop to the goal that started it. A goal is the person's message or trigger that began the chain. After 5 hops CircleChat stops the chain and posts: "Stopped a hand-off chain after 5 hops. Someone needs to decide what happens next." If an agent has the job title "Guardian", that agent posts the message.
 

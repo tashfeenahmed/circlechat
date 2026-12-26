@@ -4,7 +4,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import { ApiError, api, type AlwaysAskRule, type ApiKey, type BrowserImageStatus, type CatalogStatus, type MailSettings, type OAuthProviderConfig, type OAuthProviderId, type PushDevice } from "../api.ts";
 import { RESIZE_RUNNING_TEXT, parseHostingNotices, paymentFailedText, upgradeWithoutPreview, type UpgradeQuestion } from "../hostingNotices.ts";
-import { useBus, useStore } from "../store.tsx";
+import { leaveNow, useBus, useStore } from "../store.tsx";
 import { triggerInstall, usePwaInstall } from "../pwa.ts";
 import { AgentAv, COLOURS, EngIcon, Empty, GoogleMark, Icon, MicrosoftMark, Modal, Seg, Toggle, UserAv, ago, dollars, formatCallPrice, formatEur, pressable } from "../ui/ui.tsx";
 import { OUTLOOK_MAILBOX_PERMISSIONS } from "../ui/mailProviders.ts";
@@ -100,6 +100,25 @@ function Server() {
   const [publicPages, setPublicPages] = useState(true);
   const [perm, setPerm] = useState(typeof Notification === "undefined" ? "unsupported" : Notification.permission);
   const [changingPw, setChangingPw] = useState(false);
+  const [myName, setMyName] = useState(me.name);
+  useEffect(() => setMyName(me.name), [me.name]);
+  const saveMyName = async () => {
+    if (!myName.trim() || myName.trim() === me.name) return;
+    try {
+      await api.patch("/api/me", { name: myName.trim() });
+      toast("Name saved");
+    } catch (e) {
+      fail(e);
+    }
+  };
+  const signOutOthers = async () => {
+    try {
+      const r = await api.post<{ signedOut: number }>("/api/me/sign-out-others");
+      toast(r.signedOut ? "Signed out on your other devices" : "You are only signed in here");
+    } catch (e) {
+      fail(e);
+    }
+  };
   const [br, setBr] = useState({
     loaded: false,
     enabled: true,
@@ -222,6 +241,7 @@ function Server() {
   };
   const logout = async () => {
     clearAllDrafts();
+    leaveNow();
     try {
       await api.post("/api/logout");
     } finally {
@@ -240,6 +260,47 @@ function Server() {
       <p className="muted" style={{ marginTop: 4 }}>
         CircleChat {version} · {location.host}
       </p>
+      <div className="sect">You</div>
+      <div className="group">
+        <div className="it">
+          <UserAv u={me} />
+          <div className="grow" style={{ minWidth: 0 }}>
+            <input
+              className="input sm"
+              value={myName}
+              maxLength={60}
+              onChange={(e) => setMyName(e.target.value)}
+              onKeyDown={(e) => e.key === "Enter" && saveMyName()}
+              aria-label="Your name"
+            />
+            <div className="small muted ellip" style={{ marginTop: 4 }}>
+              {me.email} · {me.role.charAt(0).toUpperCase() + me.role.slice(1)}
+            </div>
+          </div>
+          {myName.trim() && myName.trim() !== me.name && (
+            <button className="btn sm primary" onClick={saveMyName}>
+              Save
+            </button>
+          )}
+        </div>
+        <div className="it">
+          <span className="ic">
+            <Icon n="lock" />
+          </span>
+          <div className="grow">Signed in</div>
+          <div className="it-actions">
+            <button className="btn sm" onClick={() => setChangingPw(true)}>
+              Change password
+            </button>
+            <button className="btn sm" onClick={signOutOthers}>
+              Sign out other devices
+            </button>
+            <button className="btn sm" onClick={logout}>
+              Sign out
+            </button>
+          </div>
+        </div>
+      </div>
       <div className="sect">Workspace</div>
       <div className="group">
         <div className="it">
@@ -457,26 +518,6 @@ function Server() {
             )}
           </div>
         )}
-      </div>
-      <div className="sect">You</div>
-      <div className="group">
-        <div className="it">
-          <UserAv u={me} />
-          <div className="grow" style={{ minWidth: 0 }}>
-            <b style={{ fontWeight: 600 }}>{me.name}</b>
-            <div className="small muted ellip">
-              {me.email} · {me.role.charAt(0).toUpperCase() + me.role.slice(1)}
-            </div>
-          </div>
-          <div className="it-actions">
-            <button className="btn sm" onClick={() => setChangingPw(true)}>
-              Change password
-            </button>
-            <button className="btn sm" onClick={logout}>
-              Sign out
-            </button>
-          </div>
-        </div>
       </div>
       {me.role === "owner" && !hosted && <YourData workspace={workspace} />}
       {changingPw && <ChangePasswordModal onClose={() => setChangingPw(false)} />}

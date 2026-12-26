@@ -29,8 +29,12 @@ export type BusEvent =
   | { type: "chat_app"; app: "slack" | "teams" }
   | { type: "mailbox"; chatId: string; agentId: string; mailbox: unknown }
   | { type: "skill"; skillId: string; deleted?: boolean }
-  /** somebody was removed from the workspace (their connections end), or is back */
-  | { type: "person"; userId: string; left: boolean };
+  /** somebody was removed from the workspace (their connections end), is back, or has a new name or role */
+  | { type: "person"; userId: string; left: boolean }
+  /** only for that person: they are no longer in this chat */
+  | { type: "chat_left"; chatId: string; userId: string }
+  /** a sign-in or key of this person ended: open connections that used it end too. Never sent to browsers. */
+  | { type: "signed_out"; userId: string };
 
 export type AgentState = "stopped" | "starting" | "idle" | "working" | "waiting_approval" | "crashed" | "sleeping" | "budget";
 export interface AgentStatus {

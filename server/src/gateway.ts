@@ -820,7 +820,8 @@ export class Gateway {
       {
         name: "handoff",
         category: "core",
-        description: "Hand a piece of work to another agent. They get your message in their own session and reply in the visible agents chat.",
+        description:
+          "Hand a piece of work to another agent. They start at once, but they can't open your folder and don't see your unsent work: put everything they need in the message and list every file in files. An agent in this chat answers in this chat, where people read it; ask them to @mention you if you must go on after that. An agent who is not in this chat sends the answer to you, and you tell the people.",
         inputSchema: S(
           {
             agent: str("handle of the agent, e.g. pip"),
@@ -834,27 +835,35 @@ export class Gateway {
           if (!target) return `No agent called @${a.agent}`;
           if (target.id === ctx.agent.id) return "You can't hand off to yourself.";
           const hop = this.currentHop(ctx) + 1;
-          const backChat = svc.agentsChat(ctx.agent.id, target.id);
-          // Everybody can read the agents chat, so the files go straight to the other agent and not into that chat.
+          // An agent of this chat works right here, where it sees the files and people see its answer.
+          const here = svc.isMember(ctx.chatId, "agent", target.id);
+          const now = this.db.prepare("SELECT id, source_message_id AS src FROM deliveries WHERE agent_id = ? AND state = 'injected' ORDER BY updated_at DESC LIMIT 1").get(ctx.agent.id) as { id: string; src: string } | undefined;
+          // this agent works for another one too: the answer to that one waits for this hand-off
+          const forMessage = now?.src && svc.message(now.src)?.meta?.handoff ? now.src : "";
+          const from = svc.chat(ctx.chatId);
+          const backChat = here ? ctx.chatId : svc.agentsChat(ctx.agent.id, target.id, from?.kind === "agents" ? (from.origin ?? "") : ctx.chatId);
+          // The files go straight to the other agent, not into the chat.
           const names = (Array.isArray(a.files) ? a.files : []).map(String).slice(0, MAX_FILES_PER_MESSAGE);
           const paths = names.map((n) => this.giveFile(ctx, target, backChat, n));
           const text = paths.length ? `${a.message}\n\nAttached files (in your home folder):\n${paths.map((p) => `- ${p}`).join("\n")}` : String(a.message);
-          svc.insertMessage({
+          const note = svc.insertMessage({
             chatId: ctx.chatId,
             authorType: "system",
             authorId: "",
             kind: "handoff",
             body: `${ctx.agent.name} asked ${target.name}: ${a.message}`,
-            meta: { from: ctx.agent.id, to: target.id, hop, agentsChat: backChat },
+            meta: { from: ctx.agent.id, to: target.id, hop, ...(here ? {} : { agentsChat: backChat }) },
           });
-          svc.insertMessage({
-            chatId: backChat,
-            authorType: "agent",
-            authorId: ctx.agent.id,
-            kind: "text",
-            body: String(a.message),
-            meta: { handoff: true, originChat: ctx.chatId },
-          });
+          const asked = here
+            ? note
+            : svc.insertMessage({
+                chatId: backChat,
+                authorType: "agent",
+                authorId: ctx.agent.id,
+                kind: "text",
+                body: String(a.message),
+                meta: { handoff: true, originChat: ctx.chatId, forDelivery: now?.id ?? "", ...(forMessage ? { forMessage } : {}) },
+              });
           const d = svc.deliver({
             agentId: target.id,
             chatId: backChat,
@@ -863,10 +872,12 @@ export class Gateway {
             text,
             hop,
             goalId: this.currentGoal(ctx),
+            sourceMessageId: asked.id,
           });
-          return d
-            ? `Handed to @${target.handle} (hop ${hop} of 5). Their reply will appear in the agents chat.`
-            : "Hand-off limit reached. A person needs to decide what happens next.";
+          if (!d) return "Hand-off limit reached. A person needs to decide what happens next.";
+          return here
+            ? `Handed to @${target.handle} (hop ${hop} of 5). They answer in this chat, so people see it there. Don't do that part yourself.`
+            : `Handed to @${target.handle} (hop ${hop} of 5). Their answer comes to you as a new message, and then you tell the people here. End your turn now, in one sentence say what you asked for.`;
         },
       },
       {
@@ -964,7 +975,7 @@ export class Gateway {
         run: async (a, ctx) => {
           const tid = String(a.id ?? a.taskId ?? "").trim();
           const existing = svc.task(tid);
-          if (!existing || !svc.isMember(existing.chatId, "agent", ctx.agent.id)) {
+          if (!existing || !svc.agentChatsOpenIn(ctx.agent.id, ctx.chatId).includes(existing.chatId)) {
             throw new Error("no such task (pass the exact task id, e.g. t_..., for a task in a chat you are in)");
           }
           const patch: any = {};
@@ -1044,7 +1055,7 @@ export class Gateway {
         run: async (a, ctx) => {
           const tid = String(a.taskId ?? a.id ?? "").trim();
           const t = svc.task(tid);
-          if (!t || !svc.isMember(t.chatId, "agent", ctx.agent.id)) {
+          if (!t || !svc.agentChatsOpenIn(ctx.agent.id, ctx.chatId).includes(t.chatId)) {
             throw new Error("no such task (pass the exact task id, e.g. t_..., for a task in a chat you are in)");
           }
           const comments = svc.taskComments(t.id);
@@ -1075,7 +1086,7 @@ export class Gateway {
         run: async (a, ctx) => {
           const tid = String(a.taskId ?? a.id ?? "").trim();
           const t = svc.task(tid);
-          if (!t || !svc.isMember(t.chatId, "agent", ctx.agent.id)) {
+          if (!t || !svc.agentChatsOpenIn(ctx.agent.id, ctx.chatId).includes(t.chatId)) {
             throw new Error("no such task (pass the exact task id, e.g. t_..., for a task in a chat you are in)");
           }
           svc.addTaskComment({ taskId: t.id, authorType: "agent", authorId: ctx.agent.id, body: String(a.body) });

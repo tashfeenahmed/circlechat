@@ -12,9 +12,9 @@ import { now, getSetting, json } from "../db.ts";
 import { AcpConnection, DEFAULT_SESSION_OPEN_TIMEOUT_MS, errorText, isPreparing, type PermissionRequest, type PermissionOutcome } from "./acp.ts";
 import { engineById, agentDirs, putInInbox, sandboxMemory, type EngineContext, type LaunchSpec, type ModelProvider } from "./engines.ts";
 import type { Services, Agent, Delivery } from "../services.ts";
-import { CANT_ANSWER, MENTION_ALL, mentions } from "../services.ts";
+import { CANT_ANSWER, MENTION_ALL, mentions, type Message } from "../services.ts";
 import { cleanFileName, fileDiskPath, formatBytes, MAX_DELIVERY_COPY_BYTES } from "../files.ts";
-import { formatInZone, isQuietReply, zonedParts } from "../triggers.ts";
+import { formatInZone, isQuietReply, QUIET_MARK, zonedParts } from "../triggers.ts";
 import type { Gateway } from "../gateway.ts";
 import type { Bus, AgentStatus, ActivityEntry, AgentState } from "../bus.ts";
 import { appendToolCall } from "../toollog.ts";
@@ -860,6 +860,7 @@ export class AgentWorker {
         body: `${a.name} has reached the spending limit for this month, so it did not start. An admin can raise the limit in Models and keys.`,
         meta: { reason: "budget", agentId: a.id },
       });
+      this.answerHandoff(a, d, "");
       this.setState("budget", "spending limit reached");
       return "done";
     }
@@ -955,6 +956,8 @@ export class AgentWorker {
         else if (d.fromType === "trigger" && isQuietReply(reply) && this.rt.gateway.triggers?.isQuiet(d.id)) {
           nothing = true;
           this.log({ kind: "lifecycle", text: "nothing to report, so nothing was posted" }, d.chatId);
+        } else if (this.mayStayOut(d) && isQuietReply(reply)) {
+          this.log({ kind: "lifecycle", text: "people talk to each other, so nothing was posted" }, d.chatId);
         } else if (reply) {
           if (d.fromType === "trigger") this.rt.gateway.triggers?.reveal(d.id);
           // a turn that was cut off may have lost its answer, so everything stays
@@ -968,9 +971,12 @@ export class AgentWorker {
             body: tidyAnswer(answer.text),
             hop: d.hop,
             goalId: d.goalId,
+            skipAgent: this.asked(d)?.authorId,
             meta: { stopReason: r.stopReason, ...(answer.steps ? { steps: answer.steps.slice(0, 20).map((s) => tidyAnswer(s)) } : {}), ...(this.turnSkills.length ? { skills: this.turnSkills } : {}), ...(this.turnWeb.searches || this.turnWeb.sites.length ? { web: this.turnWeb } : {}) },
           });
+          this.answerHandoff(a, d, tidyAnswer(answer.text));
         }
+        if (textCall || (!reply && !nothing)) this.answerHandoff(a, d, "");
         if (brokeOff)
           this.svc.insertMessage({
             chatId: d.chatId,
@@ -1013,6 +1019,7 @@ export class AgentWorker {
         body: `${a.name} stopped before finishing${plainReason(e as Error) && ` (${plainReason(e as Error)})`}. Nothing was retried automatically. Ask again to retry.`,
         meta: { agentId: a.id, deliveryId: d.id },
       });
+      this.answerHandoff(a, d, "");
     } finally {
       clearTimeout(timer);
       this.flushStream();
@@ -1024,6 +1031,54 @@ export class AgentWorker {
       this.activeChat = undefined;
     }
     return "done";
+  }
+
+  /** What another agent asked in a chat between agents (see the handoff tool). It waits for the answer in `meta.originChat`. */
+  private asked(d: Delivery): Message | undefined {
+    const src = d.fromType === "agent" && d.sourceMessageId ? this.svc.message(d.sourceMessageId) : undefined;
+    return src?.meta?.handoff && src.meta.originChat ? src : undefined;
+  }
+
+  /** Bring the answer, and the files made for it, back to the agent that asked. It tells the people. */
+  private answerHandoff(a: Agent, d: Delivery, answer: string): void {
+    const ask = this.asked(d);
+    const asker = ask && this.svc.agent(ask.authorId);
+    if (!ask || !asker) return;
+    const chatId = String(ask.meta.originChat);
+    if (!this.svc.isMember(chatId, "agent", asker.id)) return;
+    // it passed the work on to a third agent: the answer is there when that one is done
+    if (answer && this.svc.db.prepare("SELECT 1 FROM messages WHERE kind = 'text' AND author_id = ? AND json_extract(meta, '$.forDelivery') = ?").get(a.id, d.id)) return;
+    const paths: string[] = [];
+    for (const f of this.svc.filesForAgent(a.id, d.chatId)) {
+      if (f.uploaderId !== a.id || f.createdAt < d.createdAt) continue;
+      try {
+        paths.push(putInInbox(this.rt.opts.dataDir, asker, chatId, f));
+      } catch {}
+    }
+    const text = answer ? `${a.name} answers what you asked for:\n${answer}` : `${a.name} could not finish what you asked for. There is no answer.`;
+    this.svc.deliver({
+      agentId: asker.id,
+      chatId,
+      fromType: "agent",
+      fromId: a.id,
+      text: paths.length ? `${text}\n\nAttached files (in your home folder):\n${paths.map((p) => `- ${p}`).join("\n")}` : text,
+      hop: d.hop, // the way back is not another hop, so an answer never gets lost at the limit
+      goalId: d.goalId,
+      sourceMessageId: ask.meta.forMessage,
+      idem: `answer:${d.id}`,
+    });
+  }
+
+  /**
+   * A message in a group with several people that names no agent: it may be from one person to another.
+   * The agent then may keep out of it.
+   */
+  private mayStayOut(d: Delivery): boolean {
+    if (d.fromType !== "user") return false;
+    const chat = this.svc.chat(d.chatId);
+    if (chat?.kind !== "group" || chat.members.filter((m: any) => m.type === "user").length < 2) return false;
+    const src = d.sourceMessageId ? this.svc.message(d.sourceMessageId) : undefined;
+    return !!src && !src.meta?.skill && !mentions(src.body).length && src.meta?.replyTo?.authorType !== "agent";
   }
 
   /** Copy files attached to the delivered message into the agent's home/inbox, capped per delivery. */
@@ -1110,7 +1165,7 @@ export class AgentWorker {
         .map((m) => `- ${m.text}`);
       parts.push(
         ...setup,
-        `Chat: ${chat?.name ?? ""} (${chat?.kind === "dm" ? "one to one" : chat?.kind === "agents" ? "agents only, people can read it" : "group"}).`,
+        `Chat: ${chat?.name ?? ""} (${chat?.kind === "dm" ? "one to one" : chat?.kind === "agents" ? "agents only, the people you work for can read it" : "group"}).`,
         people.length ? `People here: ${people.join(", ")}. A name does not tell you if someone is a he or a she: write "they", or the name, until you know.` : "",
         agents.length ? `Other agents here: ${agents.join(", ")}.` : "",
         mem.length ? `What you remember:\n${mem.join("\n")}` : "",
@@ -1147,10 +1202,18 @@ export class AgentWorker {
     const from =
       d.fromType === "trigger"
         ? `trigger "${d.fromId}"`
-        : `${this.svc.authorName(d.fromType, d.fromId, srcMsg?.meta)} (${d.fromType === "agent" ? "an agent" : "a person; answer in the language of this message"})`;
+        : `${this.svc.authorName(d.fromType, d.fromId, srcMsg?.meta)} (${d.fromType === "agent" ? "an agent" : `a person; answer in the language of this message${scriptNote(srcMsg?.body ?? d.text)}`})`;
     const msgBody = d.text.startsWith("In reply to ") && d.text.includes("\n") ? d.text.slice(d.text.indexOf("\n") + 1) : d.text;
     if (d.fromType === "user" && mentions(msgBody).some((h) => MENTION_ALL.has(h)) && this.svc.chatAgents(d.chatId).length > 1)
       parts.push("This message went to every agent in the chat at once. Answer only the part that fits your job, keep it short, and don't repeat what the others will say.");
+    if (this.mayStayOut(d))
+      parts.push(
+        `This message names nobody. If it asks for something or asks a question to the group, answer it. If the people talk to each other, or there is nothing you can add, answer with only ${QUIET_MARK}: then nothing is posted. Never write that you have nothing to add.`,
+      );
+    if (d.fromType === "agent" && srcMsg?.kind === "handoff")
+      parts.push(`${this.rt.gateway.authorName("agent", d.fromId)} handed you this. What you answer is posted in this chat for the people here, so give them the result, with the files attached. @mention ${this.rt.gateway.authorName("agent", d.fromId)} only if they must go on after you.`);
+    const ask = this.asked(d);
+    if (ask) parts.push(`Your answer goes to ${this.rt.gateway.authorName("agent", ask.authorId)}, who tells the people. Send files with chat_attach, they go along.`);
     if (library && d.fromType === "user" && srcMsg?.authorType === "user" && !srcMsg.authorId.includes(":")) {
       const note = library.slashNote(a.id, srcMsg.body, srcMsg.meta?.skill);
       if (note) parts.push(note);
@@ -1591,6 +1654,23 @@ function pickProvider(all: ModelProvider[], kinds: ModelProvider["kind"][], mode
   return all.find((p) => kinds.includes(p.kind));
 }
 
+const SCRIPTS: [RegExp, string][] = [
+  [/\p{Script=Arabic}/gu, "Arabic"],
+  [/\p{Script=Hebrew}/gu, "Hebrew"],
+  [/\p{Script=Cyrillic}/gu, "Cyrillic"],
+  [/\p{Script=Greek}/gu, "Greek"],
+  [/\p{Script=Devanagari}/gu, "Devanagari"],
+  [/\p{Script=Thai}/gu, "Thai"],
+  [/\p{Script=Hangul}/gu, "Korean"],
+  [/[\p{Script=Hiragana}\p{Script=Katakana}]/gu, "Japanese"],
+  [/\p{Script=Han}/gu, "Chinese"],
+];
+/** Models drift back to English, most of all for a short message in another script. So we name the script. */
+function scriptNote(text: string): string {
+  const letters = text.match(/\p{L}/gu)?.length ?? 0;
+  const name = SCRIPTS.find(([re]) => (text.match(re)?.length ?? 0) * (re.source.includes("Hiragana") ? 10 : 3) > letters)?.[1];
+  return name ? `. It is in ${name} letters, so your whole answer is in that language too` : "";
+}
 function firstLine(s: string, max = 120): string {
   const l = s.split("\n").find((x) => x.trim()) ?? "";
   return l.length > max ? l.slice(0, max - 1) + "…" : l;

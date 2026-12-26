@@ -799,7 +799,7 @@ test("upload and remove custom agent picture crops to 256px square and shows eve
 
 test("signing out and back in", async () => {
   await page.goto(`${h.url}/settings`, { waitUntil: "networkidle0" });
-  const [out] = await page.$$("xpath/.//button[contains(., 'Sign out')]");
+  const [out] = await page.$$("xpath/.//button[normalize-space(.)='Sign out']");
   assert.ok(out, "sign out button");
   await out.click();
   await page.waitForSelector("#em", { timeout: 10_000 });

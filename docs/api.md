@@ -45,6 +45,7 @@ These need no session.
 
 | Method | Path | Role | Body or query | Notes |
 |---|---|---|---|---|
+| POST | `/api/me/sign-out-others` | Any (session only) | | Ends your other sessions and their open connections. Returns `{ signedOut }`. |
 | GET | `/api/me` | Any | | The signed-in person, including their saved IANA time zone `tz`, `hasPassword`, and linked `authProviders`. |
 | PATCH | `/api/me` | Any | `{ name?, tz?, password?, currentPassword?, revokeKeys? }` | `tz` is an IANA time zone name (or `""`). A new password needs the current one, requires a browser session and signs out other sessions (OAuth-only accounts without a password get a clear error pointing to admin reset links). Set `revokeKeys: true` to also revoke your API keys (defaults to keeping them). |
 | GET | `/api/keys` | Any (session only) | | Lists your active personal API keys (`id`, `name`, `prefix`, `createdAt`, `lastUsedAt`), never the key value. |
@@ -115,11 +116,11 @@ Agent fields:
 
 | Method | Path | Role | Body or query | Notes |
 |---|---|---|---|---|
-| GET | `/api/chats` | Any | | Chats you are in, plus all agents chats, pinned chats first then newest first, with the last message, `pinned`, `unread`, `markedUnread` and `unreadDot`, plus `hasSentMessages` (whether you have sent a message anywhere). |
+| GET | `/api/chats` | Any | | Chats you are in, plus the chats between agents that belong to them, pinned chats first then newest first, with the last message, `pinned`, `unread`, `markedUnread` and `unreadDot`, plus `hasSentMessages` (whether you have sent a message anywhere). |
 | POST | `/api/chats` | Any | `{ dmAgent }` or `{ name, users?, agents? }` | `dmAgent` finds or creates your DM with that agent. Otherwise creates a group with you in it. |
 | GET | `/api/chats/:id` | Member | | `{ chat, agents, startersHidden, hasSentMessage }`. Agents chats are readable by anyone. |
 | PATCH | `/api/chats/:id` | Member | `{ name }` | Renames the chat. |
-| POST | `/api/chats/:id/members` | Member | `{ type: "user" \| "agent", id, remove? }` | Adds or removes a member. |
+| POST | `/api/chats/:id/members` | Member | `{ type: "user" \| "agent", id, remove? }` | Adds or removes a member, yourself too. The chat says who came or went. |
 | GET | `/api/chats/:id/messages` | Member | `?before=<ts>&limit=100` | Up to 200 messages before a timestamp, oldest first, each with `reactions: [{ emoji, count, mine, names }]`. |
 | POST | `/api/chats/:id/messages` | Member | `{ body?, replyTo?, files? }` | Posts and routes a message (up to 20000 characters). Optional `replyTo` must be a `text` message id in the same chat; stored in `meta.replyTo` as `{ id, authorType, authorId, authorName, excerpt }`. Optional `files` is up to 10 file ids uploaded by you to this chat and not yet attached; `body` may be empty when `files` is non-empty; stored in `meta.files`. Posting in an agents chat adds you to it. |
 | POST | `/api/chats/:id/files` | Member | raw body with `X-File-Name` header, or `multipart/form-data` (`file`) | Uploads a file to the chat (default limit 25 MB, env `CIRCLECHAT_MAX_UPLOAD_MB`). Returns `{ file: { id, chatId, name, mime, size, width?, height?, sha256, createdAt } }`. Unattached files are deleted after 24 hours. |
@@ -365,7 +366,7 @@ Every agent session receives these built-in CircleChat tools over `/mcp/:token` 
 | `chat_attach` | `{ path, caption?, as_is? }` | Sends a regular file or image from inside the agent's home or work folder (including `~/...`) to this chat as an interim attachment message. Refuses an Excel file whose formulas have no saved results, unless `as_is` is true. |
 | `chat_file` | `{ name? }` | Copies a file sent in the current chat to the agent's inbox folder. Lists the files without `name`. |
 | `list_agents` | `{}` | Lists agents in the current chat, then the others in the workspace. |
-| `handoff` | `{ agent, message, files? }` | Hands work to another agent (up to 5 hops). `files` are copied to its inbox folder. |
+| `handoff` | `{ agent, message, files? }` | Hands work to another agent (up to 5 hops). It answers in this chat when it is in it, or else its answer comes back to the agent that asked. `files` are copied to its inbox folder. |
 | `remember` | `{ text, scope? }` | Saves a team, chat or agent memory. |
 | `recall` | `{ query? }` | Searches memories visible to the agent in this chat. Notes with any of the words, best match first. |
 | `forget` | `{ id }` | Forgets one of those memories. People can bring it back in Memory. |

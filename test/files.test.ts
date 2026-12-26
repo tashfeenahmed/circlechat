@@ -278,6 +278,14 @@ test("agent delivery copies files link-safely to inbox and chat_attach sends fil
     assert.equal(readFileSync(outsideFile, "utf8"), "TOP SECRET");
     assert.equal(existsSync(join(outsideDir, dm.id)), false, "nothing written through symlink");
 
+    // Sent on from the inbox, the file has its own name again
+    const on = (await owner.post(`/api/chats/${dm.id}/messages`, { body: `!tool chat_attach {"path":"inbox/${dm.id}/${f.id}-metrics.csv"}\n!silent` })).json.message;
+    const back = await waitFor(async () => {
+      const ms = (await owner.get(`/api/chats/${dm.id}/messages`)).json.messages;
+      return ms.find((m: any) => m.ts > on.ts && m.authorType === "agent" && m.meta?.files?.length);
+    }, "the file from the inbox");
+    assert.equal(back.meta.files[0].name, "metrics.csv");
+
     // Agent uses chat_attach to send a PNG chart from its home/work folder
     const chartPng = makePng(200, 120);
     writeFileSync(join(work, "chart.png"), chartPng);

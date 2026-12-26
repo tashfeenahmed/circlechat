@@ -2,7 +2,7 @@
 // Chats, messages, routing, approvals, memory, tasks, usage. Pure data + events;
 // the agent runtime and the tool gateway build on top of this.
 import type { DB } from "./db.ts";
-import { foldText, json, now, getSetting } from "./db.ts";
+import { foldText, json, now, getSetting, isActiveUser } from "./db.ts";
 import { id } from "./crypto.ts";
 import type { Bus } from "./bus.ts";
 import {
@@ -188,6 +188,12 @@ export const CANT_ANSWER = 10;
 export type DeliveryListener = (d: Delivery) => void;
 
 /** A person who left may still have a row in chat_members, so they find their own chats when they come back. */
+/**
+ * SQL: may this person read chat `c`? Two agents talk in a chat of their own, and what they say comes from
+ * the chat where the work started, so only the people of that chat read it. Agents chats from before that
+ * was kept have no origin, and everybody in the workspace could always read those.
+ */
+const CAN_READ = `((c.kind = 'agents' AND c.origin = '') OR EXISTS (SELECT 1 FROM chat_members cm WHERE cm.chat_id = CASE WHEN c.kind = 'agents' THEN c.origin ELSE c.id END AND cm.member_type = 'user' AND cm.member_id = ?))`;
 const STILL_HERE = "NOT EXISTS (SELECT 1 FROM users u WHERE m.member_type = 'user' AND u.id = m.member_id AND u.left_at IS NOT NULL)";
 
 export class Services {
@@ -285,9 +291,9 @@ export class Services {
   }
 
   // ---------------------------------------------------------------- chats
-  createChat(kind: "group" | "dm" | "agents", name: string, createdBy: string, members: { type: "user" | "agent"; id: string }[]): string {
+  createChat(kind: "group" | "dm" | "agents", name: string, createdBy: string, members: { type: "user" | "agent"; id: string }[], origin = ""): string {
     const cid = id("c_");
-    this.db.prepare("INSERT INTO chats(id, kind, name, created_by, created_at) VALUES(?,?,?,?,?)").run(cid, kind, name, createdBy, now());
+    this.db.prepare("INSERT INTO chats(id, kind, name, created_by, created_at, origin) VALUES(?,?,?,?,?,?)").run(cid, kind, name, createdBy, now(), origin);
     const ins = this.db.prepare("INSERT OR IGNORE INTO chat_members(chat_id, member_type, member_id) VALUES(?,?,?)");
     for (const m of members) ins.run(cid, m.type, m.id);
     this.bus.emitEvent({ type: "chat", chat: this.chat(cid) });
@@ -299,17 +305,34 @@ export class Services {
     const members = this.db.prepare(`SELECT m.member_type AS type, m.member_id AS id FROM chat_members m WHERE m.chat_id = ? AND ${STILL_HERE}`).all(cid);
     // "slack" or "teams" when this chat is a thread there (one-click chat apps)
     const source = (this.db.prepare("SELECT app FROM chat_app_threads WHERE chat_id = ?").get(cid) as { app: string } | undefined)?.app;
-    return { id: c.id, kind: c.kind, name: c.name, createdAt: c.created_at, members, ...(source ? { source } : {}) };
+    return { id: c.id, kind: c.kind, name: c.name, createdAt: c.created_at, members, ...(c.origin ? { origin: c.origin } : {}), ...(source ? { source } : {}) };
   }
   isMember(cid: string, type: "user" | "agent", mid: string): boolean {
     return !!this.db.prepare(`SELECT 1 FROM chat_members m WHERE m.chat_id = ? AND m.member_type = ? AND m.member_id = ? AND ${STILL_HERE}`).get(cid, type, mid);
+  }
+  /** May this person read the chat? See CAN_READ. */
+  canRead(uid: string, cid: string): boolean {
+    return isActiveUser(this.db, uid) && !!this.db.prepare(`SELECT 1 FROM chats c WHERE c.id = ? AND ${CAN_READ}`).get(cid, uid);
+  }
+  /** May this person answer for the chat: a member, or a person of the chat where two agents got their work? */
+  takesPart(uid: string, cid: string): boolean {
+    return this.isMember(cid, "user", uid) || (!!this.chat(cid)?.origin && this.canRead(uid, cid));
   }
   addMember(cid: string, type: "user" | "agent", mid: string): void {
     this.db.prepare("INSERT OR IGNORE INTO chat_members(chat_id, member_type, member_id) VALUES(?,?,?)").run(cid, type, mid);
     this.bus.emitEvent({ type: "chat", chat: this.chat(cid) });
   }
+  /** The chat says who came or went. A new person starts reading here: what was said before is not unread. */
+  tellMember(cid: string, body: string, joined?: { userId: string }): void {
+    if (joined)
+      this.db
+        .prepare("INSERT INTO chat_reads(chat_id, user_id, ts, marked_unread) VALUES(?,?,?,0) ON CONFLICT(chat_id, user_id) DO UPDATE SET ts = excluded.ts, marked_unread = 0")
+        .run(cid, joined.userId, now());
+    this.insertMessage({ chatId: cid, authorType: "system", authorId: "", kind: "system", body, meta: { reason: "member" }, ts: now() + 1 });
+  }
   removeMember(cid: string, type: "user" | "agent", mid: string): void {
     this.db.prepare("DELETE FROM chat_members WHERE chat_id = ? AND member_type = ? AND member_id = ?").run(cid, type, mid);
+    if (type === "user") this.bus.emitEvent({ type: "chat_left", chatId: cid, userId: mid });
     this.bus.emitEvent({ type: "chat", chat: this.chat(cid) });
   }
   chatAgents(cid: string): Agent[] {
@@ -330,23 +353,25 @@ export class Services {
   agentChatsOpenIn(agentId: string, chatId: string): string[] {
     const mine = this.agentChatIds(agentId);
     if (!chatId || !mine.includes(chatId)) return [];
+    const chat = this.chat(chatId);
+    const around = chat?.origin || chatId; // two agents talk for the people of the chat where the work started
     const guests = this.db // Slack, Teams and Telegram: people outside the workspace read along
       .prepare("SELECT 1 FROM bridges WHERE chat_id = ? AND enabled = 1 UNION ALL SELECT 1 FROM messages WHERE chat_id = ? AND author_type = 'user' AND (author_id LIKE 'slack:%' OR author_id LIKE 'teams:%') LIMIT 1")
-      .get(chatId, chatId);
+      .get(around, around);
     if (guests) return [chatId];
     const readers = (
-      this.chat(chatId)?.kind === "agents"
+      chat?.kind === "agents" && !chat.origin
         ? this.db.prepare("SELECT id FROM users WHERE left_at IS NULL").all() // everybody can read these
-        : this.db.prepare("SELECT m.member_id AS id FROM chat_members m JOIN users u ON u.id = m.member_id WHERE m.chat_id = ? AND m.member_type = 'user' AND u.left_at IS NULL").all(chatId)
+        : this.db.prepare("SELECT m.member_id AS id FROM chat_members m JOIN users u ON u.id = m.member_id WHERE m.chat_id = ? AND m.member_type = 'user' AND u.left_at IS NULL").all(around)
     ) as { id: string }[];
     if (!readers.length) return [chatId];
-    return mine.filter((id) => id === chatId || this.chat(id)?.kind === "agents" || readers.every((r) => this.isMember(id, "user", r.id)));
+    return mine.filter((id) => id === chatId || readers.every((r) => this.canRead(r.id, id)));
   }
-  /** The chats a user can see. Agent-only chats are readable by everyone in the workspace (transparency). */
+  /** The chats a user can see: their own, and the agents-only chats that belong to them. */
   chatsForUser(uid: string): any[] {
     const rows = this.db
       .prepare(
-        `SELECT c.* FROM chats c WHERE c.kind = 'agents' OR EXISTS (SELECT 1 FROM chat_members m WHERE m.chat_id = c.id AND m.member_type = 'user' AND m.member_id = ?)
+        `SELECT c.* FROM chats c WHERE ${CAN_READ}
        ORDER BY COALESCE((SELECT MAX(ts) FROM messages WHERE chat_id = c.id), c.created_at) DESC`,
       )
       .all(uid) as any[];
@@ -384,23 +409,23 @@ export class Services {
       { type: "agent", id: agentId },
     ]);
   }
-  /** The visible chat where two agents talk to each other. */
-  agentsChat(a: string, b: string): string {
+  /** The chat where two agents talk to each other about work from the chat `origin`. */
+  agentsChat(a: string, b: string, origin = ""): string {
     const r = this.db
       .prepare(
-        `SELECT c.id FROM chats c WHERE c.kind = 'agents'
-       AND (SELECT COUNT(*) FROM chat_members WHERE chat_id = c.id) = 2
+        `SELECT c.id FROM chats c WHERE c.kind = 'agents' AND c.origin = ?
+       AND (SELECT COUNT(*) FROM chat_members WHERE chat_id = c.id AND member_type = 'agent') = 2
        AND EXISTS (SELECT 1 FROM chat_members WHERE chat_id = c.id AND member_type='agent' AND member_id = ?)
        AND EXISTS (SELECT 1 FROM chat_members WHERE chat_id = c.id AND member_type='agent' AND member_id = ?)`,
       )
-      .get(a, b) as any;
+      .get(origin, a, b) as any;
     if (r) return r.id;
     const A = this.agent(a)!,
       B = this.agent(b)!;
     return this.createChat("agents", `${A.name} and ${B.name}`, "", [
       { type: "agent", id: a },
       { type: "agent", id: b },
-    ]);
+    ], origin);
   }
   markRead(cid: string, uid: string): void {
     this.db
@@ -730,7 +755,7 @@ export class Services {
     const cmp = dir === "asc" ? ">" : "<";
     const orderDir = dir === "asc" ? "ASC" : "DESC";
 
-    const memberCheck = "(c.kind = 'agents' OR EXISTS (SELECT 1 FROM chat_members cm WHERE cm.chat_id = c.id AND cm.member_type = 'user' AND cm.member_id = ?))";
+    const memberCheck = CAN_READ;
     const where: string[] = ["f.message_id != ''", memberCheck];
     const args: any[] = [opts.userId];
 
@@ -1018,6 +1043,8 @@ export class Services {
     hop?: number;
     goalId?: string;
     attachFileIds?: string[];
+    /** An agent that hears of this message in another way: an @mention does not wake it a second time. */
+    skipAgent?: string;
   }): Message {
     const msg = this.insertMessage({
       chatId: input.chatId,
@@ -1045,6 +1072,7 @@ export class Services {
       const a = agentsHere.find((x) => x.handle === h);
       if (a && !(input.authorType === "agent" && a.id === input.authorId)) targets.add(a.id);
     }
+    if (input.skipAgent) targets.delete(input.skipAgent);
     // A person's reply to an agent's message goes to that agent, unless they @mentioned someone else.
     if (!targets.size && !named.length && input.authorType === "user" && replyTo?.authorType === "agent") {
       const a = agentsHere.find((x) => x.id === replyTo.authorId);
@@ -1058,6 +1086,8 @@ export class Services {
     }
     const hop = input.authorType === "agent" ? (input.hop ?? 0) + 1 : 0;
     const goalId = input.goalId || (input.authorType === "user" ? msg.id : "");
+    // "I asked @bram to check it", after the hand-off to Bram in the same turn: he has the work already
+    if (input.authorType === "agent") for (const t of targets) if (this.handedOver(input.chatId, input.authorId, t, hop, goalId)) targets.delete(t);
     const deliveryText = replyTo ? `In reply to ${replyTo.authorName}: "${replyTo.excerpt}"\n${input.body}` : input.body;
     for (const t of targets)
       this.deliver({
@@ -1071,6 +1101,14 @@ export class Services {
         sourceMessageId: msg.id,
       });
     return msg;
+  }
+
+  private handedOver(chatId: string, from: string, to: string, hop: number, goalId: string): boolean {
+    return !!this.db
+      .prepare(
+        "SELECT 1 FROM deliveries d JOIN messages m ON m.id = d.source_message_id AND m.kind = 'handoff' WHERE d.chat_id = ? AND d.from_type = 'agent' AND d.from_id = ? AND d.agent_id = ? AND d.hop = ? AND d.goal_id = ?",
+      )
+      .get(chatId, from, to, hop, goalId);
   }
 
   /**
@@ -1134,7 +1172,7 @@ export class Services {
     if (d.hop > MAX_HOPS) {
       const guardian = this.agents().find((a) => a.roleTitle.toLowerCase() === "guardian");
       this.insertMessage({
-        chatId: d.chatId,
+        chatId: this.chat(d.chatId)?.origin || d.chatId, // where people look, not in a chat between agents
         authorType: guardian ? "agent" : "system",
         authorId: guardian?.id ?? "",
         kind: "system",
@@ -1479,7 +1517,8 @@ export const MENTION_ALL = new Set(["all", "everyone", "agents", "here"]);
 
 export function mentions(text: string): string[] {
   const out = new Set<string>();
-  for (const m of text.matchAll(/(^|[^\w@])@([a-z][a-z0-9_-]{1,30})/gi)) out.add(m[2].toLowerCase());
+  // "@Łukasz" is one name, and "@bramに" still names Bram: no space follows a name in some languages
+  for (const m of text.matchAll(/(^|[^\p{L}\p{N}_@])@([a-z][a-z0-9_-]{1,30}(?!\p{Script=Latin})|\p{L}[\p{L}\p{M}\p{N}_-]{1,30})/giu)) out.add(m[2].normalize("NFC").toLowerCase());
   return [...out];
 }
 

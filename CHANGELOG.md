@@ -8,9 +8,12 @@ All notable changes to CircleChat are listed here. The format follows [Keep a Ch
 
 - **Remove a person:** owners and admins can remove somebody who left the company, in People. That person is signed out everywhere at once and can't come back in with a password, Google, an API key or an old link. Agents stop using their own apps and saved logins, and schedules they asked for are paused until somebody else turns them on. Their messages, files, tasks and pages stay under their name. An invite to the same address brings the same person back.
 
+- **Leave a group:** in the group's details.
+- **You, in Settings:** change your own name, and sign out all your other devices.
+
 ### Security
 
-- **What you tell an agent in private stays private:** an agent that is in several chats could be asked in a group to search all of them, and it then showed messages and pages from somebody's private chat with it. Now it uses another chat only when everybody in the current one can read that chat too. In a chat where you are the only person, the agent now finds what you told it elsewhere by itself.
+- **What you tell an agent in private stays private:** an agent that is in several chats could be asked in a group to search all of them, and it then showed messages, tasks and pages from somebody's private chat with it. Now it uses another chat only when everybody in the current one can read that chat too. In a chat where you are the only person, the agent now finds what you told it elsewhere by itself.
 - **Hermes agents keep chats apart:** Hermes' own search and memory look through every chat of an agent. They are off now, and agents use CircleChat's own, which follow the rule above.
 - **Agents ask before anything goes to people outside, also in "Work on its own":** mail from a connected Gmail or Outlook, texts, calendar invites with guests, sharing and automatic replies. Before, the always-ask rule for email only knew the workspace mailbox. Posts in Slack, Teams and Discord follow the normal rules.
 - **Slack:** a request that only looks like reading can no longer post a message without a question.
@@ -20,9 +23,20 @@ All notable changes to CircleChat are listed here. The format follows [Keep a Ch
 - **Activity log:** builders no longer see an agent's steps from chats they are not in, and neither do admins.
 - **Agent browser:** lists and live events no longer name the page that an agent has open for a chat you are not in.
 - **Live browser:** only people in the chat where an agent's browser was last used can watch, start or control it. Before, builders and admins could watch it in any chat. They can still stop it.
+- **What agents say to each other about a private chat stays with the people of that chat.** Before, when an agent passed work on, everybody in the workspace could read the message. Older chats between agents don't change.
+- **Signed out means signed out:** after a new password, a reset or a sign-out, open tabs on other devices stop at once. Before, they still got new messages until the next click.
 
 ### Fixed
 
+- **Work that agents hand to each other comes back:** an agent in the same group answers in the group. The answer of any other agent, and its files, go to the agent that asked. Before, the result stayed in a side chat, and agents asked each other again and again until CircleChat stopped them.
+- **Agents let people talk:** in a group with several people, an agent can stay quiet when a message is not for it. Before, one answered nearly every line.
+- **The answer is in your language** also for short messages in Arabic, Cyrillic, Chinese and other scripts. Arabic, Hebrew, Persian and Urdu run from right to left.
+- **A file that one agent passes on keeps its name.** Before, it started with a code such as `f_k9vBJV1`.
+- **"@" lists the people of the group too,** and names such as Łukasz work.
+- **Somebody new sees who to ask** instead of an empty page. A new chat needs no name.
+- **Groups say who joined, was added, was removed or left.** Old messages are not unread for a new person, and somebody who was removed sees that at once.
+- **New roles and names work at once,** without loading the page again.
+- **No connection:** a line at the top says so, and CircleChat is back the moment the internet is. Before, only "Failed to fetch" came up.
 - **Agents fill in our tools correctly:** some engines show a model the name of a tool without its fields, so it guessed them. OpenClaw agents could then save an empty page, or a memory with only the word "undefined", and say it was done. Now a guess that can only mean one thing is understood, and any other mistake goes back to the agent.
 - **Webhooks bring their data:** when "What to tell the agent" had no `{{field}}`, the agent got nothing of what was sent. Now it gets all of it, marked as text from outside.
 - **Last day of the month:** schedules can run on the last day of a month, on the last Friday and on the first Monday, by asking and in **Settings, Triggers**. Before, such a reminder ran on four days in a row, and the list showed it as code.

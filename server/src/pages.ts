@@ -283,10 +283,11 @@ export class PageStore {
     return this.list({ query, archived: "0" }).filter((p) => p.scope === "workspace" || (!!p.chatId && open.has(p.chatId)));
   }
 
-  /** One page by its id. Work handed over in an agents' chat names the page, so there the agent's own access counts. */
+  /** One page by its id. Work handed over in an old agents' chat, which everybody can read, names the page, so there the agent's own access counts. */
   agentCanUse(agentId: string, chatId: string, page: Page): boolean {
     if (!this.agentCanSee(agentId, page)) return false;
-    return page.scope === "workspace" || this.svc.chat(chatId)?.kind === "agents" || this.svc.agentChatsOpenIn(agentId, chatId).includes(page.chatId ?? "");
+    const chat = this.svc.chat(chatId);
+    return page.scope === "workspace" || (chat?.kind === "agents" && !chat.origin) || this.svc.agentChatsOpenIn(agentId, chatId).includes(page.chatId ?? "");
   }
 
   create(input: {

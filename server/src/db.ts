@@ -583,6 +583,7 @@ const ADDED_COLUMNS: [table: string, column: string, definition: string][] = [
   ["chat_app_links", "app_secret_id", "TEXT NOT NULL DEFAULT ''"],
   ["users", "left_at", "INTEGER"],
   ["users", "left_by", "TEXT NOT NULL DEFAULT ''"],
+  ["chats", "origin", "TEXT NOT NULL DEFAULT ''"],
 ];
 
 function addMissingColumns(db: DB): void {

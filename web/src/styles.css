@@ -335,11 +335,11 @@ textarea, select { font: inherit; color: inherit; }
 .md p { margin: 0 0 8px; }
 .md h1, .md h2, .md h3, .md h4, .md h5, .md h6 { font-size: 15px; font-weight: 700; margin: 12px 0 4px; line-height: 1.35; }
 .md h1 { font-size: 17px; } .md h2 { font-size: 16px; }
-.md ul, .md ol { margin: 4px 0 8px; padding-left: 22px; }
+.md ul, .md ol { margin: 4px 0 8px; padding-inline-start: 22px; }
 .md li { margin: 2px 0; }
 .md li > p { margin: 0; }
 .md li input[type="checkbox"] { margin: 0 6px 0 0; vertical-align: -1px; }
-.md ul.contains-task-list { list-style: none; padding-left: 4px; }
+.md ul.contains-task-list { list-style: none; padding-inline-start: 4px; }
 .md strong { font-weight: 650; }
 .md a { text-decoration: underline; text-underline-offset: 2px; }
 .md code { font: 13px ui-monospace, "SF Mono", Menlo, monospace; background: rgba(0, 0, 0, .06); padding: 1px 5px; border-radius: 6px; overflow-wrap: anywhere; }
@@ -349,11 +349,11 @@ textarea, select { font: inherit; color: inherit; }
 .md-code-copy { position: absolute; top: 4px; right: 6px; display: inline-flex; align-items: center; gap: 5px; height: 30px; padding: 0 10px; border: 0; border-radius: 99px; background: none; color: var(--ink-2); font-size: 12.5px; font-weight: 500; cursor: pointer; }
 .md-code-copy:hover { background: rgba(0, 0, 0, .07); color: var(--ink); }
 .md pre code { background: none; padding: 0; font-size: 12.5px; line-height: 1.55; }
-.md blockquote { margin: 6px 0 8px; padding: 2px 0 2px 12px; border-left: 3px solid rgba(0, 0, 0, .15); color: var(--ink-2); }
+.md blockquote { margin: 6px 0 8px; padding-block: 2px; padding-inline: 12px 0; border-inline-start: 3px solid rgba(0, 0, 0, .15); color: var(--ink-2); }
 .md hr { border: 0; border-top: 1px solid rgba(0, 0, 0, .12); margin: 10px 0; }
 .md-table { overflow-x: auto; margin: 6px 0 8px; }
 .md table { border-collapse: collapse; font-size: 14px; }
-.md th, .md td { border: 1px solid rgba(0, 0, 0, .12); padding: 5px 9px; text-align: left; vertical-align: top; }
+.md th, .md td { border: 1px solid rgba(0, 0, 0, .12); padding: 5px 9px; text-align: start; vertical-align: top; }
 .md th { font-weight: 650; background: rgba(0, 0, 0, .04); }
 /* Mermaid diagrams in replies */
 .bub.has-diagram { max-width: 680px; }
@@ -950,6 +950,9 @@ select.input { appearance: none; background-image: url("data:image/svg+xml,%3Csv
 .page h2, .h2 { font-size: 28px; font-weight: 700; letter-spacing: -.02em; }
 .empty { text-align: center; color: var(--ink-3); padding: 60px 20px; display: flex; flex-direction: column; align-items: center; gap: 12px; }
 .empty .i { width: 34px; height: 34px; }
+.first-chat { width: min(420px, 100%); padding: 20px; color: var(--ink); }
+.first-chat h3 { font-size: 20px; margin-bottom: 4px; }
+.first-chat .row-chat { margin: 6px 0; }
 .big-empty { flex: 1; display: grid; place-items: center; background: var(--bg); color: var(--ink-3); }
 
 .overlay { position: fixed; inset: 0; background: rgba(23, 24, 31, .35); display: flex; align-items: center; justify-content: center; z-index: 50; padding: 24px; }
@@ -2050,7 +2053,9 @@ mark { background: #FFF1B8; border-radius: 3px; color: inherit; }
   .auth-col { padding: 20px; }
   .auth-col h1 { font-size: 32px !important; }
   .group .it { flex-wrap: wrap; }
-  .it-actions { width: 100%; justify-content: flex-end; }
+  .it-actions { width: 100%; justify-content: flex-end; flex-wrap: wrap; }
+  /* above the text box, not on the words somebody just wrote */
+  .toast { bottom: 92px; width: max-content; max-width: calc(100vw - 32px); }
   .it-actions > input.input { flex: 1; min-width: 0; }
   .engine-row { flex-wrap: wrap; }
   .engine-row > .grow { flex-basis: calc(100% - 58px); }
@@ -2416,7 +2421,7 @@ mark { background: #FFF1B8; border-radius: 3px; color: inherit; }
 .pg-prosemirror ul, .pg-prosemirror ol { margin: 6px 0 12px; padding-left: 24px; }
 .pg-prosemirror li { margin: 3px 0; }
 .pg-prosemirror li > p { margin: 0; }
-.pg-prosemirror ul[data-type="taskList"] { list-style: none; padding-left: 4px; }
+.pg-prosemirror ul[data-type="taskList"] { list-style: none; padding-inline-start: 4px; }
 .pg-prosemirror ul[data-type="taskList"] li { display: flex; align-items: flex-start; gap: 10px; margin: 5px 0; }
 .pg-prosemirror ul[data-type="taskList"] li > label { flex: none; margin-top: 4px; display: inline-flex; align-items: center; cursor: pointer; }
 .pg-prosemirror ul[data-type="taskList"] li > label input[type="checkbox"] { width: 17px; height: 17px; accent-color: var(--accent); cursor: pointer; }
