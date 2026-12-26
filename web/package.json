@@ -10,21 +10,21 @@
     "typecheck": "tsc --noEmit"
   },
   "devDependencies": {
-    "@types/react": "^19.3.1",
+    "@types/react": "^19.3.4",
     "@types/react-dom": "^19.3.0",
-    "@vitejs/plugin-react": "^6.3.0",
-    "typescript": "^7.0.2",
-    "vite": "^8.3.8"
+    "@vitejs/plugin-react": "^6.3.1",
+    "typescript": "^7.1.2",
+    "vite": "^8.4.4"
   },
   "dependencies": {
-    "@tiptap/extension-image": "^3.35.1",
-    "@tiptap/extension-list": "^3.35.1",
-    "@tiptap/extension-table": "^3.35.1",
-    "@tiptap/extensions": "^3.35.1",
-    "@tiptap/markdown": "^3.35.1",
+    "@tiptap/extension-image": "^3.35.3",
+    "@tiptap/extension-list": "^3.35.3",
+    "@tiptap/extension-table": "^3.35.3",
+    "@tiptap/extensions": "^3.35.3",
+    "@tiptap/markdown": "^3.35.3",
     "@tiptap/pm": "^3.35.1",
-    "@tiptap/react": "^3.35.1",
-    "@tiptap/starter-kit": "^3.35.1",
+    "@tiptap/react": "^3.35.3",
+    "@tiptap/starter-kit": "^3.35.3",
     "mermaid": "^12.4.1",
     "react": "^19.3.1",
     "react-dom": "^19.3.1",
