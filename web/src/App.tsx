@@ -235,7 +235,7 @@ function Shell({ rail, back, children }: { rail: string; back: string | null; ch
     try {
       const r = await api.post<{ url?: string }>("/api/hosting/portal", {});
       toast("Opening billing");
-      if (r?.url) window.open(r.url, "_blank", "noopener");
+      if (r?.url) location.href = r.url; // in this tab: phones block a new window that opens after a wait
     } catch (e) {
       fail(e);
     } finally {
