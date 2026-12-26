@@ -4,7 +4,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import { ApiError, api, type AlwaysAskRule, type ApiKey, type BrowserImageStatus, type CatalogStatus, type MailSettings, type OAuthProviderConfig, type OAuthProviderId, type PushDevice } from "../api.ts";
 import { RESIZE_RUNNING_TEXT, parseHostingNotices, paymentFailedText, upgradeWithoutPreview, type UpgradeQuestion } from "../hostingNotices.ts";
-import { useBus, useStore } from "../store.tsx";
+import { leaveNow, useBus, useStore } from "../store.tsx";
 import { triggerInstall, usePwaInstall } from "../pwa.ts";
 import { AgentAv, COLOURS, EngIcon, Empty, GoogleMark, Icon, MicrosoftMark, Modal, Seg, Toggle, UserAv, ago, dollars, formatCallPrice, formatEur, pressable } from "../ui/ui.tsx";
 import { OUTLOOK_MAILBOX_PERMISSIONS } from "../ui/mailProviders.ts";
@@ -241,6 +241,7 @@ function Server() {
   };
   const logout = async () => {
     clearAllDrafts();
+    leaveNow();
     try {
       await api.post("/api/logout");
     } finally {

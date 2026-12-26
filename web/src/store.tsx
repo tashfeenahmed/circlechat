@@ -56,6 +56,10 @@ export function useBus(fn: Listener): void {
   }, []);
 }
 
+/** This tab signs out by itself and loads the first page again: no second sign-in screen before that. */
+let leaving = false;
+export const leaveNow = (): void => void (leaving = true);
+
 function useSocket(enabled: boolean, onOpen: () => void): boolean {
   const [up, setUp] = useState(false);
   const openRef = useRef(onOpen);
@@ -92,8 +96,8 @@ function useSocket(enabled: boolean, onOpen: () => void): boolean {
       };
       ws.onclose = (ev) => {
         setUp(false);
-        if (ev.code === 4001) window.dispatchEvent(new CustomEvent("cc:signedout")); // removed from the workspace
-        if (stop) return;
+        if (ev.code === 4001 && !leaving) window.dispatchEvent(new CustomEvent("cc:signedout")); // removed from the workspace, or signed out elsewhere
+        if (stop || leaving) return;
         timer = window.setTimeout(connect, delay);
         delay = Math.min(delay * 2, 10_000);
       };
