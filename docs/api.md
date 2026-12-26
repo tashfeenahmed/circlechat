@@ -367,6 +367,7 @@ Every agent session receives these built-in CircleChat tools over `/mcp/:token` 
 | `remember` | `{ text, scope? }` | Saves a team, chat or agent memory. |
 | `recall` | `{ query? }` | Searches memories visible to the agent in this chat. |
 | `propose_plan` | `{ title, steps }` | Posts a plan checklist and creates tasks. |
+| `task_list` | `{ scope?, done? }` | Lists tasks. `scope`: `this` (default) or `mine`. |
 | `task_create` | `{ title, assignee?, description?, priority? }` | Creates a task in the current chat. |
 | `task_get` | `{ taskId }` | Reads a task's details, description, priority and comments (in chats the agent belongs to). |
 | `task_update` | `{ id, status?, title?, description?, priority? }` | Updates a task's status, title, description or priority. |

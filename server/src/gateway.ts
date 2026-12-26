@@ -932,6 +932,29 @@ export class Gateway {
         },
       },
       {
+        name: "task_list",
+        category: "core",
+        description: "List the tasks of this chat (scope: this), or of all chats that you and the person who asks are both in (scope: mine). Use it when someone asks what is on their list, and to find the id of a task.",
+        inputSchema: S({
+          scope: { type: "string", enum: ["this", "mine"], description: "this (default) = current chat, mine = all chats you are both in" },
+          done: { type: "boolean", description: "true = finished tasks too" },
+        }),
+        run: async (a, ctx) => {
+          const asker = ctx.requester.type === "user" ? ctx.requester.id : "";
+          const chats = svc.agentChatIds(ctx.agent.id).filter((id) => (a.scope === "mine" ? id === ctx.chatId || (asker && svc.isMember(id, "user", asker)) : id === ctx.chatId));
+          const all = chats.flatMap((id) => svc.tasks(id));
+          const list = all.filter((t) => a.done === true || t.status !== "done");
+          const finished = all.length - list.length;
+          const more = finished ? `\n${finished} finished task${finished === 1 ? " is" : "s are"} not shown.` : "";
+          if (!list.length) return `No open tasks.${more}`;
+          const lines = list.slice(-60).map((t) => {
+            const who = t.assigneeId ? this.authorName(t.assigneeType, t.assigneeId) : "nobody";
+            return `- ${t.title} (id ${t.id}, ${t.status}${t.priority ? `, ${t.priority}` : ""}, for ${who}${a.scope === "mine" ? `, in ${svc.chat(t.chatId)?.name || "a direct chat"}` : ""})`;
+          });
+          return `${list.length} task${list.length === 1 ? "" : "s"}${list.length > 60 ? ", the newest 60" : ""}:\n${lines.join("\n")}${more}`;
+        },
+      },
+      {
         name: "task_get",
         category: "core",
         description: "Read a task's details, description, priority and comments.",

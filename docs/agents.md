@@ -95,6 +95,7 @@ The gateway gives every agent these CircleChat tools. They are always allowed.
 | `remember` | Save a fact to team, chat or agent memory. |
 | `recall` | Look up what the team, this chat and the agent remember. |
 | `propose_plan` | Post a plan as a checklist. Each step becomes a task. |
+| `task_list` | List the open tasks of this chat (`scope: "this"`), or of every chat that the agent and the person who asks are both in (`scope: "mine"`). `done: true` adds finished ones. |
 | `task_create` | Add a task to this chat, with optional assignee, description and priority. |
 | `task_get` | Read a task's details, description, priority and comments (in chats the agent is in). |
 | `task_update` | Update a task's status (`todo`, `working`, `needs_you`, `checking` or `done`), title, description or priority. |

@@ -53,6 +53,7 @@ const PLAIN: [RegExp, string][] = [
   [/^email_(send|reply)$/, "Writing an email"],
   [/^email_/, "Reading email"],
   [/^(propose_plan|todo\w*|update_plan)$/, "Making a plan"],
+  [/^task_(list|get)$/, "Looking at the tasks"],
   [/^task_/, "Updating the tasks"],
   [/^skills?_/, "Looking at a skill"],
   [/^(app_|agent_|event_types)/, "Looking at the apps"],

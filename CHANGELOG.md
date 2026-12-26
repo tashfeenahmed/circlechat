@@ -24,6 +24,7 @@ All notable changes to CircleChat are listed here. The format follows [Keep a Ch
 - **The answer comes first:** reports about the work, such as "The page loads. Next I'll try the form", are folded under the answer as **How it got there**. An answer that the agent gave twice in one turn comes once.
 - **An OpenClaw answer that breaks off goes on by itself:** sometimes a model sends a tool call that OpenClaw can't read. OpenClaw then stopped and the chat stayed silent. Now the agent goes on once from where it was, and if that fails too, the chat says so.
 - **Turning a tablet** in a chat with many messages no longer causes an error in the page.
+- **Agents can see the task list:** "what is on my list?" now gives the tasks of the chat. Before, an agent could add and change tasks but not list them.
 - **Code in chat has a Copy button.**
 - **Hosting page:** "Updating" and "Last backup" change by themselves when the work is done. Before, they stayed until you loaded the page again.
 - **Every agent in a group can open the files there:** ask one agent about a file you gave to another one, or let an agent check what another agent made. Before, it asked you to send the file again. Agents also give files along when they hand work to each other, and they know the agents who are not in the chat.
