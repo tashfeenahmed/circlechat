@@ -56,6 +56,12 @@ test("approval decision table: rule x mode x workspace toggle x always-ask list 
 
 test("always-ask preset matching: tools, destructive tag, payment tag, custom tags, reads unaffected", () => {
   assert.ok(matchesAlwaysAsk({ name: "email_send", category: "write" }, DEFAULT_ALWAYS_ASK_RULES));
+  // a connected Gmail or Outlook sends as a person, so the same rule holds. A draft goes nowhere.
+  for (const name of ["gmail_send_message", "gmail_send_email", "gmail_send_draft", "gmail_reply_to_thread", "gmail_forward_message", "outlook_send_email", "outlook_reply_email", "outlook_mail_send_message"])
+    assert.ok(matchesAlwaysAsk({ name, category: "write" }, DEFAULT_ALWAYS_ASK_RULES), name);
+  for (const name of ["gmail_create_email_draft", "gmail_add_label_to_email", "outlook_send_teams_chat_message", "slack_send_message"])
+    assert.equal(matchesAlwaysAsk({ name, category: "write" }, DEFAULT_ALWAYS_ASK_RULES), null, name);
+  assert.equal(matchesAlwaysAsk({ name: "gmail_list_send_as", category: "read" }, DEFAULT_ALWAYS_ASK_RULES), null);
   assert.ok(matchesAlwaysAsk({ name: "browser_fill_login", category: "core" }, DEFAULT_ALWAYS_ASK_RULES));
   assert.ok(matchesAlwaysAsk({ name: "browser_fill_code", category: "core" }, DEFAULT_ALWAYS_ASK_RULES));
   assert.ok(matchesAlwaysAsk({ name: "browser_upload", category: "core" }, DEFAULT_ALWAYS_ASK_RULES));
