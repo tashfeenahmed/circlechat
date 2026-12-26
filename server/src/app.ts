@@ -171,6 +171,7 @@ export class App {
     });
     this.runtime.approvalTtlMs = cfg.approvalTtlMs;
     this.triggers = new Triggers(this.db, this.svc);
+    this.triggers.onSoon = (agentId, chatId) => void this.runtime.warmInTurn(agentId, chatId);
     this.gateway.triggers = this.triggers;
     const isHosted = () => {
       const h = json<{ consoleUrl?: string; instanceId?: string; secretId?: string }>(getSetting(this.db, "hosting") ?? "", {});

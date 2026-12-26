@@ -16,7 +16,7 @@ export interface Part {
 }
 
 // tools that people hear about, or that only tidy up after an answer
-const BOOKKEEPING = /^(remember|recall|memory|todo|schedule_|event_|task_|propose_plan|page_comment|handoff|skill_save|agent_|app_connect|chat_attach|chat_post|email_(send|reply))/;
+const BOOKKEEPING = /^(remember|recall|forget|memory|todo|schedule_|event_|task_|propose_plan|page_comment|handoff|skill_save|agent_|app_connect|chat_attach|chat_post|email_(send|reply))/;
 /** Hermes calls other tools through these, so their names say nothing. */
 const BRIDGE = /^tool_(search|describe|call)$/;
 
@@ -87,6 +87,21 @@ const SAYS_NEXT = new RegExp(`(?:^|[.!:]\\s+|[,;]\\s+(?:so\\s+)?)${OPENER}(?:i'l
 const TO_READER = /\b(?:you|yours?|please|sorry|warning|careful|important)\b/i;
 const FULL_ANSWER = 200;
 
+/** Some models write the same answer twice in a row, with no step between. People need it once. */
+export function sayOnce(text: string): string {
+  const parts = text.split(/\n{2,}/);
+  for (let size = Math.floor(parts.length / 2); size > 0; size--)
+    for (let i = 0; i + 2 * size <= parts.length; i++) {
+      const block = parts.slice(i, i + size).join("\n\n").trim();
+      if (block.length < MIN_ANSWER || (block.match(/```/g)?.length ?? 0) % 2) continue;
+      if (parts.slice(i + size, i + 2 * size).join("\n\n").trim() !== block) continue;
+      parts.splice(i + size, size);
+      i--;
+      size = Math.min(size, Math.floor(parts.length / 2));
+    }
+  return parts.join("\n\n");
+}
+
 const cutInside = (a: string, b: string) => (a.match(/```/g)?.length ?? 0) % 2 === 1 || (/[\w,]$/.test(a) && /^[a-z]/.test(b));
 
 /**
@@ -94,7 +109,7 @@ const cutInside = (a: string, b: string) => (a.match(/```/g)?.length ?? 0) % 2 =
  * the work and may also say something new: with a full answer after them they go under it, folded.
  */
 export function answerOf(parts: Part[]): { text: string; notes: string[]; steps?: string[] } {
-  const said = parts.map((p) => ({ ...p, trimmed: p.text.trim() })).filter((p) => p.trimmed);
+  const said = parts.map((p) => ({ ...p, text: sayOnce(p.text) })).map((p) => ({ ...p, trimmed: p.text.trim() })).filter((p) => p.trimmed);
   const join = (list: typeof said) =>
     list.reduce((out, p) => (!out ? p.text : cutInside(out.trimEnd(), p.trimmed) ? out + p.text : `${out.trimEnd()}\n\n${p.text.trimStart()}`), "").trim();
   const thenWorked = (p: (typeof said)[number], i: number) =>

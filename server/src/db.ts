@@ -170,7 +170,7 @@ CREATE TABLE IF NOT EXISTS triggers (
   watch_url TEXT NOT NULL DEFAULT '', watch_config TEXT NOT NULL DEFAULT '{}', watch_state TEXT NOT NULL DEFAULT '{}',
   quiet INTEGER NOT NULL DEFAULT 0, purpose TEXT NOT NULL DEFAULT '',
   event_config TEXT NOT NULL DEFAULT '', event_state TEXT NOT NULL DEFAULT '{}', event_remote TEXT NOT NULL DEFAULT '',
-  created_at INTEGER NOT NULL
+  skip TEXT NOT NULL DEFAULT '[]', created_at INTEGER NOT NULL
 );
 CREATE TABLE IF NOT EXISTS trigger_runs (
   id TEXT PRIMARY KEY, trigger_id TEXT NOT NULL REFERENCES triggers(id) ON DELETE CASCADE,
@@ -576,6 +576,7 @@ const ADDED_COLUMNS: [table: string, column: string, definition: string][] = [
   ["triggers", "event_config", "TEXT NOT NULL DEFAULT ''"],
   ["triggers", "event_state", "TEXT NOT NULL DEFAULT '{}'"],
   ["triggers", "event_remote", "TEXT NOT NULL DEFAULT ''"],
+  ["triggers", "skip", "TEXT NOT NULL DEFAULT '[]'"],
   ["catalog_states", "card", "TEXT NOT NULL DEFAULT ''"],
   ["agent_sessions", "skills_seen", "TEXT NOT NULL DEFAULT ''"],
   ["agent_sessions", "briefed", "TEXT NOT NULL DEFAULT ''"],
@@ -591,10 +592,19 @@ function addMissingColumns(db: DB): void {
   }
 }
 
+/**
+ * Text for a search: small letters without their marks, so "zurek" and "żurek" both find "Żurek".
+ * SQLite's own LOWER only knows A to Z. The length stays the same, so a place in it is a place in the text.
+ */
+export function foldText(text: string): string {
+  const low = text.toLowerCase();
+  return low.replace(/[\u00df-\u024f\u1e00-\u1eff]/g, (c) => (({ ł: "l", ø: "o", đ: "d", ı: "i" }) as Record<string, string>)[c] ?? c.normalize("NFD")[0]);
+}
 export function openDb(path: string): DB {
   if (path !== ":memory:") mkdirSync(dirname(path), { recursive: true });
   const db = new DatabaseSync(path);
   db.exec("PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;");
+  db.function("FOLD", { deterministic: true }, (v) => (typeof v === "string" ? foldText(v) : v));
   db.exec(SCHEMA);
   addMissingColumns(db);
   return db;

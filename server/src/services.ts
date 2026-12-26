@@ -2,7 +2,7 @@
 // Chats, messages, routing, approvals, memory, tasks, usage. Pure data + events;
 // the agent runtime and the tool gateway build on top of this.
 import type { DB } from "./db.ts";
-import { json, now, getSetting } from "./db.ts";
+import { foldText, json, now, getSetting } from "./db.ts";
 import { id } from "./crypto.ts";
 import type { Bus } from "./bus.ts";
 import {
@@ -322,6 +322,26 @@ export class Services {
   agentChatIds(agentId: string): string[] {
     return (this.db.prepare("SELECT chat_id FROM chat_members WHERE member_type = 'agent' AND member_id = ?").all(agentId) as { chat_id: string }[]).map((r) => r.chat_id);
   }
+  /**
+   * The chats an agent may use for an answer in `chatId`: every person who reads the answer can also
+   * read that other chat. So a private chat never comes up in a group, and in a chat where you are the
+   * only person, the agent still knows what you told it elsewhere.
+   */
+  agentChatsOpenIn(agentId: string, chatId: string): string[] {
+    const mine = this.agentChatIds(agentId);
+    if (!chatId || !mine.includes(chatId)) return [];
+    const guests = this.db // Slack, Teams and Telegram: people outside the workspace read along
+      .prepare("SELECT 1 FROM bridges WHERE chat_id = ? AND enabled = 1 UNION ALL SELECT 1 FROM messages WHERE chat_id = ? AND author_type = 'user' AND (author_id LIKE 'slack:%' OR author_id LIKE 'teams:%') LIMIT 1")
+      .get(chatId, chatId);
+    if (guests) return [chatId];
+    const readers = (
+      this.chat(chatId)?.kind === "agents"
+        ? this.db.prepare("SELECT id FROM users WHERE left_at IS NULL").all() // everybody can read these
+        : this.db.prepare("SELECT m.member_id AS id FROM chat_members m JOIN users u ON u.id = m.member_id WHERE m.chat_id = ? AND m.member_type = 'user' AND u.left_at IS NULL").all(chatId)
+    ) as { id: string }[];
+    if (!readers.length) return [chatId];
+    return mine.filter((id) => id === chatId || this.chat(id)?.kind === "agents" || readers.every((r) => this.isMember(id, "user", r.id)));
+  }
   /** The chats a user can see. Agent-only chats are readable by everyone in the workspace (transparency). */
   chatsForUser(uid: string): any[] {
     const rows = this.db
@@ -565,8 +585,8 @@ export class Services {
     }
 
     const outerWhere = opts.includeFiles
-      ? terms.map(() => "(LOWER(m.body) LIKE ? ESCAPE '\\' OR EXISTS (SELECT 1 FROM files f WHERE f.message_id = m.id AND LOWER(f.name) LIKE ? ESCAPE '\\'))")
-      : terms.map(() => "LOWER(m.body) LIKE ? ESCAPE '\\'");
+      ? terms.map(() => "(FOLD(m.body) LIKE ? ESCAPE '\\' OR EXISTS (SELECT 1 FROM files f WHERE f.message_id = m.id AND FOLD(f.name) LIKE ? ESCAPE '\\'))")
+      : terms.map(() => "FOLD(m.body) LIKE ? ESCAPE '\\'");
     const outerArgs = opts.includeFiles
       ? terms.flatMap((w) => {
           const pat = `%${escapeLike(w)}%`;
@@ -773,7 +793,7 @@ export class Services {
     }
     if (opts.q) {
       for (const term of searchTerms(opts.q)) {
-        where.push("LOWER(f.name) LIKE ? ESCAPE '\\'");
+        where.push("FOLD(f.name) LIKE ? ESCAPE '\\'");
         args.push(`%${escapeLike(term)}%`);
       }
     }
@@ -1345,6 +1365,13 @@ export class Services {
     if (t.planId) this.refreshPlanCard(t.planId);
     return task;
   }
+  deleteTask(tid: string): void {
+    const t = this.task(tid);
+    if (!t) throw new Error("no such task");
+    this.db.prepare("DELETE FROM tasks WHERE id = ?").run(tid);
+    this.bus.emitEvent({ type: "task_deleted", chatId: t.chatId, taskId: tid });
+    if (t.planId) this.refreshPlanCard(t.planId);
+  }
   taskComment(cid: string): any {
     const r = this.db.prepare("SELECT * FROM task_comments WHERE id = ?").get(cid) as any;
     return (
@@ -1484,14 +1511,14 @@ export function escapeLike(s: string): string {
   return s.replace(/[\\%_]/g, "\\$&");
 }
 
-/** Split a search query into unique lower-cased words (capped at 200 chars, 12 words). */
+/** Split a search query into unique folded words (capped at 200 chars, 12 words). */
 export function searchTerms(query: string): string[] {
   const clean = query.trim().slice(0, 200);
   if (!clean) return [];
   const seen = new Set<string>();
   const out: string[] = [];
   for (const part of clean.split(/\s+/)) {
-    const w = part.toLowerCase();
+    const w = foldText(part);
     if (!w || seen.has(w)) continue;
     seen.add(w);
     out.push(w);
@@ -1504,10 +1531,10 @@ export function searchTerms(query: string): string[] {
 export function snippetAround(body: string, terms: string[], maxLen = 240): string {
   const flat = body.replace(/\s+/g, " ").trim();
   if (flat.length <= maxLen) return flat;
-  const lower = flat.toLowerCase();
+  const lower = foldText(flat);
   let hit = -1;
   for (const t of terms) {
-    const idx = lower.indexOf(t.toLowerCase());
+    const idx = lower.indexOf(foldText(t));
     if (idx >= 0 && (hit < 0 || idx < hit)) hit = idx;
   }
   if (hit < 0) return flat.slice(0, maxLen - 3).trimEnd() + "...";

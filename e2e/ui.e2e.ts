@@ -4085,6 +4085,17 @@ test("hosted notices: slim admin top bar, Hosting settings notices, resize disab
     assert.match(cardText, /Payment failed\. Update your card by 10 Dec 2026\./);
     assert.match(cardText, /Payment and invoices/);
 
+    // The plan row says where to cancel, what a yearly customer pays, and when a cancelled plan ends
+    assert.match(await p.evaluate(() => document.body.innerText), /Billed monthly\. You can cancel in Payment and invoices\./);
+    hostedState = { ...hostedState, billingInterval: "year", priceDisplay: "€23.20 a month, billed yearly (€278.40)" };
+    await p.goto(`${hh.url}/settings/hosting`, { waitUntil: "networkidle0" });
+    await waitText(p, /Hosted, €23\.20 a month, billed yearly \(€278\.40\)[\s\S]*Billed yearly\./, "yearly price");
+    hostedState = { ...hostedState, billingInterval: "month", cancelScheduledNotice: "Your plan ends on 2 Jan 2027. Your workspace stays on until then." };
+    await p.goto(`${hh.url}/settings/hosting`, { waitUntil: "networkidle0" });
+    await waitText(p, /Your plan ends on 2 Jan 2027\./, "cancelled plan");
+    hostedState = { ...hostedState, cancelScheduledNotice: null };
+    await p.goto(`${hh.url}/settings/hosting`, { waitUntil: "networkidle0" });
+
     // 3. Non-admin member never sees the slim top notice bar
     const memCtx = await browser.createBrowserContext();
     try {

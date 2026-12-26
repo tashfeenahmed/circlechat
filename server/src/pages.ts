@@ -265,7 +265,7 @@ export class PageStore {
     const terms = searchTerms(opts.query ?? "");
     for (const t of terms) {
       const pat = `%${escapeLike(t)}%`;
-      where.push("(LOWER(title) LIKE ? ESCAPE '\\' OR LOWER(body) LIKE ? ESCAPE '\\')");
+      where.push("(FOLD(title) LIKE ? ESCAPE '\\' OR FOLD(body) LIKE ? ESCAPE '\\')");
       args.push(pat, pat);
     }
     const sql = `SELECT * FROM pages ${where.length ? "WHERE " + where.join(" AND ") : ""} ORDER BY updated_at DESC, rowid DESC LIMIT 500`;
@@ -277,8 +277,16 @@ export class PageStore {
     return !!page.chatId && this.svc.isMember(page.chatId, "agent", agentId);
   }
 
-  listForAgent(agentId: string, query?: string): Page[] {
-    return this.list({ query, archived: "0" }).filter((p) => this.agentCanSee(agentId, p));
+  /** The pages an agent may use for an answer in this chat (see agentChatsOpenIn). */
+  listForAgent(agentId: string, chatId: string, query?: string): Page[] {
+    const open = new Set(this.svc.agentChatsOpenIn(agentId, chatId));
+    return this.list({ query, archived: "0" }).filter((p) => p.scope === "workspace" || (!!p.chatId && open.has(p.chatId)));
+  }
+
+  /** One page by its id. Work handed over in an agents' chat names the page, so there the agent's own access counts. */
+  agentCanUse(agentId: string, chatId: string, page: Page): boolean {
+    if (!this.agentCanSee(agentId, page)) return false;
+    return page.scope === "workspace" || this.svc.chat(chatId)?.kind === "agents" || this.svc.agentChatsOpenIn(agentId, chatId).includes(page.chatId ?? "");
   }
 
   create(input: {

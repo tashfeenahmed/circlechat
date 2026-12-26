@@ -10,6 +10,8 @@ All notable changes to CircleChat are listed here. The format follows [Keep a Ch
 
 ### Security
 
+- **What you tell an agent in private stays private:** an agent that is in several chats could be asked in a group to search all of them, and it then showed messages and pages from somebody's private chat with it. Now it uses another chat only when everybody in the current one can read that chat too. In a chat where you are the only person, the agent now finds what you told it elsewhere by itself.
+- **Hermes agents keep chats apart:** Hermes' own search and memory look through every chat of an agent. They are off now, and agents use CircleChat's own, which follow the rule above.
 - **Agents ask before anything goes to people outside, also in "Work on its own":** mail from a connected Gmail or Outlook, texts, calendar invites with guests, sharing and automatic replies. Before, the always-ask rule for email only knew the workspace mailbox. Posts in Slack, Teams and Discord follow the normal rules.
 - **Slack:** a request that only looks like reading can no longer post a message without a question.
 - **Personal accounts:** only the person whose account it is can approve what an agent sends from it.
@@ -21,6 +23,24 @@ All notable changes to CircleChat are listed here. The format follows [Keep a Ch
 
 ### Fixed
 
+- **Agents fill in our tools correctly:** some engines show a model the name of a tool without its fields, so it guessed them. OpenClaw agents could then save an empty page, or a memory with only the word "undefined", and say it was done. Now a guess that can only mean one thing is understood, and any other mistake goes back to the agent.
+- **Webhooks bring their data:** when "What to tell the agent" had no `{{field}}`, the agent got nothing of what was sent. Now it gets all of it, marked as text from outside.
+- **Last day of the month:** schedules can run on the last day of a month, on the last Friday and on the first Monday, by asking and in **Settings, Triggers**. Before, such a reminder ran on four days in a row, and the list showed it as code.
+- **Skip one date:** tell an agent "not this Wednesday" and a repeating schedule leaves out that date only. The schedule says "Skips Wed 30 Dec". Before, an agent could only pause all of it.
+- **Reminders come on time also from a sleeping agent:** it wakes up a few minutes before. An OpenClaw agent could be more than a minute late.
+- **A moved reminder says the new time:** when an agent changes the day or time of a schedule, it now sees the old text again and is told to change that too.
+- **A page watch looks at once:** an agent tells you right away when a page can't be watched. Before, you heard it after five failed checks.
+- **Forget:** ask an agent to forget something and it does. You can bring it back in **Memory**. Looking up notes with several words works too.
+- **Tasks:** agents can give a task to you or to anybody in the chat, and delete one when you ask. A task can also be deleted on the board. An unknown name is no longer dropped without a word.
+- **Search finds pages,** and names like "Żurek" or "Émile", with or without the marks on the letters.
+- **An answer that a model wrote twice in a row comes once,** and a page no longer shows its title twice.
+- **Triggers:** a paused schedule says so, a chat with one agent chooses that agent, and a click on a trigger shows its details also when the list is long.
+- **The agent's browser starts again after a restart:** the browser was always closed the hard way, so its profile stayed locked and every later start failed after a 30 second wait. It now closes properly, clears an old lock when it starts, and keeps the newest sign-ins. If it does fail, the agent hears that right away.
+- **Web sites open in the browser you can watch:** Hermes agents sometimes used a hidden browser of their own. They are told to use the one you can see and take over.
+- **Connecting an app from the chat:** a Hermes agent sometimes used Hermes' own app sign-in, which waits for a window that CircleChat doesn't have. The agent then said nothing for minutes. Now you always get the **Connect** card.
+- **"Aoife moved to Mondays":** when you move, cancel or correct something, the agent also changes the reminders, tasks and pages it made from it. Before, it could only make a note, and the old reminder still came.
+- **Hosting page:** it says when a cancelled plan ends, where you can cancel, and what a yearly plan costs. **Payment and invoices** now also opens on phones that block new windows.
+- **Long messages on a phone** stay inside their box and stay on the screen long enough to read.
 - **Web pages open in the chat:** a page that an agent makes (an `.html` file) opens with one click, in the chat and in **Files**, also on a phone. Before, it could only be downloaded. The page runs on its own: it can't see the workspace or your sign-in, and nothing goes to or comes from the internet.
 - **Stop:** the **Now** strip has a **Stop** button next to what the agent does. Before, it was only on the agent's Watch screen. The chat then says that the agent was stopped. In a one to one chat, a message that only says "stop" stops the work at once. Before, it waited until the work was done.
 - **OpenClaw agents answer in the chat:** some answers and files went into OpenClaw's own messenger and never reached the chat. That tool is off now, and new OpenClaw agents no longer get OpenClaw's starter files. No new image is needed.

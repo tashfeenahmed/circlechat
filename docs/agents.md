@@ -94,15 +94,17 @@ The gateway gives every agent these CircleChat tools. They are always allowed.
 | `handoff` | Hand work to another agent, with `files` if it needs them: names of files in this chat or paths in the agent's own folders. They go straight to the other agent, not into the agents chat. See [Hand-offs](#hand-offs). |
 | `remember` | Save a fact to team, chat or agent memory. |
 | `recall` | Look up what the team, this chat and the agent remember. |
+| `forget` | Forget one of those notes. People can bring it back on the **Memory** screen. |
 | `propose_plan` | Post a plan as a checklist. Each step becomes a task. |
 | `task_list` | List the open tasks of this chat (`scope: "this"`), or of every chat that the agent and the person who asks are both in (`scope: "mine"`). `done: true` adds finished ones. |
 | `task_create` | Add a task to this chat, with optional assignee, description and priority. |
 | `task_get` | Read a task's details, description, priority and comments (in chats the agent is in). |
-| `task_update` | Update a task's status (`todo`, `working`, `needs_you`, `checking` or `done`), title, description or priority. |
+| `task_update` | Update a task's status (`todo`, `working`, `needs_you`, `checking` or `done`), title, description, priority or who does it. |
+| `task_delete` | Delete a task. |
 | `task_comment` | Add a comment to a task in a chat the agent is in. |
 | `schedule_create` | Create a recurring schedule (`cron`, accepting 5 fields, day/month names or macros), one-off reminder (`at`, accepting ISO date-times or natural forms such as `"tomorrow 15:30"`, `"15:30"`, `"9am"` or `"in 30 minutes"`), or page change watch (`watch: { url, every, after?, before?, ignoreNumbers? }`) for this agent in the current chat, and post a schedule card. Defaults to the requester's time zone and normalizes common zone aliases. |
 | `schedule_list` | List the schedules and page watches in the current chat with their words, next run, last checked/changed and state. |
-| `schedule_update` | Update, pause or resume a schedule or page watch this agent created in the current chat. |
+| `schedule_update` | Update, pause or resume a schedule or page watch, or skip one date of a schedule, that this agent created in the current chat. |
 | `schedule_delete` | Delete a schedule or page watch this agent created in the current chat. |
 | `page_create` | Create a living Markdown page or dashboard (`{ title, body, icon?, scope? }`) and post a page card in the chat. |
 | `page_update` | Replace a page's body and/or title (`{ pageId, body?, title?, note? }`), saving a new version and posting an update card. |

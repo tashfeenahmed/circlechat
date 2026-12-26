@@ -191,7 +191,7 @@ function MemoryCard({ m }: { m: Memory }) {
       <div className="row small muted" style={{ gap: 8, marginTop: 8 }}>
         {forgotten ? (
           <>
-            Forgotten by {m.forgottenBy === me.id ? "you" : (user(m.forgottenBy ?? "")?.name ?? "someone")} · {shortWhen(m.forgottenAt!)}
+            Forgotten by {m.forgottenBy === me.id ? "you" : (user(m.forgottenBy ?? "")?.name ?? agent(m.forgottenBy ?? "")?.name ?? "someone")} · {shortWhen(m.forgottenAt!)}
             <span className="linkish" style={{ marginLeft: "auto" }} onClick={() => patch({ restore: true })}>
               Bring back
             </span>
