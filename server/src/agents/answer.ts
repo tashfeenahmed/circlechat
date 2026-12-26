@@ -34,7 +34,9 @@ const NEXT_STEP = new RegExp(
 );
 const TROUBLE = new RegExp(
   "\\b(?:library|package|module|dependency|fonts?|renderer|viewport|screenshot|browser|command|script|tool|terminal|shell|sandbox|container|import|syntax|converter|(?:tool|browser|api) call|selector|element|pip|npm|python|playwright|chromium|puppeteer|weasyprint)\\b.*" +
-    "(?:n't (?:installed|available|work|working|there|load|support)|not (?:installed|available|working|supported)|didn't work|doesn't work|missing|unavailable|failed|fails|only shows|stray|unnecessary|timed out|cut off|crashed|blank|error)",
+    "(?:n't (?:installed|available|work|working|there|load|support)|not (?:installed|available|working|supported)|didn't work|doesn't work|missing|unavailable|failed|fails|only shows|stray|unnecessary|timed out|cut off|crashed|blank|error)" +
+    // a page that would not open, said on the way to the next try
+    "|^(?:(?:the|that|this|both|all|these|those|it)\\s+)?(?:pages?|sites?|links?|urls?)?\\s*(?:(?:returned|gave|threw|came back with|showed?)\\s+(?:me\\s+)?(?:an?\\s+)?(?:\\w+\\s+)?errors?|(?:didn't|won't|wouldn't|doesn't|did not|will not) (?:load|open)|(?:is|are|was|were) blocked)\\b",
   "i",
 );
 const FILLER = /^(?:ok(?:ay)?|good|great|perfect|nice|alright|right|hmm|got it|that worked|it worked|that didn't work|that works|no luck|looks good)$/i;

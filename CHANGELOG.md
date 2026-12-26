@@ -6,6 +6,8 @@ All notable changes to CircleChat are listed here. The format follows [Keep a Ch
 
 ### Security
 
+- **Email from a connected Gmail or Outlook asks first, also in "Work on its own":** the always-ask rule for email only knew the workspace mailbox.
+- **Built-in web search without Bing:** Bing answers servers in a data centre with junk, adult sites among it, and those results stood between the good ones.
 - **Private chats stay private while an agent works:** an agent's status no longer shows what it works on to people outside that chat. Before, everybody in the workspace could see the first line of a message to an agent while the agent worked on it, and then the step it was on, such as a web search (since 2.0). Now they only see that the agent is busy. This holds for owners and admins too.
 - **Activity log:** builders no longer see an agent's steps from chats they are not in, and neither do admins.
 - **Agent browser:** lists and live events no longer name the page that an agent has open for a chat you are not in.
@@ -25,6 +27,7 @@ All notable changes to CircleChat are listed here. The format follows [Keep a Ch
 - **After a server restart,** the agent that has a message waiting starts first, and the others follow one after another.
 - **Answers without working notes:** short remarks such as "I'll try the browser instead" stay in the activity log. When CircleChat is not sure, the text stays in the answer.
 - **Plain words for people:** the live status says "Working on files" instead of a command. Agents answer in the language of the last message, say "you", and don't show ids or folders of their own computer.
+- **Servers prepared ahead:** `node server/src/prepare-images.ts` installs the agent browser and the web search before the first person comes. Before, the first page an agent opened could take over a minute.
 - **App list:** when the app catalog refuses a workspace, for example because it needs a paid plan, the app says so and no longer asks to try again in a few minutes.
 
 ### Chats

@@ -742,18 +742,19 @@ export interface BuiltinSearch {
 // Fixed by digest, so every server runs what was tested. Raise it together with a search test.
 const IMAGE = process.env.CIRCLECHAT_SEARCH_IMAGE || "searxng/searxng@sha256:a49d5072fcdf5a5b3e907815e65103e44a155be986a8d92d617a5f6f38b39cf2";
 
-/** Tested from a data centre address: these answer there. Engines that refuse are paused by SearXNG itself. */
+/**
+ * Tested from a data centre address: these answer there. Engines that refuse are paused by SearXNG itself.
+ * Bing is left out: it answers a data centre with made-up results, adult sites among them, and SearXNG
+ * puts those between the good ones.
+ */
 export function searxngSettings(secret: string): string {
   return JSON.stringify({
-    use_default_settings: { engines: { keep_only: ["google cse", "yahoo", "bing", "brave", "duckduckgo", "wikipedia"] } },
+    use_default_settings: { engines: { keep_only: ["google cse", "yahoo", "brave", "duckduckgo", "wikipedia"] } },
     general: { instance_name: "CircleChat search", enable_metrics: false },
     server: { secret_key: secret, limiter: false, image_proxy: false },
     search: { safe_search: 1, formats: ["json"] },
     outgoing: { request_timeout: 5.0, max_request_timeout: 8.0 },
-    engines: [
-      { name: "yahoo", disabled: false },
-      { name: "bing", disabled: false },
-    ],
+    engines: [{ name: "yahoo", disabled: false }],
   });
 }
 
