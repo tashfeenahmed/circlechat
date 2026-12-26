@@ -572,7 +572,7 @@ export function Apps() {
     setStartingApp("");
   };
   const onConnectTile = (a: CatalogApp, token = false) => {
-    if (!token && a.connect?.way === "catalog") return a.connect.tokenToo ? setTwoWays(a) : void oneTap(a);
+    if (!token && a.connect?.way === "catalog") return a.connect.tokenToo || a.connect.note ? setTwoWays(a) : void oneTap(a);
     if (a.id === "github") return setConnect("github");
     if (a.auth === "oauth") {
       if (a.connect?.retry) return toast(a.connect.text!, true);
@@ -730,6 +730,11 @@ export function Apps() {
                       <span className="small muted row" style={{ gap: 4 }}>
                         <Icon n="check" size="sm" />
                         Connected
+                        {isBuilder && a.connect && (a.connect.way === "catalog" || a.connect.way === "builtin_oauth") && (
+                          <button type="button" className="btn xs ghost" disabled={startingApp === a.id} aria-label={`Add another ${a.name} account`} onClick={() => onConnectTile(a)}>
+                            {startingApp === a.id ? "Opening…" : "Add account"}
+                          </button>
+                        )}
                       </span>
                     ) : (
                       isBuilder && (
@@ -1056,10 +1061,14 @@ export function Apps() {
           app={twoWays}
           busy={startingApp === twoWays.id}
           onSignIn={() => void oneTap(twoWays)}
-          onToken={() => {
-            setTwoWays(null);
-            onConnectTile(twoWays, true);
-          }}
+          onToken={
+            twoWays.connect?.tokenToo
+              ? () => {
+                  setTwoWays(null);
+                  onConnectTile(twoWays, true);
+                }
+              : undefined
+          }
           onClose={() => setTwoWays(null)}
         />
       )}

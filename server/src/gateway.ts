@@ -41,6 +41,9 @@ import {
 import type { AppEvents } from "./events.ts";
 import { RECENT, formatResults, type Recent, type WebSearch } from "./websearch.ts";
 import type { SetupCards } from "./setupCards.ts";
+import { connectionAccount } from "./connectWay.ts";
+import { getChanges, postReads } from "./outward.ts";
+import { cardWords, emailOf, mailFromResult, phraseOf, type CardWords } from "./toolWords.ts";
 import { getAlwaysAskRules, getAutoApprovalsEnabled, matchesAlwaysAsk, resolveToolApproval } from "./approvals.ts";
 
 export type Decision = "allow" | "ask" | "block" | "off";
@@ -64,6 +67,12 @@ export interface ToolDef {
   policyId?: string;
   /** Underlying policy key when tool name is disambiguated across duplicate connections. */
   policyTool?: string;
+  /** What a person reads for this tool: "Send an email" */
+  label?: string;
+  /** The app of a connection, without the account: "Gmail" */
+  app?: string;
+  /** A raw web request: what it does depends on the path and body in the arguments. */
+  http?: { method: string; host: string; preset: string };
   /** Optional provider/tool tags (e.g. destructiveHint, payment) used by workspace always-ask rules. */
   tags?: string[];
   /** This tool always shows its own card inside run(), so the generic approval card is not needed too. */
@@ -81,6 +90,26 @@ export interface CallContext {
   chatId: string;
   /** who asked for the current turn: a user id, an agent id, or a trigger */
   requester: { type: string; id: string };
+}
+
+/** How long an agent waits on a card before it goes on. Some engines give up on a tool after 60 seconds. */
+const APPROVAL_PATIENCE_MS = 45_000;
+interface OpenCard {
+  agentId: string;
+  chatId: string;
+  tool: string;
+  args: any;
+  goalId: string;
+  /** the agent did not wait any longer */
+  later?: boolean;
+  goOn?: () => void;
+}
+/** Two calls about the same thing: a mail to the same person, an event with the same title, the same record. */
+function sameThing(a: any, b: any): boolean {
+  const to = (x: any) => emailOf(x).email.to.map((t) => t.toLowerCase());
+  const first = to(a);
+  if (first.length) return to(b).some((t) => first.includes(t));
+  return ["draft_id", "thread_id", "message_id", "event_id", "file_id", "path", "summary", "title", "name"].some((k) => typeof a?.[k] === "string" && a[k] && a[k] === b?.[k]);
 }
 
 interface TokenInfo {
@@ -103,6 +132,8 @@ export class Gateway {
   private mcpClients = new Map<string, Client>();
   private waiters = new Map<string, (ap: any) => void>();
   private waiterTimers = new Map<string, NodeJS.Timeout>();
+  /** approval cards that nobody has answered yet */
+  private openCards = new Map<string, OpenCard>();
   private offBus?: () => void;
   private closed = false;
   private oauthRefreshes = new Map<string, Promise<string>>();
@@ -128,9 +159,9 @@ export class Gateway {
 
   private vault: Vault;
 
-  private opts: { approvalTimeoutMs?: number; dataDir?: string; maxUploadBytes?: number };
+  private opts: { approvalTimeoutMs?: number; approvalPatienceMs?: number; dataDir?: string; maxUploadBytes?: number };
 
-  constructor(db: DB, svc: Services, vault: Vault, opts: { approvalTimeoutMs?: number; dataDir?: string; maxUploadBytes?: number } = {}) {
+  constructor(db: DB, svc: Services, vault: Vault, opts: { approvalTimeoutMs?: number; approvalPatienceMs?: number; dataDir?: string; maxUploadBytes?: number } = {}) {
     this.db = db;
 
     this.svc = svc;
@@ -138,6 +169,10 @@ export class Gateway {
     this.vault = vault;
 
     this.opts = opts;
+    // Someone writes to an agent that waits on a card: it goes on with them, the card stays open.
+    svc.onDelivery((d) => {
+      if (d.fromType === "user" && !d.text.startsWith("[Note from CircleChat]")) for (const w of this.openCards.values()) if (w.agentId === d.agentId) w.goOn?.();
+    });
     // resolve waiters when an approval is decided anywhere (UI, API, expiry)
     this.offBus = svc.bus.onEvent((e) => {
       if (this.closed || e.type !== "approval") return;
@@ -325,7 +360,14 @@ export class Gateway {
       out[r.tool] = r.decision;
     return out;
   }
-  decide(t: ToolDef, chatId: string, autonomy?: Agent["autonomy"]): Decision {
+  /** Read or change? For a raw web request this depends on what it asks for. */
+  private categoryOf(t: ToolDef, args?: any): Category {
+    if (!t.http || args === undefined) return t.category;
+    if (t.http.method === "GET") return getChanges(args?.path) ? "write" : "read";
+    if (t.http.method === "POST" && postReads(t.http.preset, args?.path, args?.body)) return "read";
+    return t.category;
+  }
+  decide(t: ToolDef, chatId: string, autonomy?: Agent["autonomy"], args?: any): Decision {
     if (t.category === "core" || !t.resource) {
       const pid = t.policyId ?? (t.askWhenAskAutonomy ? "schedule" : "");
       if (pid) {
@@ -348,7 +390,8 @@ export class Gateway {
     if (chatScoped) return chatScoped.decision;
     if (p[0]) return p[0].decision;
     if (t.resource.type === "mcp") return "off"; // MCP tools stay off until reviewed
-    return t.category === "read" ? "allow" : t.category === "write" ? "ask" : "block";
+    const category = this.categoryOf(t, args);
+    return category === "read" ? "allow" : category === "write" ? "ask" : "block";
   }
 
   /**
@@ -388,7 +431,7 @@ export class Gateway {
       const cfg = json<any>(c.config, {});
       const list: CatalogToolDef[] = Array.isArray(cfg.tools) ? cfg.tools : [];
       const enabledSet = new Set<string>(Array.isArray(cfg.enabledTools) ? cfg.enabledTools.map(String) : []);
-      const shortSuffix = c.id.replace(/^conn_/, "").slice(0, 4).toLowerCase();
+      const shortSuffix = connSuffix(c.id);
       for (const td of list) {
         if (!td?.toolName || !td?.slug) continue;
         let finalName = String(td.toolName);
@@ -416,12 +459,18 @@ export class Gateway {
   // ------------------------------------------------------------ tool catalogue
   async toolsFor(ctx: CallContext): Promise<ToolDef[]> {
     const tools: ToolDef[] = [...this.coreTools()];
-    const conns = this.db.prepare("SELECT * FROM connections WHERE status = 'ok' AND app != 'composio'").all() as any[];
+    const conns = this.db.prepare("SELECT * FROM connections WHERE status = 'ok' AND app != 'composio' ORDER BY created_at, id").all() as any[];
+    const taken = new Set(tools.map((t) => t.name));
     for (const c of conns) {
       if (!this.granted("connection", c.id, ctx.agent.id, ctx.chatId)) continue;
       // personal connections act "as you": only usable on that person's own requests
       if (!this.personalOk(c, ctx)) continue;
-      tools.push(...connectionTools(c, this));
+      // two accounts of one app: every tool name is there once, and says which account it uses
+      for (const t of connectionTools(c, this)) {
+        const name = taken.has(t.name) ? `${t.name.slice(0, 58)}_${connSuffix(c.id)}` : t.name;
+        taken.add(name);
+        tools.push({ ...t, app: t.app ?? c.name, ...(name === t.name ? {} : { name, policyTool: t.name }) });
+      }
     }
     const reserved = new Set(tools.map((t) => t.name));
     const cat = this.collectCatalogTools(ctx, reserved);
@@ -442,6 +491,7 @@ export class Gateway {
           description: t.description ?? "",
           inputSchema: t.inputSchema ?? S({}),
           category: "write",
+          app: s.name,
           resource: { type: "mcp", id: s.id, name: s.name, identity: "agent" },
           run: async (args) => this.callMcp(s, t.name, args),
         });
@@ -1698,7 +1748,7 @@ export class Gateway {
           authorType: "system",
           authorId: "",
           kind: "auto_action",
-          body: `${ctx.agent.name} ran ${toolName} without asking`,
+          body: autoNote(ctx.agent.name, phraseOf({ name: toolName })),
           meta: {
             agentId: ctx.agent.id,
             agentName: ctx.agent.name,
@@ -1765,8 +1815,8 @@ export class Gateway {
         ok: false,
         error:
           decided.state === "expired"
-            ? `No one approved ${toolName} in time, so it was not done.`
-            : `A person said no to ${toolName}${decided.reason ? `: ${decided.reason}` : "."}`,
+            ? `No one approved it in time, so you did not ${phraseOf({ name: toolName })}.`
+            : `A person said no, so you did not ${phraseOf({ name: toolName })}${decided.reason ? `: ${decided.reason}` : "."}`,
       };
     }
     if (decided.decision === "allow_always") {
@@ -2065,7 +2115,7 @@ export class Gateway {
         if (broken) {
           const msg = `${broken.name} needs reconnecting because its authorization expired or was revoked. Ask a builder or admin to reconnect ${broken.name} in Settings, Apps.`;
           appendToolCall(this.db, { agentId: ctx.agent.id, chatId: ctx.chatId, tool: targetName, args: targetArgs, status: "error", result: msg });
-          return { text: `Error: ${msg}`, isError: true };
+          return { text: `Error: ${cardInstead(msg)}`, isError: true };
         }
         appendToolCall(this.db, { agentId: ctx.agent.id, chatId: ctx.chatId, tool: targetName, args: targetArgs, status: "blocked", approval: "not available here" });
         return { text: `Tool ${targetName} is not available to you in this chat.`, isError: true };
@@ -2080,7 +2130,7 @@ export class Gateway {
       if (broken) {
         const msg = `${broken.name} needs reconnecting because its authorization expired or was revoked. Ask a builder or admin to reconnect ${broken.name} in Settings, Apps.`;
         appendToolCall(this.db, { agentId: ctx.agent.id, chatId: ctx.chatId, tool: name, args, status: "error", result: msg });
-        return { text: `Error: ${msg}`, isError: true };
+        return { text: `Error: ${cardInstead(msg)}`, isError: true };
       }
       appendToolCall(this.db, { agentId: ctx.agent.id, chatId: ctx.chatId, tool: name, args, status: "blocked", approval: "not available here" });
       return { text: `Tool ${name} is not available to you in this chat.`, isError: true };
@@ -2091,10 +2141,12 @@ export class Gateway {
   private async executeToolDef(t: ToolDef, args: any, ctx: CallContext): Promise<{ text: string; isError: boolean }> {
     const name = t.name;
     const identity = t.resource ? (t.resource.identity === "user" ? "as the person who asked" : `${t.resource.name} (agent identity)`) : "";
-    const rule = this.decide(t, ctx.chatId, ctx.agent.autonomy);
+    const category = this.categoryOf(t, args ?? {});
+    const phrase = phraseOf(t, args);
+    const rule = this.decide(t, ctx.chatId, ctx.agent.autonomy, args ?? {});
     const autoEnabled = getAutoApprovalsEnabled(this.db);
     const alwaysAskRule = matchesAlwaysAsk(
-      { name: t.name, policyTool: t.policyTool, category: t.category, tags: t.tags },
+      { name: t.name, policyTool: t.policyTool, category, tags: t.tags, args, http: t.http },
       getAlwaysAskRules(this.db),
     );
     const resolved = resolveToolApproval({
@@ -2132,12 +2184,131 @@ export class Gateway {
         approval: "blocked by rule",
         status: "blocked",
       });
-      return { text: `Blocked: the workspace rules don't allow ${name}. Ask a person to do it, or ask an admin to change the rule.`, isError: true };
+      return { text: `Blocked: the workspace rules don't allow you to ${phrase}. Ask a person to do it, or ask an admin to change the rule.`, isError: true };
     }
+    const finish = async (ap: any): Promise<{ text: string; isError: boolean }> => {
+      if (ap) {
+        if (ap.state !== "approved") {
+          appendToolCall(this.db, {
+            agentId: ctx.agent.id,
+            chatId: ctx.chatId,
+            tool: name,
+            args: safeArgs,
+            asIdentity: identity,
+            approval: ap.state === "expired" ? "no answer, timed out" : `denied${ap.reason ? ": " + ap.reason : ""}`,
+            status: "denied",
+          });
+          return {
+            text:
+              ap.state === "expired"
+                ? `No one answered in time, so you did not ${phrase}. Nothing was done or sent. Say this in one short sentence. They can ask you again.`
+                : ap.state === "cancelled"
+                  ? `The question was closed without an answer, so you did not ${phrase}. Nothing was done or sent.`
+                  : ap.reason
+                    ? `${this.authorName("user", ap.decidedBy)} said no, so you did not ${phrase}. Nothing was done or sent. They wrote: "${ap.reason}". If that asks for a change, make it and try again: they get a new card. If not, stop and say in one short sentence that it was not done.`
+                    : `${this.authorName("user", ap.decidedBy)} said no, so you did not ${phrase}. Nothing was done or sent. Do not try it again by yourself. Say in one short sentence that it was not done, and ask what should be different.`,
+            isError: true,
+          };
+        }
+        // hours can pass before a yes: the app may be disconnected, or taken away from this agent, by now
+        const gone = t.resource?.type === "connection" && !this.stillConnected(t.resource.id, ctx);
+        if (gone) {
+          const msg = `${t.resource!.name} is not connected for you any more, so you did not ${phrase}. Nothing was done or sent.`;
+          appendToolCall(this.db, { agentId: ctx.agent.id, chatId: ctx.chatId, tool: name, args: safeArgs, asIdentity: identity, approval: `${this.authorName("user", ap.decidedBy)} approved`, status: "error", result: msg });
+          return { text: msg, isError: true };
+        }
+        approvalNote = `${this.authorName("user", ap.decidedBy)} approved`;
+        if (ap.decision === "allow_always") {
+          const policyTool = t.policyTool ?? t.name;
+          if (t.resource) this.setPolicy(t.resource.type, t.resource.id, `${policyTool}@chat:${ctx.chatId}`, "allow");
+          else if (t.policyId || t.askWhenAskAutonomy || t.alwaysAsk)
+            this.setPolicy("core", t.policyId ?? "schedule", `${policyTool}@chat:${ctx.chatId}`, "allow");
+        }
+      }
+      const meta: ToolRunMeta = {};
+      this.onToolStart(ctx.agent.id, name, safeArgs ?? {});
+      try {
+        const text = await t.run(args ?? {}, ctx, meta);
+        const loggedArgs = meta.logArgs !== undefined ? meta.logArgs : safeArgs;
+        appendToolCall(this.db, {
+          agentId: ctx.agent.id,
+          chatId: ctx.chatId,
+          tool: name,
+          args: loggedArgs,
+          asIdentity: identity,
+          approval: approvalNote,
+          status: "ok",
+          result: text.slice(0, 500),
+          requestId: meta.requestId,
+        });
+        if (resolved.autoBypassed && ctx.chatId) {
+          this.svc.insertMessage({
+            chatId: ctx.chatId,
+            authorType: "system",
+            authorId: "",
+            kind: "auto_action",
+            body: autoNote(ctx.agent.name, phrase),
+            meta: {
+              agentId: ctx.agent.id,
+              agentName: ctx.agent.name,
+              tool: name,
+              phrase,
+              args: loggedArgs,
+              identity,
+              resource: t.resource?.name ?? "",
+              status: "ok",
+              result: text.slice(0, 500),
+              ...(meta.requestId ? { requestId: meta.requestId } : {}),
+            },
+          });
+        }
+        this.onToolDone(ctx.agent.id, ctx.chatId, name, loggedArgs, text, false);
+        return { text, isError: false };
+      } catch (e) {
+        const msg = (e as Error).message;
+        const reqId = meta.requestId || (e instanceof ComposioError ? e.requestId : "");
+        const loggedArgs = meta.logArgs !== undefined ? meta.logArgs : safeArgs;
+        appendToolCall(this.db, {
+          agentId: ctx.agent.id,
+          chatId: ctx.chatId,
+          tool: name,
+          args: loggedArgs,
+          asIdentity: identity,
+          approval: approvalNote,
+          status: "error",
+          result: msg,
+          requestId: reqId,
+        });
+        if (resolved.autoBypassed && ctx.chatId) {
+          this.svc.insertMessage({
+            chatId: ctx.chatId,
+            authorType: "system",
+            authorId: "",
+            kind: "auto_action",
+            body: autoNote(ctx.agent.name, phrase),
+            meta: {
+              agentId: ctx.agent.id,
+              agentName: ctx.agent.name,
+              tool: name,
+              phrase,
+              args: loggedArgs,
+              identity,
+              resource: t.resource?.name ?? "",
+              status: "error",
+              result: msg.slice(0, 500),
+              ...(reqId ? { requestId: reqId } : {}),
+            },
+          });
+        }
+        this.onToolDone(ctx.agent.id, ctx.chatId, name, loggedArgs, msg, true);
+        return { text: `Error: ${cardInstead(msg)}`, isError: true };
+      }
+    };
     if (decision === "ask") {
       let extraDetail: Record<string, any> = alwaysAskRule
         ? { alwaysAskReason: alwaysAskRule.label || alwaysAskRule.value }
         : {};
+      if (t.resource?.type === "connection" || t.resource?.type === "mcp") extraDetail = { ...extraDetail, ...(await this.connectionCard(t, args ?? {}, category)) };
       if (t.prepareApproval) {
         try {
           extraDetail = { ...extraDetail, ...(await t.prepareApproval(args ?? {}, ctx)) };
@@ -2154,112 +2325,83 @@ export class Gateway {
             result: msg,
           });
           this.onToolDone(ctx.agent.id, ctx.chatId, name, safeArgs ?? {}, msg, true);
-          return { text: `Error: ${msg}`, isError: true };
+          return { text: `Error: ${cardInstead(msg)}`, isError: true };
         }
       }
-      const ap = await this.askApproval(t, safeArgs, ctx, identity, extraDetail);
-      if (ap.state !== "approved") {
-        appendToolCall(this.db, {
+      if (!t.resource || !ctx.chatId) return finish(await this.askApproval(t, safeArgs, ctx, identity, extraDetail));
+      // The call goes through an app: the card may stay open longer than the agent waits.
+      const card: OpenCard = { agentId: ctx.agent.id, chatId: ctx.chatId, tool: t.name, args: args ?? {}, goalId: this.currentGoal(ctx) };
+      this.replaceCard(t, args ?? {}, ctx, card.goalId);
+      const answer = this.askApproval(t, safeArgs, ctx, identity, extraDetail, { open: card });
+      return this.waitOrGoOn(ctx, phrase, card, answer, finish);
+    }
+    return finish(null);
+  }
+
+  /**
+   * A person may answer a card after hours, and an agent has one turn at a time. So the agent waits a short
+   * time, or until someone writes to it. After that it goes on, the card stays, and the answer comes back to
+   * it as a note. The action itself still runs only on a yes, and only once.
+   */
+  private async waitOrGoOn(
+    ctx: CallContext,
+    phrase: string,
+    card: OpenCard,
+    answer: Promise<any>,
+    finish: (ap: any) => Promise<{ text: string; isError: boolean }>,
+  ): Promise<{ text: string; isError: boolean }> {
+    const hop = this.currentHop(ctx);
+    const goalId = this.currentGoal(ctx);
+    const enough = new Promise<"later">((r) => (card.goOn = () => r("later")));
+    const timer = setTimeout(() => card.goOn?.(), this.opts.approvalPatienceMs ?? APPROVAL_PATIENCE_MS);
+    timer.unref();
+    const first = await Promise.race([answer, enough]);
+    clearTimeout(timer);
+    if (first !== "later") return finish(first);
+    card.later = true;
+    this.onWaiting(ctx.agent.id, false, "");
+    void answer
+      .then(async (ap) => {
+        if (this.closed || ap.state === "cancelled") return;
+        const out = await finish(ap);
+        if (this.closed || !this.svc.agent(ctx.agent.id)) return;
+        const who = this.authorName("user", ap.decidedBy);
+        const note =
+          ap.state !== "approved"
+            ? out.text
+            : out.isError
+              ? `${who} said yes on your card, but it did not work: ${phrase}. ${out.text}`
+              : `${who} said yes on your card, and it is done now: ${phrase}. Do not do it again. Say in one short sentence that it is done, or go on with the task. What came back:\n${out.text.slice(0, 4000)}`;
+        this.svc.deliver({
           agentId: ctx.agent.id,
           chatId: ctx.chatId,
-          tool: name,
-          args: safeArgs,
-          asIdentity: identity,
-          approval: ap.state === "expired" ? "no answer, timed out" : `denied${ap.reason ? ": " + ap.reason : ""}`,
-          status: "denied",
+          fromType: ctx.requester.type as any,
+          fromId: ctx.requester.id,
+          hop,
+          goalId,
+          idem: `approval:${ap.id}`,
+          text: `[Note from CircleChat] ${note}`,
         });
-        return {
-          text:
-            ap.state === "expired"
-              ? `No one approved ${name} in time, so it was not done.`
-              : `A person said no to ${name}${ap.reason ? `: ${ap.reason}` : "."}`,
-          isError: true,
-        };
-      }
-      approvalNote = `${this.authorName("user", ap.decidedBy)} approved`;
-      if (ap.decision === "allow_always") {
-        const policyTool = t.policyTool ?? t.name;
-        if (t.resource) this.setPolicy(t.resource.type, t.resource.id, `${policyTool}@chat:${ctx.chatId}`, "allow");
-        else if (t.policyId || t.askWhenAskAutonomy || t.alwaysAsk)
-          this.setPolicy("core", t.policyId ?? "schedule", `${policyTool}@chat:${ctx.chatId}`, "allow");
-      }
-    }
-    const meta: ToolRunMeta = {};
-    this.onToolStart(ctx.agent.id, name, safeArgs ?? {});
-    try {
-      const text = await t.run(args ?? {}, ctx, meta);
-      const loggedArgs = meta.logArgs !== undefined ? meta.logArgs : safeArgs;
-      appendToolCall(this.db, {
-        agentId: ctx.agent.id,
-        chatId: ctx.chatId,
-        tool: name,
-        args: loggedArgs,
-        asIdentity: identity,
-        approval: approvalNote,
-        status: "ok",
-        result: text.slice(0, 500),
-        requestId: meta.requestId,
-      });
-      if (resolved.autoBypassed && ctx.chatId) {
-        this.svc.insertMessage({
-          chatId: ctx.chatId,
-          authorType: "system",
-          authorId: "",
-          kind: "auto_action",
-          body: `${ctx.agent.name} ran ${name} without asking`,
-          meta: {
-            agentId: ctx.agent.id,
-            agentName: ctx.agent.name,
-            tool: name,
-            args: loggedArgs,
-            identity,
-            resource: t.resource?.name ?? "",
-            status: "ok",
-            result: text.slice(0, 500),
-            ...(meta.requestId ? { requestId: meta.requestId } : {}),
-          },
-        });
-      }
-      this.onToolDone(ctx.agent.id, ctx.chatId, name, loggedArgs, text, false);
-      return { text, isError: false };
-    } catch (e) {
-      const msg = (e as Error).message;
-      const reqId = meta.requestId || (e instanceof ComposioError ? e.requestId : "");
-      const loggedArgs = meta.logArgs !== undefined ? meta.logArgs : safeArgs;
-      appendToolCall(this.db, {
-        agentId: ctx.agent.id,
-        chatId: ctx.chatId,
-        tool: name,
-        args: loggedArgs,
-        asIdentity: identity,
-        approval: approvalNote,
-        status: "error",
-        result: msg,
-        requestId: reqId,
-      });
-      if (resolved.autoBypassed && ctx.chatId) {
-        this.svc.insertMessage({
-          chatId: ctx.chatId,
-          authorType: "system",
-          authorId: "",
-          kind: "auto_action",
-          body: `${ctx.agent.name} ran ${name} without asking`,
-          meta: {
-            agentId: ctx.agent.id,
-            agentName: ctx.agent.name,
-            tool: name,
-            args: loggedArgs,
-            identity,
-            resource: t.resource?.name ?? "",
-            status: "error",
-            result: msg.slice(0, 500),
-            ...(reqId ? { requestId: reqId } : {}),
-          },
-        });
-      }
-      this.onToolDone(ctx.agent.id, ctx.chatId, name, loggedArgs, msg, true);
-      return { text: `Error: ${msg}`, isError: true };
-    }
+      })
+      .catch(() => {});
+    return {
+      text: `The card is in the chat and waits for a person. You did not ${phrase} yet. Do not try it again and do not say that it is done. Say in one short sentence that it waits for their OK, then end your turn. You get a note here as soon as they answer. If they want something different, call the tool again with the change.`,
+      isError: false,
+    };
+  }
+  /** The turn that asked was stopped or failed: nobody waits for these cards any more, so nothing may run from them. */
+  closeCards(agentId: string): void {
+    for (const [apId, w] of [...this.openCards]) if (w.agentId === agentId && !w.later) this.svc.decideApproval(apId, "cancelled", "", "system", `${this.authorName("agent", agentId)} was stopped`);
+  }
+  /** The same thing asked again, after the person wrote something: the new card takes the place of the old one. */
+  private replaceCard(t: ToolDef, args: any, ctx: CallContext, goalId: string): void {
+    for (const [apId, w] of [...this.openCards])
+      if (w.later && w.agentId === ctx.agent.id && w.chatId === ctx.chatId && w.tool === t.name && w.goalId !== goalId && sameThing(w.args, args))
+        this.svc.decideApproval(apId, "cancelled", "", "system", "There is a newer card");
+  }
+  private stillConnected(connId: string, ctx: CallContext): boolean {
+    const c = this.db.prepare("SELECT * FROM connections WHERE id = ? AND status = 'ok'").get(connId) as any;
+    return !!c && this.granted("connection", connId, ctx.agent.id, ctx.chatId);
   }
 
   private findNeedsReconnectTool(toolName: string, ctx: CallContext): { id: string; name: string } | undefined {
@@ -2320,19 +2462,61 @@ export class Gateway {
     });
   }
 
+  /** What the card says for a call to a connected app, and who may answer it. */
+  private async connectionCard(t: ToolDef, args: any, category: Category): Promise<Record<string, any>> {
+    const row = this.db.prepare("SELECT * FROM connections WHERE id = ?").get(t.resource!.id) as any;
+    let words: CardWords = cardWords(t, args);
+    try {
+      words = await this.loadMail(t, args, row, words);
+    } catch {
+      words.note = `The text could not be loaded. Look at it in ${t.app ?? t.resource!.name} before you say yes.`;
+    }
+    const account = row ? connectionAccount(row) : "";
+    return {
+      category,
+      words: { action: words.action, ...(words.fields?.length ? { fields: words.fields } : {}), ...(words.note ? { note: words.note } : {}), ...(account ? { account } : {}), app: t.app ?? t.resource!.name },
+      ...(words.emailPreview ? { emailPreview: { ...words.emailPreview, ...(words.emailPreview.from || !account ? {} : { from: account }) } } : {}),
+      // a personal account speaks for one person: only that person may say yes
+      ...(row?.identity === "user" && row.owner_user_id ? { onlyUser: row.owner_user_id } : {}),
+    };
+  }
+  /** A send of a draft, an answer and a forward name only an id: get the mail, so the card shows what goes out, and to whom. */
+  private async loadMail(t: ToolDef, args: any, row: any, words: CardWords): Promise<CardWords> {
+    const how = MAIL_LOOKUP[String(t.policyTool ?? t.name).toLowerCase()];
+    if (!how || row?.app !== "composio" || !this.composio) return words;
+    const cfg = json<any>(row.config, {});
+    const res = await this.composio.executeTool({
+      toolSlug: how.slug,
+      composioUserId: String(cfg.composioUserId ?? ""),
+      connectedAccountId: String(cfg.connectedAccountId ?? ""),
+      args: Object.fromEntries(how.args.filter((k) => args?.[k] !== undefined).map((k) => [k, args[k]])),
+    });
+    const mail = mailFromResult(res.data);
+    if (!mail) throw new Error("no mail");
+    const own = words.emailPreview ?? emailOf(args).email;
+    if (how.kind === "draft") {
+      if (!mail.to.length && !mail.cc && !mail.bcc) throw new Error("no recipient");
+      return { ...words, emailPreview: { ...(mail.fromAddr ? { from: mail.fromAddr } : {}), to: mail.to, ...(mail.cc ? { cc: mail.cc } : {}), ...(mail.bcc ? { bcc: mail.bcc } : {}), subject: mail.subject, body: mail.body, ...(mail.attachments?.length ? { attachments: mail.attachments } : {}) } };
+    }
+    const to = own.to.length ? own.to : how.kind === "forward" ? [] : [mail.fromAddr, ...(how.kind === "all" ? [...mail.to, ...(mail.cc ?? [])] : [])].filter(Boolean);
+    const subject = own.subject || `${how.kind === "forward" ? "Fwd" : "Re"}: ${mail.subject.replace(/^(?:re|fwd?):\s*/i, "")}`;
+    const body = how.kind === "forward" ? `${own.body ? own.body + "\n\n" : ""}Forwarded mail from ${mail.fromAddr}:\n${mail.body}` : own.body;
+    return { ...words, emailPreview: { ...own, to, subject, body } };
+  }
+
   askApproval(
-    t: Pick<ToolDef, "name" | "category" | "resource">,
+    t: Pick<ToolDef, "name" | "category" | "resource"> & Partial<ToolDef>,
     args: any,
     ctx: CallContext,
     identity: string,
     extraDetail: Record<string, any> = {},
-    card: { title?: string; options?: { id: string; label: string }[] } = {},
+    card: { title?: string; options?: { id: string; label: string }[]; open?: OpenCard } = {},
   ): Promise<any> {
     const ap = this.svc.createApproval({
       agentId: ctx.agent.id,
       chatId: ctx.chatId,
       source: "gateway",
-      title: card.title ?? `${ctx.agent.name} wants to use ${t.name}`,
+      title: card.title ?? `${ctx.agent.name} wants to ${phraseOf(t, args)}`,
       detail: { tool: t.name, args, identity, resource: t.resource?.name ?? "", category: t.category, requester: ctx.requester, ...extraDetail },
       options: card.options ?? [
         { id: "allow_once", label: "Approve once" },
@@ -2344,9 +2528,12 @@ export class Gateway {
     this.svc.insertMessage({ chatId: ctx.chatId, authorType: "system", authorId: "", kind: "approval", body: ap.title, meta: { approvalId: ap.id } });
     this.onWaiting(ctx.agent.id, true, t.name);
     if (this.closed) return Promise.resolve({ state: "cancelled" });
+    this.openCards.set(ap.id, card.open ?? { agentId: ctx.agent.id, chatId: ctx.chatId, tool: t.name, args, goalId: "" });
     return new Promise((resolve) => {
       this.waiters.set(ap.id, (v: any) => {
-        this.onWaiting(ctx.agent.id, false, t.name);
+        const later = this.openCards.get(ap.id)?.later;
+        this.openCards.delete(ap.id);
+        if (!later) this.onWaiting(ctx.agent.id, false, t.name);
         resolve(v);
       });
       const ms = Math.max(0, ap.expiresAt - Date.now());
@@ -2357,10 +2544,7 @@ export class Gateway {
           resolve({ state: "cancelled" });
           return;
         }
-        if (this.waiters.has(ap.id)) {
-          this.waiters.delete(ap.id);
-          resolve(this.svc.decideApproval(ap.id, "expired", "", "system"));
-        }
+        this.svc.decideApproval(ap.id, "expired", "", "system"); // tells the waiter above
       }, ms);
       timer.unref();
       this.waiterTimers.set(ap.id, timer);
@@ -2478,10 +2662,28 @@ export class Gateway {
 }
 
 // ---------------------------------------------------------------- connected apps
+const MAX_HTTP_RESULT = 30_000;
+const mailText = (m: NonNullable<ReturnType<typeof mailFromResult>>) =>
+  [`From: ${m.fromAddr}`, `To: ${m.to.join(", ")}`, m.cc && `Cc: ${m.cc.join(", ")}`, m.date && `Date: ${m.date}`, `Subject: ${m.subject}`, m.attachments?.length && `Attachments: ${m.attachments.join(", ")}`, "", m.body].filter((x) => x || x === "").join("\n");
+/** An agent can post a card for a new sign-in, so nobody has to look for it in Settings. */
+const cardInstead = (msg: string) => msg.replace(/Ask a builder or admin to reconnect .{1,80}? in Settings, Apps\./, "Nothing was done. Call app_connect for this app now: it puts a card for the new sign-in in this chat.");
+const connSuffix = (connId: string) => connId.replace(/^conn_/, "").replace(/[^A-Za-z0-9]/g, "").slice(0, 4).toLowerCase();
+/** "Pip did this without asking: send an email with Gmail" */
+export const autoNote = (agent: string, phrase: string) => `${agent} did this without asking: ${phrase}`;
+const MAIL_LOOKUP: Record<string, { slug: string; args: string[]; kind: "draft" | "reply" | "all" | "forward" }> = {
+  gmail_send_draft: { slug: "GMAIL_GET_DRAFT", args: ["draft_id", "user_id"], kind: "draft" },
+  gmail_reply_to_thread: { slug: "GMAIL_FETCH_MESSAGE_BY_THREAD_ID", args: ["thread_id", "user_id"], kind: "reply" },
+  gmail_forward_message: { slug: "GMAIL_FETCH_MESSAGE_BY_MESSAGE_ID", args: ["message_id", "user_id"], kind: "forward" },
+  outlook_send_draft: { slug: "OUTLOOK_GET_MESSAGE", args: ["message_id", "user_id"], kind: "draft" },
+  outlook_reply_email: { slug: "OUTLOOK_GET_MESSAGE", args: ["message_id", "user_id"], kind: "reply" },
+  outlook_reply_all: { slug: "OUTLOOK_GET_MESSAGE", args: ["message_id", "user_id"], kind: "all" },
+};
 function buildCatalogToolDef(c: any, cfg: any, td: CatalogToolDef, finalName: string, gw: Gateway): ToolDef {
   const resource = { type: "connection" as const, id: c.id, name: c.name, identity: c.identity };
   return {
     name: finalName,
+    label: td.name,
+    app: String(cfg.appName || c.name),
     policyTool: td.toolName,
     tags: td.tags,
     category: td.category,
@@ -2660,6 +2862,8 @@ function connectionTools(c: any, gw: Gateway): ToolDef[] {
     })();
     const form = cfg.bodyFormat === "form";
     const tool = (verb: string, cat: Category): ToolDef => ({
+      http: { method: verb, host, preset: String(cfg.preset ?? "") },
+      app: c.name,
       name: `${slug(c.name)}_${verb.toLowerCase()}`,
       category: cat,
       resource,
@@ -2681,7 +2885,7 @@ function connectionTools(c: any, gw: Gateway): ToolDef[] {
           redirect: "manual",
         });
         const text = await r.text();
-        return `${r.status} ${text.slice(0, 6000)}`;
+        return `${r.status} ${text.slice(0, MAX_HTTP_RESULT)}${text.length > MAX_HTTP_RESULT ? "\n[cut: the answer was longer. Ask for less, for example with a limit.]" : ""}`;
       },
     });
     return [tool("GET", "read"), tool("POST", "write"), tool("PUT", "write"), tool("PATCH", "write"), tool("DELETE", "danger")];
@@ -2699,6 +2903,8 @@ function connectionTools(c: any, gw: Gateway): ToolDef[] {
     })();
     return (p.actions ?? []).map((act) => ({
       name: act.tool,
+      label: act.label,
+      app: p.name,
       category: act.category,
       resource,
       description: act.description,
@@ -2733,7 +2939,13 @@ function connectionTools(c: any, gw: Gateway): ToolDef[] {
         });
         const text = await r.text();
         if (!r.ok) throw new Error(`${p.name} ${r.status}: ${text.slice(0, 400)}`);
-        return text ? text.slice(0, 6000) : `${r.status} ok`;
+        if (!text) return `${r.status} ok`;
+        // a mail comes as coded parts; the agent needs its words
+        if (/^(gmail_get_message|outlook_get_message)$/.test(act.tool)) {
+          const mail = mailFromResult(json<any>(text, null));
+          if (mail?.body) return formatCatalogResult(c.name, act.tool, mailText(mail));
+        }
+        return act.category === "read" ? formatCatalogResult(c.name, act.tool, text) : text.slice(0, 6000);
       },
     }));
   }

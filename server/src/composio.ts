@@ -3,7 +3,7 @@
 // Uses plain fetch (no SDK dependency). Supports self-hosted API keys (vault or CIRCLECHAT_COMPOSIO_KEY)
 // and managed hosted gateway mode (CIRCLECHAT_CATALOG_URL + CIRCLECHAT_CATALOG_TOKEN with Bearer auth).
 // Secrets never enter logs, responses, exports or sandboxes.
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { DB } from "./db.ts";
@@ -25,6 +25,8 @@ export const MAX_LOGO_BYTES = 200 * 1024;
 export const API_TIMEOUT_MS = 20_000;
 export const EXEC_TIMEOUT_MS = 60_000;
 export const CATALOG_STATE_TTL_MS = 10 * 60_000;
+/** Apps whose sign-in can ask for less than usual, and still do all we use. Google Calendar and Drive have no smaller set that works. */
+const LIMITED_SCOPES: Record<string, string> = { gmail: "https://mail.google.com/" };
 
 const SLUG_RE = /^[a-z0-9][a-z0-9_-]{0,80}$/i;
 const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "::1", "[::1]"]);
@@ -591,6 +593,8 @@ export class ComposioService {
   private refused = false;
   private outOfCredits = false;
   private events = false;
+  private limitedSlugs: string[] = [];
+  private limitedTriedAt = 0;
   private logoHost: string;
   private allowHttpLogo: boolean;
   private fetchImpl: typeof fetch;
@@ -787,6 +791,7 @@ export class ComposioService {
       if (typeof price === "number" && Number.isFinite(price) && price >= 0) {
         this.pricePerCallEur = price;
         this.events = body.events === true;
+        this.limitedSlugs = Array.isArray(body.limited_sign_in) ? body.limited_sign_in.map(String) : [];
         this.metaFetchedAt = now();
         this.unavailable = false;
         this.unavailableReason = "";
@@ -1700,6 +1705,46 @@ export class ComposioService {
 
   // ---------------------------------------------------------------- connect / disconnect
 
+  /**
+   * Google asks for as little as the app needs. The catalog's own Gmail sign-in asks for contacts, address,
+   * phone and birthday too. With your own key we use a second set-up of the same sign-in that asks for mail
+   * only. It is for new sign-ins; connections that exist keep theirs. With our hosted catalog the hosting
+   * service does this, and says so in /_meta.
+   */
+  limitedSignIn(slug: string): boolean {
+    if (!LIMITED_SCOPES[slug]) return false;
+    return this.managed ? this.limitedSlugs.includes(slug) : !!this.limitedConfigs()[slug];
+  }
+  private limitedConfigs(): Record<string, string> {
+    const saved = json<{ key?: string; ids?: Record<string, string> }>(getSetting(this.db, "composio_limited_configs") ?? "", {});
+    return saved.key === this.keyMark() ? (saved.ids ?? {}) : {};
+  }
+  private keyMark(): string {
+    return createHash("sha256").update(`limited:${this.getApiKey()}`).digest("hex").slice(0, 16);
+  }
+  /** Make or find that second set-up. Without it the usual sign-in is used, and the card says what it asks for. */
+  async prepareLimitedSignIn(slug: string): Promise<void> {
+    if (this.managed || !LIMITED_SCOPES[slug] || !this.isConfigured() || this.limitedSignIn(slug) || now() - this.limitedTriedAt < 10 * 60_000) return;
+    this.limitedTriedAt = now();
+    try {
+      const name = `CircleChat ${slug} limited`;
+      const list = await this.request<any>("GET", `/auth_configs?toolkit_slug=${encodeURIComponent(slug)}&limit=50`, { retry: false, timeoutMs: 10_000 });
+      const found = (Array.isArray(list.body?.items) ? list.body.items : []).find((x: any) => x?.name === name && !x.is_disabled && x.status !== "DISABLED");
+      let acId = String(found?.id ?? "");
+      if (!acId) {
+        const made = await this.request<any>("POST", "/auth_configs", {
+          body: { toolkit: { slug }, auth_config: { type: "use_composio_managed_auth", name, credentials: { scopes: LIMITED_SCOPES[slug] } } },
+          retry: false,
+          timeoutMs: 10_000,
+        });
+        acId = String(made.body?.auth_config?.id ?? made.body?.id ?? "");
+      }
+      if (acId) setSetting(this.db, "composio_limited_configs", JSON.stringify({ key: this.keyMark(), ids: { ...this.limitedConfigs(), [slug]: acId } }));
+    } catch {
+      // the usual sign-in still works
+    }
+  }
+
   async startConnectLink(opts: {
     slug: string;
     composioUserId: string;
@@ -1707,7 +1752,7 @@ export class ComposioService {
     alias?: string;
   }): Promise<{ redirectUrl: string; connectedAccountId: string; linkToken: string }> {
     const sess = await this.request<any>("POST", "/tool_router/session", {
-      body: { user_id: opts.composioUserId },
+      body: { user_id: opts.composioUserId, ...(!this.managed && this.limitedSignIn(opts.slug) ? { auth_configs: { [opts.slug]: this.limitedConfigs()[opts.slug] } } : {}) },
     });
     const sessionId = String(sess.body?.session_id ?? "");
     if (!sessionId) throw new ComposioError("Composio did not return a session ID.", { status: 502 });
@@ -1806,6 +1851,19 @@ export class ComposioService {
     }
   }
 
+  /** The address of a mail account, when the catalog did not say it: a person must see which account is used. */
+  async mailAddress(slug: string, composioUserId: string, connectedAccountId: string): Promise<string> {
+    const toolSlug = { gmail: "GMAIL_GET_PROFILE", outlook: "OUTLOOK_GET_PROFILE" }[slug];
+    if (!toolSlug) return "";
+    try {
+      const { data } = await this.executeTool({ toolSlug, composioUserId, connectedAccountId, args: {} });
+      const m = /"(?:emailAddress|mail|userPrincipalName)":"([^"\s]+@[^"\s]+)"/.exec(JSON.stringify(data));
+      return m ? m[1].slice(0, 80) : "";
+    } catch {
+      return "";
+    }
+  }
+
   // ---------------------------------------------------------------- tool execution
 
   async executeTool(opts: {
@@ -1858,14 +1916,13 @@ export class ComposioService {
 
 function extractAccountLabel(ca: any, fallbackAlias?: string): string {
   const candidates = [
-    ca?.alias,
-    fallbackAlias,
     ca?.data?.email,
     ca?.state?.val?.email,
     ca?.state?.val?.displayName,
     ca?.state?.val?.username,
     ca?.data?.username,
-    ca?.word_id,
+    ca?.alias,
+    fallbackAlias,
   ];
   for (const c of candidates) {
     if (typeof c === "string" && c.trim()) return cleanCopy(c).slice(0, 80);

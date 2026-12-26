@@ -497,6 +497,7 @@ export class AgentWorker {
   }
 
   async stop(reason: "stopped" | "sleeping" = "stopped", waitMs = 2_000): Promise<void> {
+    if (reason === "stopped" && !this.rt.isShuttingDown) this.rt.gateway.closeCards(this.agentId);
     this.stopping = true;
     clearTimeout(this.idleTimer);
     this.idleTimer = undefined;
@@ -573,6 +574,7 @@ export class AgentWorker {
       this.setState("starting", GETTING_READY);
       return;
     }
+    this.rt.gateway.closeCards(this.agentId);
     if (this.conn && this.activeSession) this.conn.cancel(this.activeSession);
   }
 
@@ -965,6 +967,7 @@ export class AgentWorker {
         this.setState("stopped", "The last answer took too long");
       }
       this.svc.setDeliveryState(d.id, "failed", msg);
+      this.rt.gateway.closeCards(this.agentId);
       if (d.fromType === "trigger") this.rt.gateway.triggers?.reveal(d.id);
       // Never retry a whole turn automatically: it may have had side effects.
       this.svc.insertMessage({
@@ -1452,6 +1455,7 @@ export class AgentRuntime {
   resume(): void {
     if (this.shuttingDown) return;
     this.db.prepare("UPDATE deliveries SET state = 'failed', error = 'server restarted mid-turn' WHERE state = 'injected'").run();
+    this.svc.closeOldApprovals();
     const rows = this.db.prepare("SELECT DISTINCT agent_id FROM deliveries WHERE state = 'queued'").all() as any[];
     for (const r of rows) {
       void this.worker(r.agent_id)
