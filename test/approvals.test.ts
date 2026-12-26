@@ -157,7 +157,7 @@ test("Work on its own end to end: auto-run chat note, audit log, always-ask & bl
     const msgs1 = (await owner.get(`/api/chats/${chat.id}/messages`)).json.messages;
     const autoNote = msgs1.find((m: any) => m.kind === "auto_action" && m.meta?.tool === "acme_post");
     assert.ok(autoNote, "chat has one-line auto_action note");
-    assert.equal(autoNote.body, "Pip ran acme_post without asking");
+    assert.equal(autoNote.body, "Pip did this without asking: add or send something in Acme");
 
     const logAfterRun = (await owner.get("/api/toollog")).json.calls;
     assert.ok(logAfterRun.some((x: any) => x.tool === "acme_post" && x.approval === "auto (works on its own)"));

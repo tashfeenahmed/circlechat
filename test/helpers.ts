@@ -25,6 +25,7 @@ export async function startApp(
   opts: {
     idleSleepMs?: number;
     approvalTtlMs?: number;
+    approvalPatienceMs?: number;
     turnTimeoutMs?: number;
     sessionOpenTimeoutMs?: number;
     engineLaunchOverride?: (engineId: string, ctx: EngineContext) => LaunchSpec | undefined;
@@ -74,6 +75,7 @@ export async function startApp(
     masterKey: newMasterKey(),
     idleSleepMs: opts.idleSleepMs ?? 0,
     approvalTtlMs: opts.approvalTtlMs ?? 60_000,
+    approvalPatienceMs: opts.approvalPatienceMs,
     turnTimeoutMs: opts.turnTimeoutMs ?? 30_000,
     sessionOpenTimeoutMs: opts.sessionOpenTimeoutMs,
     engineLaunchOverride: opts.engineLaunchOverride,

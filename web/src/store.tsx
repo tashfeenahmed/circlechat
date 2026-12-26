@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // App-wide state: who I am, agents, people, chats, pending approvals, the live
 // websocket, a tiny router and toasts.
-import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
 import { api, type Agent, type Approval, type BusEvent, type Chat, type User } from "./api.ts";
 import { DraftWriter, clampDraft, loadUserDrafts } from "./drafts.ts";
 import { EMPTY_HOSTING_NOTICES, parseHostingNotices, type HostingNoticeState } from "./hostingNotices.ts";
@@ -14,17 +14,18 @@ import { loadVoiceSettings, saveVoiceSettings, type VoiceSettings } from "./ui/v
 // from it (with a back bar), and the rail becomes a tab bar at the bottom.
 export const PHONE_QUERY = "(max-width: 760px)";
 export const isPhone = (): boolean => typeof matchMedia === "function" && matchMedia(PHONE_QUERY).matches;
-export function usePhone(): boolean {
-  const [phone, setPhone] = useState(isPhone);
-  useEffect(() => {
-    if (typeof matchMedia !== "function") return;
-    const mq = matchMedia(PHONE_QUERY);
-    const on = () => setPhone(mq.matches);
-    mq.addEventListener("change", on);
-    return () => mq.removeEventListener("change", on);
-  }, []);
-  return phone;
-}
+// One listener for the whole app. Every message in a chat asks this, and with a listener each, turning a
+// tablet in a long chat made so many separate updates that React stopped with an error.
+const phoneMedia = typeof matchMedia === "function" ? matchMedia(PHONE_QUERY) : null;
+const phoneListeners = new Set<() => void>();
+phoneMedia?.addEventListener("change", () => {
+  for (const fn of phoneListeners) fn();
+});
+const onPhoneChange = (fn: () => void) => {
+  phoneListeners.add(fn);
+  return () => void phoneListeners.delete(fn);
+};
+export const usePhone = (): boolean => useSyncExternalStore(onPhoneChange, isPhone);
 
 export function usePath(): [string, (to: string, replace?: boolean) => void] {
   const [path, setPath] = useState(location.pathname + location.search);

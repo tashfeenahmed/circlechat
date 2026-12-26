@@ -1193,8 +1193,17 @@ export class Services {
       .prepare("UPDATE approvals SET state = ?, decision = ?, decided_by = ?, reason = ? WHERE id = ? AND state = 'pending'")
       .run(state, decision, by, reason, aid);
     const ap = this.approval(aid);
-    if (res.changes) this.bus.emitEvent({ type: "approval", approval: ap });
+    if (res.changes) {
+      // the card in the chat says how it ended, also when nobody answered it
+      const card = this.db.prepare("SELECT id FROM messages WHERE kind = 'approval' AND json_extract(meta, '$.approvalId') = ?").get(aid) as any;
+      if (card) this.updateMessageMeta(card.id, { state, decidedBy: by, decision, reason });
+      this.bus.emitEvent({ type: "approval", approval: ap });
+    }
     return ap;
+  }
+  /** On boot: nobody waits for the answer to these cards any more, so a yes could do nothing. */
+  closeOldApprovals(): void {
+    for (const ap of this.approvals("pending")) this.decideApproval(ap.id, "cancelled", "", "system", "CircleChat was restarted");
   }
 
   // ---------------------------------------------------------------- memory

@@ -46,6 +46,7 @@ export function setupRoutes(api: Hono<any>, app: App, h: SetupRouteHelpers): voi
     run(async () => {
       const { card } = load(c);
       await setup.catalogChecked();
+      await setup.prepareSignIn(setup.appOf(card.id));
       return c.json({ step: setup.connectStep(card.id) });
     }),
   );

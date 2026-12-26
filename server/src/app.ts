@@ -41,6 +41,8 @@ export interface AppConfig {
   /** Test seam only: override engine launch command to simulate failing or wedged engines. */
   engineLaunchOverride?: (engineId: string, ctx: EngineContext) => LaunchSpec | undefined;
   approvalTtlMs?: number;
+  /** how long an agent waits on an approval card before it goes on with other things */
+  approvalPatienceMs?: number;
   /** honour X-Forwarded-Proto/Host from a TLS reverse proxy (CIRCLECHAT_TRUST_PROXY=1) */
   trustProxy?: boolean;
   /** start the most recently used agents at boot so the first reply is quick */
@@ -152,6 +154,7 @@ export class App {
     this.skills = new SkillStore(this.db, this.svc, this.bus);
     this.gateway = new Gateway(this.db, this.svc, this.vault, {
       approvalTimeoutMs: cfg.approvalTtlMs,
+      approvalPatienceMs: cfg.approvalPatienceMs,
       dataDir: cfg.dataDir,
       maxUploadBytes: maxUploadBytes(cfg.maxUploadMb),
     });

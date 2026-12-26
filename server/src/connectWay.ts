@@ -24,6 +24,8 @@ export interface ConnectWay {
   slug?: string;
   /** the app also has a token form, as the other way next to a one-tap sign-in */
   tokenToo?: boolean;
+  /** what the sign-in page will show or ask for that would surprise a person */
+  note?: string;
   /** for "needs_admin": what must happen first, in plain words */
   text?: string;
   /** for "needs_admin": the sign-in provider an admin can set up in Settings */
@@ -62,8 +64,32 @@ export function catalogClosedText(composio?: ComposioService): string {
   return composio?.refusal() || "The list of apps can't be reached right now. Try again in a few minutes.";
 }
 
+const GOOGLE_SLUGS = new Set(["gmail", "googlecalendar", "googledrive", "googlesheets", "googledocs"]);
+/** The sign-in belongs to Composio, so its page shows that name, and for Gmail asks for more than mail. */
+function signInNote(composio: ComposioService, slug: string, name: string): string {
+  const row = composio.getCachedApp(slug);
+  if (!row || row.noAuth || !hasOneTap(row)) return "";
+  const shows = GOOGLE_SLUGS.has(slug) ? "Google will show the name Composio." : `${name} may show the name Composio.`;
+  const more = slug === "gmail" && !composio.limitedSignIn(slug) ? " Google will also ask for your contacts and your profile, such as address, phone and birthday. Mail does not need them." : "";
+  return `${shows} That is the service we use to connect apps.${more}`;
+}
+/** What an agent can do with a catalog app after the sign-in, where the app's own words say less than the sign-in allows. */
+const CATALOG_ABILITIES: Record<string, string[]> = {
+  gmail: ["Can read mail", "Can create drafts", "Can send mail", "Can delete mail"],
+  googlecalendar: ["Can see your calendars", "Can add, change and delete events"],
+  googledrive: ["Can see, change, share and delete all your files"],
+};
+export function abilitiesOf(way: ConnectWay): string[] {
+  return way.way === "catalog" ? (CATALOG_ABILITIES[way.slug ?? ""] ?? []) : [];
+}
+
 /** The best way to connect this app here. The only place with this rule. */
 export function connectWay(deps: ConnectWayDeps, app: AppRef): ConnectWay {
+  const w = findWay(deps, app);
+  const note = w.way === "catalog" ? signInNote(deps.composio!, w.slug!, app.name) : "";
+  return note ? { ...w, note } : w;
+}
+function findWay(deps: ConnectWayDeps, app: AppRef): ConnectWay {
   const { db, composio } = deps;
   const catalogOn = !!composio?.isConfigured() && !composio.isUnavailable();
   if (app.source === "catalog") {

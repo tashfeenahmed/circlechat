@@ -247,7 +247,12 @@ export function createHttpServer(app: App, opts?: { webDistDir?: string }): Http
         return;
       }
       res
-        .writeHead(200, { "content-type": f.type, "cache-control": url.includes("/assets/") ? "public, max-age=31536000, immutable" : "no-cache" })
+        .writeHead(200, {
+          "content-type": f.type,
+          "cache-control": url.includes("/assets/") ? "public, max-age=31536000, immutable" : "no-cache",
+          // a page shown in the chat (GET /api/files/:id/view) can't take its frame to another site
+          ...(f.type.startsWith("text/html") ? { "content-security-policy": "frame-src 'self'" } : {}),
+        })
         .end(headScript && f.type.startsWith("text/html") ? withHeadScript(f.body) : f.body);
     } catch (e) {
       if (!res.headersSent) res.writeHead(500, { "content-type": "application/json" });

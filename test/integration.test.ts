@@ -167,7 +167,7 @@ test("connected app: grants, allow, ask (approve + deny + always), block, creden
     m = await say(chat.id, '!tool github_create_issue {"repo":"lumen/site","title":"Spam"}');
     const ap2 = await waitFor(async () => (await c.get("/api/approvals?state=pending")).json.approvals[0], "second approval");
     await c.post(`/api/approvals/${ap2.id}/decide`, { decision: "deny", reason: "not now" });
-    assert.match((await agentReply(c, chat.id, pip.id, m.ts)).body, /said no .*not now/);
+    assert.match((await agentReply(c, chat.id, pip.id, m.ts)).body, /said no, so you did not open an issue in .*not now/);
     // ask -> always in this chat -> next one runs without asking
     m = await say(chat.id, '!tool github_create_issue {"repo":"lumen/site","title":"A"}');
     const ap3 = await waitFor(async () => (await c.get("/api/approvals?state=pending")).json.approvals[0], "third approval");

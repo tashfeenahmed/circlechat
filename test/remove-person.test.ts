@@ -114,6 +114,9 @@ test("after a person is removed, every way in is closed at once, and what they m
     await sam.c.post(`/api/chats/${own.id}/messages`, { body: '!tool my_mail_post {"path":"/send","body":{}}' });
     const waiting = await waitFor(async () => (await owner.get("/api/approvals?state=pending")).json.approvals[0], "the approval");
     const mailed = api.calls.length;
+    // a new message lets the agent go on; the card stays open, and the long job keeps the next one in line
+    await sam.c.post(`/api/chats/${own.id}/messages`, { body: "!slow 8000" });
+    await waitFor(() => h.app.runtime.worker(pip.id).current?.text === "!slow 8000", "the long job");
     await sam.c.post(`/api/chats/${own.id}/messages`, { body: "!say second" });
     await bea.c.post(`/api/chats/${team.id}/messages`, { body: "@pip\n!say for Bea" });
 

@@ -21,6 +21,7 @@ import {
   type LibrarySortDir,
 } from "../api.ts";
 import { useBus, usePhone, useStore } from "../store.tsx";
+import { PagePreview, isPageFile } from "../ui/PagePreview.tsx";
 import { Lightbox, type LightboxImage } from "../ui/Lightbox.tsx";
 import { AgentAv, Blob, Empty, Icon, PersonAv, formatBytes, hhmm, shortWhen } from "../ui/ui.tsx";
 import { ChatAvatar, chatTitle } from "./Chats.tsx";
@@ -323,6 +324,9 @@ function FilePreviewPane({
   }, [file.id, canTextPreview]);
 
   const isImg = file.kind === "image" || file.fileType === "image";
+  const isPage = isPageFile(file);
+  const [pageOpen, setPageOpen] = useState(false);
+  const closePage = useCallback(() => setPageOpen(false), []);
 
   const body = (
     <aside className={"files-detail" + (phone ? " sheet" : "")} aria-label="File details">
@@ -362,8 +366,15 @@ function FilePreviewPane({
           )}
         </div>
 
+        {isPage && (
+          <button type="button" className="btn primary sm" onClick={() => setPageOpen(true)}>
+            <Icon n="globe" size="sm" />
+            <span>Open page</span>
+          </button>
+        )}
+        {pageOpen && <PagePreview file={file} onClose={closePage} />}
         <div className="files-detail-actions">
-          <button type="button" className="btn primary sm grow" onClick={() => onOpenChat(file)}>
+          <button type="button" className={`btn ${isPage ? "soft" : "primary"} sm grow`} onClick={() => onOpenChat(file)}>
             <Icon n="chat" size="sm" />
             <span>Open in chat</span>
           </button>

@@ -10,7 +10,9 @@ All notable changes to CircleChat are listed here. The format follows [Keep a Ch
 
 ### Security
 
-- **Email from a connected Gmail or Outlook asks first, also in "Work on its own":** the always-ask rule for email only knew the workspace mailbox.
+- **Agents ask before anything goes to people outside, also in "Work on its own":** mail from a connected Gmail or Outlook, texts, calendar invites with guests, sharing and automatic replies. Before, the always-ask rule for email only knew the workspace mailbox. Posts in Slack, Teams and Discord follow the normal rules.
+- **Slack:** a request that only looks like reading can no longer post a message without a question.
+- **Personal accounts:** only the person whose account it is can approve what an agent sends from it.
 - **Built-in web search without Bing:** Bing answers servers in a data centre with junk, adult sites among it, and those results stood between the good ones.
 - **Private chats stay private while an agent works:** an agent's status no longer shows what it works on to people outside that chat. Before, everybody in the workspace could see the first line of a message to an agent while the agent worked on it, and then the step it was on, such as a web search (since 2.0). Now they only see that the agent is busy. This holds for owners and admins too.
 - **Activity log:** builders no longer see an agent's steps from chats they are not in, and neither do admins.
@@ -19,6 +21,15 @@ All notable changes to CircleChat are listed here. The format follows [Keep a Ch
 
 ### Fixed
 
+- **Web pages open in the chat:** a page that an agent makes (an `.html` file) opens with one click, in the chat and in **Files**, also on a phone. Before, it could only be downloaded. The page runs on its own: it can't see the workspace or your sign-in, and nothing goes to or comes from the internet.
+- **Stop:** the **Now** strip has a **Stop** button next to what the agent does. Before, it was only on the agent's Watch screen. The chat then says that the agent was stopped. In a one to one chat, a message that only says "stop" stops the work at once. Before, it waited until the work was done.
+- **OpenClaw agents answer in the chat:** some answers and files went into OpenClaw's own messenger and never reached the chat. That tool is off now, and new OpenClaw agents no longer get OpenClaw's starter files. No new image is needed.
+- **Python and other usual tools for every engine:** the images now hold Python with pip and pytest, zip, unzip and jq. Before, OpenClaw, Claude Code, opencode, Codex, Gemini and goose agents had no Python at all. What an agent installs is kept. Select **Update** next to an engine in **Settings, Engines** to get them.
+- **The answer comes first:** reports about the work, such as "The page loads. Next I'll try the form", are folded under the answer as **How it got there**. An answer that the agent gave twice in one turn comes once.
+- **An OpenClaw answer that breaks off goes on by itself:** sometimes a model sends a tool call that OpenClaw can't read. OpenClaw then stopped and the chat stayed silent. Now the agent goes on once from where it was, and if that fails too, the chat says so.
+- **Turning a tablet** in a chat with many messages no longer causes an error in the page.
+- **Agents can see the task list:** "what is on my list?" now gives the tasks of the chat. Before, an agent could add and change tasks but not list them.
+- **Code in chat has a Copy button.**
 - **Hosting page:** "Updating" and "Last backup" change by themselves when the work is done. Before, they stayed until you loaded the page again.
 - **Every agent in a group can open the files there:** ask one agent about a file you gave to another one, or let an agent check what another agent made. Before, it asked you to send the file again. Agents also give files along when they hand work to each other, and they know the agents who are not in the chat.
 - **Excel files from agents show their numbers on a phone:** formulas are now sent together with their results. Before, previews on phones and in mail showed 0 until Excel opened the file.
@@ -37,6 +48,9 @@ All notable changes to CircleChat are listed here. The format follows [Keep a Ch
 - **After a server restart,** the agent that has a message waiting starts first, and the others follow one after another.
 - **Answers without working notes:** short remarks such as "I'll try the browser instead" stay in the activity log. When CircleChat is not sure, the text stays in the answer.
 - **Plain words for people:** the live status says "Working on files" instead of a command. Agents answer in the language of the last message, say "you", and don't show ids or folders of their own computer.
+- **Common tools are in the Hermes image:** charts, PDF reading, Word, Excel and PowerPoint files, zip and Python tests work at once. Before, each agent installed them while you waited, about 550 MB in every agent's folder. The image gets about 460 MB larger: select **Update** next to Hermes in **Settings, Engines**.
+- **The question before a mail shows the whole mail:** from, to, cc, bcc, subject and full text, also for a saved draft. An agent no longer hangs while a card waits: it goes on, and a later yes sends once.
+- **Connecting apps:** the card says that Google shows the name Composio, and what the sign-in allows. With your own Composio key, a new Gmail sign-in asks for mail only.
 - **Servers prepared ahead:** `node server/src/prepare-images.ts` installs the agent browser and the web search before the first person comes. Before, the first page an agent opened could take over a minute.
 - **App list:** when the app catalog refuses a workspace, for example because it needs a paid plan, the app says so and no longer asks to try again in a few minutes.
 

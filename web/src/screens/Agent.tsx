@@ -1154,8 +1154,8 @@ export function WatchScreen({ id }: { id: string }) {
                 </button>
               ))}
             <button className="btn sm" onClick={() => action("cancel")} disabled={vis(s) !== "working" && vis(s) !== "waiting"}>
-              <Icon n="x" size="sm" />
-              Cancel turn
+              <Icon n="stop" size="sm" />
+              Stop
             </button>
             {isBuilder && (
               <button className="btn sm" onClick={() => action("restart")}>

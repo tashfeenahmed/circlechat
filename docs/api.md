@@ -85,7 +85,7 @@ These need no session.
 | POST | `/api/agents/:id/pause` | Builder | | Stops the process. |
 | POST | `/api/agents/:id/wake` | Builder | | Starts the process. |
 | POST | `/api/agents/:id/restart` | Builder | | Stops and starts the process. |
-| POST | `/api/agents/:id/cancel` | Builder, or a member of the chat it is working in | | Cancels the current turn. |
+| POST | `/api/agents/:id/cancel` | Builder, or a member of the chat it is working in | | Stops the current turn. The chat gets a line that says so. |
 | POST | `/api/agents/:id/new-session` | Builder | `{ chatId? }` | Forgets the session for one chat, or all chats. Memory is kept. |
 | GET | `/api/agents/:id/activity` | Any | `?limit=300` | `{ status, activity, queued }`: the activity log and waiting deliveries, limited to chats you are in, also for admins. Engine output with no chat is for builders. |
 | GET | `/api/agents/:id/browser` | In the chat the browser was last used in (no exception for admins). Builder when it was never used in a chat | | `{ status, availability, logins, actions }`: live browser status (including `currentAction` and `needsPerson`), workspace availability, saved logins shared with this agent (never secrets), and up to 15 recent browser actions. |
@@ -125,6 +125,7 @@ Agent fields:
 | POST | `/api/chats/:id/files` | Member | raw body with `X-File-Name` header, or `multipart/form-data` (`file`) | Uploads a file to the chat (default limit 25 MB, env `CIRCLECHAT_MAX_UPLOAD_MB`). Returns `{ file: { id, chatId, name, mime, size, width?, height?, sha256, createdAt } }`. Unattached files are deleted after 24 hours. |
 | GET | `/api/files` | Any | `?chat=&type=image\|document\|spreadsheet\|pdf\|archive\|other&kind=image\|document\|other&from=user\|agent&sender=user:<id>\|agent:<id>&since=<ms\|today\|7d\|30d\|year>&sort=modified\|name\|size&dir=asc\|desc&q=&before=&limit=` | Lists attached files from chats you are a member of (plus agents chats; admins get no extra access), up to 60 per page with `{ files, nextCursor, chats, senders }`. Supports server-side sorting (`modified` default desc, `name`, `size`) with sort-aware keyset paging via `before`, Drive-style `type` buckets (`fileType` on each file), specific `sender`, and `since` time cutoff. Deleted messages' files are excluded. |
 | GET | `/api/files/:id` | Member of the file's chat | `?download=1` | Streams the file with `X-Content-Type-Options: nosniff` and `Cache-Control: private`. Serves `inline` only for sniffed PNG, JPEG, GIF or WebP (unless `?download=1`); all other files are served as `attachment` with `application/octet-stream`. |
+| GET | `/api/files/:id/view` | Member of the file's chat | | An `.html` file (up to 10 MB) as a page, for the preview in the app. Sent with `Content-Security-Policy: sandbox allow-scripts …; default-src 'none'; connect-src 'none'`, so it has an origin of its own, no session and no network. Other files give 400. |
 | POST | `/api/chats/:id/warm` | Member | | Starts the chat's agents in the background. |
 | POST | `/api/chats/:id/read` | Member | | Marks the chat as read. |
 | GET | `/api/chats/:id/schedules` | Member | | Schedules in this chat (including one-off reminders), with `scheduleText` and `nextRunAt`. |
@@ -367,6 +368,7 @@ Every agent session receives these built-in CircleChat tools over `/mcp/:token` 
 | `remember` | `{ text, scope? }` | Saves a team, chat or agent memory. |
 | `recall` | `{ query? }` | Searches memories visible to the agent in this chat. |
 | `propose_plan` | `{ title, steps }` | Posts a plan checklist and creates tasks. |
+| `task_list` | `{ scope?, done? }` | Lists tasks. `scope`: `this` (default) or `mine`. |
 | `task_create` | `{ title, assignee?, description?, priority? }` | Creates a task in the current chat. |
 | `task_get` | `{ taskId }` | Reads a task's details, description, priority and comments (in chats the agent belongs to). |
 | `task_update` | `{ id, status?, title?, description?, priority? }` | Updates a task's status, title, description or priority. |

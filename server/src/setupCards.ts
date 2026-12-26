@@ -14,7 +14,7 @@ import { MENTION_ALL } from "./services.ts";
 import type { CallContext, Gateway, ToolDef } from "./gateway.ts";
 import type { ComposioService } from "./composio.ts";
 import { preset } from "./apps.ts";
-import { builtinApp, catalogClosedText, catalogReady, connectWay, connectionAccount, connectionIsApp, findApps, type AppRef, type ConnectWay } from "./connectWay.ts";
+import { abilitiesOf, builtinApp, catalogClosedText, catalogReady, connectWay, connectionAccount, connectionIsApp, findApps, type AppRef, type ConnectWay } from "./connectWay.ts";
 
 export const CARD_TTL_MS = 7 * 24 * 3600_000;
 /** One agent, one chat: this many open cards, and this many new cards in an hour. */
@@ -228,8 +228,13 @@ export class SetupCards {
 
   // ---------------------------------------------------------------- apps
   /** Look again whether the app list is open, when it was closed the last time. */
-  catalogChecked(): Promise<void> {
-    return catalogReady(this.composio, 5_000);
+  async catalogChecked(): Promise<void> {
+    await catalogReady(this.composio, 5_000);
+  }
+  /** Set up the sign-in that asks for less, before the card says what it asks for. */
+  async prepareSignIn(app: AppRef | undefined): Promise<void> {
+    const w = app && this.wayFor(app);
+    if (w?.way === "catalog" && w.slug) await this.composio?.prepareLimitedSignIn(w.slug);
   }
   wayFor(app: AppRef): ConnectWay {
     return connectWay({ db: this.db, composio: this.composio }, app);
@@ -256,6 +261,8 @@ export class SetupCards {
     return list[0] ? { state: "off", conn: list[0] } : { state: "none" };
   }
   private abilities(app: AppRef): string[] {
+    const wide = abilitiesOf(this.wayFor(app));
+    if (wide.length) return wide;
     if (app.id === "github" && app.source === "builtin") return GITHUB_ABILITIES;
     const p = app.source === "builtin" ? preset(app.id) : undefined;
     if (p?.scopeLabels) return Object.values(p.scopeLabels);
@@ -280,9 +287,11 @@ export class SetupCards {
       return `Several apps fit "${query}". Ask the person which one they use, then call app_connect with its id:\n${found.map((f) => `- ${f.id}: ${f.name} (${says[this.appState(f, ctx).state]})`).join("\n")}`;
     }
     const app = found[0];
-    const { state, conn } = this.appState(app, ctx);
+    const has = this.appState(app, ctx);
+    const more = a.another_account === true && (has.state === "here" || has.state === "elsewhere");
+    const { state, conn } = more ? { state: "none" as const, conn: undefined } : has;
     if (state === "here")
-      return `${app.name} is already connected${conn && connectionAccount(conn) ? ` as ${connectionAccount(conn)}` : ""} and you can use it in this chat. If its tools are not in your list, use app_tool_search and app_tool_run.`;
+      return `${app.name} is already connected${conn && connectionAccount(conn) ? ` as ${connectionAccount(conn)}` : ""} and you can use it in this chat. If its tools are not in your list, use app_tool_search and app_tool_run. Only when the person wants to add a second account: call app_connect again with another_account: true.`;
     if (state === "off") return `${app.name} is connected, but an admin turned it off. Ask an admin to turn it on again in Settings, Apps.`;
     const key = `app:${app.id}`;
     const open = this.openFor(ctx.chatId, key);
@@ -295,8 +304,8 @@ export class SetupCards {
     const m = this.openCard(ctx, {
       kind: "connect",
       key,
-      body: mode === "allow" ? `Let ${ctx.agent.name} use ${app.name} here` : `Connect ${app.name}`,
-      target: { kind: "app", app: app.id, name: app.name, source: app.source, mode, ...(conn && mode !== "connect" ? { connectionId: conn.id } : {}) },
+      body: mode === "allow" ? `Let ${ctx.agent.name} use ${app.name} here` : more ? `Connect another ${app.name} account` : `Connect ${app.name}`,
+      target: { kind: "app", app: app.id, name: app.name, source: app.source, mode, ...(more ? { another: true } : {}), ...(conn && mode !== "connect" ? { connectionId: conn.id } : {}) },
       reason: a.reason,
       meta: { abilities: this.abilities(app), account: conn && mode === "allow" ? connectionAccount(conn) : "" },
     });
@@ -361,7 +370,7 @@ export class SetupCards {
     const way = this.wayFor(app);
     const old = target.mode === "reconnect" ? (this.db.prepare("SELECT * FROM connections WHERE id = ?").get(String(target.connectionId ?? "")) as unknown as Conn | undefined) : undefined;
     // sign in again on the same connection when it is of the same sort; else make a new one
-    if (old?.app === "composio") return { way: "catalog", slug: String(json<any>(old.config, {}).slug), app, reconnectId: old.id };
+    if (old?.app === "composio") return { way: "catalog", slug: String(json<any>(old.config, {}).slug), ...(way.note ? { note: way.note } : {}), app, reconnectId: old.id };
     return { ...way, app, reconnectId: old?.app === "oauth" && way.way === "builtin_oauth" ? old.id : "" };
   }
   /** A connection was removed: the cards that point to it say so, and open cards go back to Connect. */
@@ -513,7 +522,7 @@ export class SetupCards {
         category: "core",
         description:
           "Ask a person to connect an app you need (Gmail, a calendar, Slack, Notion and about 2,000 more). Posts a card with a Connect button in this chat. Use it as soon as a task needs an app you can't use here. Never tell people to open Settings, and never ask for passwords or keys in the chat.",
-        inputSchema: S({ app: str('name of the app, for example "Gmail" or "calendar"'), reason: str("one short sentence for the person: what you will do with it") }, ["app"]),
+        inputSchema: S({ app: str('name of the app, for example "Gmail" or "calendar"'), reason: str('one short sentence to the person who reads the card, that starts with "So I can". Say "you" and "your", for example "So I can read your mail and draft replies". Never write a name, he, she, his or her'), another_account: { type: "boolean", description: "true only when the person wants to add a second account of an app that is connected already" } }, ["app"]),
         run: (a, ctx) => this.appConnect(a, ctx),
       },
       {

@@ -33,10 +33,14 @@ import {
   saveAgentAvatar,
   saveStreamToFile,
   sniffFile,
+  isHtmlName,
+  HTML_VIEW_CSP,
+  MAX_HTML_VIEW_BYTES,
   type FileSortField,
   type FileTypeBucket,
   type SortDir,
 } from "./files.ts";
+import { isStopWord } from "./agents/answer.ts";
 import { APP_CATALOG, preset, presetConfig, checkPreset, isOAuthAppPreset, describeGrantedScopes } from "./apps.ts";
 import { AGENT_TEMPLATES, templateById } from "./templates.ts";
 import { requestIsHttps, requestOrigin, exportWorkspace, eraseWorkspace, hosting, useSsoToken, hostingFetch } from "./hosting.ts";
@@ -1312,7 +1316,7 @@ export function buildApi(app: App): Hono<Env> {
     }
     const cachedApp = app.composio.getCachedApp(row.slug);
     const appName = cachedApp?.name ?? row.slug;
-    const accountLabel = ca.accountLabel || row.alias || "Connected account";
+    const accountLabel = (ca.accountLabel.includes("@") ? "" : await app.composio.mailAddress(row.slug, row.composio_user_id, ca.id)) || ca.accountLabel || row.alias || "Connected account";
     const ts = now();
 
     if (!isActiveUser(db, row.user_id)) return failTo("unauthorized"); // removed while the sign-in went on
@@ -2624,6 +2628,26 @@ export function buildApi(app: App): Hono<Env> {
       }),
     );
   });
+  api.get("/api/files/:id/view", (c) => {
+    const u = c.get("user");
+    const f = svc.file(c.req.param("id"));
+    if (!f) throw new HttpError(404, "no such file");
+    canSee(u, f.chatId);
+    if (!isHtmlName(f.name) || f.size > MAX_HTML_VIEW_BYTES) throw bad("this file can't be shown as a page");
+    const diskPath = fileDiskPath(app.cfg.dataDir, f.id);
+    if (!existsSync(diskPath)) throw new HttpError(404, "file missing");
+    return new Response(Readable.toWeb(createReadStream(diskPath)) as unknown as ReadableStream, {
+      status: 200,
+      headers: {
+        "content-type": "text/html; charset=utf-8",
+        "content-length": String(statSync(diskPath).size),
+        "content-security-policy": HTML_VIEW_CSP,
+        "x-content-type-options": "nosniff",
+        "referrer-policy": "no-referrer",
+        "cache-control": "private, max-age=3600",
+      },
+    });
+  });
   api.get("/api/files/:id", (c) => {
     const u = c.get("user");
     const f = svc.file(c.req.param("id"));
@@ -2679,6 +2703,7 @@ export function buildApi(app: App): Hono<Env> {
     if (attachedFiles.length) meta.files = attachedFiles.map(toMessageFileMeta);
     const skill = app.skills.slashMeta(body); // "/refund-replies …"
     if (skill) meta.skill = skill;
+    if (isStopWord(body) && chat.kind === "dm") app.runtime.stopWorkIn(chat.id);
     const m = svc.post({
       chatId: chat.id,
       authorType: "user",
@@ -2766,6 +2791,9 @@ export function buildApi(app: App): Hono<Env> {
       throw new HttpError(403, "You can't answer this one");
     const b = await c.req.json();
     const decision = String(b.decision);
+    // a personal account speaks for its owner: others can stop it, only the owner can say yes
+    if (ap.detail?.onlyUser && ap.detail.onlyUser !== u.id && decision !== "deny")
+      throw new HttpError(403, `This uses ${app.gateway.authorName("user", ap.detail.onlyUser)}'s own account. Only they can approve it.`);
     if (!["allow_once", "allow_always", "deny"].includes(decision)) throw bad("decision must be allow_once, allow_always or deny");
     if (ap.source === "gateway" && ap.detail?.skill && decision !== "deny") {
       // a skill changes how every agent works: only a builder may save it, one by one
@@ -2784,9 +2812,6 @@ export function buildApi(app: App): Hono<Env> {
       }
     }
     const out = svc.decideApproval(ap.id, decision === "deny" ? "denied" : "approved", decision, u.id, String(b.reason ?? "").slice(0, 500));
-    // reflect the answer on the approval card in chat
-    const card = db.prepare("SELECT id FROM messages WHERE kind = 'approval' AND json_extract(meta, '$.approvalId') = ?").get(ap.id) as any;
-    if (card) svc.updateMessageMeta(card.id, { state: out.state, decidedBy: u.id, decision });
     return c.json({ approval: out });
   });
 
@@ -3257,6 +3282,7 @@ export function buildApi(app: App): Hono<Env> {
       if (!existingReconnect || json<any>(existingReconnect.config, {}).slug !== rawSlug) {
         throw new HttpError(404, "Connection not found");
       }
+      if (existingReconnect.identity === "user" && existingReconnect.owner_user_id !== u.id) throw new HttpError(403, "Only the owner of this account can sign in again.");
     }
 
     const identity: "agent" | "user" = existingReconnect
@@ -3349,6 +3375,7 @@ export function buildApi(app: App): Hono<Env> {
       });
       const callbackUrl = `${oauthOrigin(c)}/api/catalog/callback?state=${encodeURIComponent(state)}`;
       try {
+        await app.composio.prepareLimitedSignIn(rawSlug);
         const link = await app.composio.startConnectLink({
           slug: rawSlug,
           composioUserId,
@@ -3495,6 +3522,7 @@ export function buildApi(app: App): Hono<Env> {
     if (reconnectId) {
       const existing = db.prepare("SELECT * FROM connections WHERE id = ? AND app = 'oauth'").get(reconnectId) as any;
       if (!existing || json<any>(existing.config, {}).preset !== p.id) throw new HttpError(404, "connection not found");
+      if (existing.identity === "user" && existing.owner_user_id !== u.id) throw new HttpError(403, "Only the owner of this account can sign in again.");
     }
     const identity = b.identity === "user" ? "user" : "agent";
     const card = cardForConnect(u, b.card, (s) => s.app.id === p.id && s.way === "builtin_oauth" && (!reconnectId || s.reconnectId === reconnectId));

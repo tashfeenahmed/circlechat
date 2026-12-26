@@ -80,7 +80,14 @@ test("Connect Gmail: one click, the sign-in, back in the same chat, and the agen
   await waitFor(async () => /Not now/.test(await cardText()), "buttons");
   const t = await cardText();
   assert.match(t, /I will read today's mail/);
-  assert.match(t, /Pip will be able to read mail, create drafts and send mail\./);
+  assert.match(t, /Pip will be able to read mail, create drafts, send mail and delete mail\./);
+  await waitFor(async () => /Google will show the name Composio\. That is the service we use to connect apps\./.test(await cardText()), "what Google will show");
+  const gap = await page.evaluate(() => {
+    const c = document.querySelector(".setup-card")!.getBoundingClientRect();
+    const next = document.querySelector(".setup-card")!.closest(".m")!.nextElementSibling!.querySelector(".bub")!.getBoundingClientRect();
+    return next.top - c.bottom;
+  });
+  assert.ok(gap >= 8, `the card has room below it, not ${gap}px`);
   assert.ok(await page.$('.setup-card img[src="/apps/gmail.svg"]'), "the real logo");
   await shot("connect");
 
@@ -257,8 +264,12 @@ test("Settings, Apps: one tap for Gmail, sign-in or token for Linear and GitHub,
   await (await (await tile("twilio"))!.$("button"))!.click();
   await waitText(/Connect Twilio[\s\S]*Get a token/, "token form");
   await page.keyboard.press("Escape");
-  // one tap
+  // one tap, after a word about what Google shows
   await (await (await tile("google_calendar"))!.$("button"))!.click();
+  await waitText(/Google will show the name Composio/, "the name on Google's page");
+  assert.ok(!/Use a token instead/.test(await text(page)));
+  await shot("settings-google");
+  await press("Sign in", ".modal");
   await waitFor(async () => /Connected/.test(await tileText("google_calendar").catch(() => "")), "signed in and back in Settings");
   assert.match(page.url(), /\/settings\/apps/);
 });
