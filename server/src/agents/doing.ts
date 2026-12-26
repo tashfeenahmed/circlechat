@@ -47,6 +47,7 @@ const PLAIN: [RegExp, string][] = [
   [/^page_/, "Looking at the pages"],
   [/^(chat_search|chat_history|session_search)$/, "Looking through the chat"],
   [/^chat_attach$/, "Attaching a file"],
+  [/^chat_file$/, "Opening a file"],
   [/^(recall|memory)$/, "Looking in its memory"],
   [/^remember$/, "Making a note"],
   [/^email_(send|reply)$/, "Writing an email"],
