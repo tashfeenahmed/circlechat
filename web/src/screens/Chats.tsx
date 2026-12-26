@@ -10,6 +10,7 @@ import { firstPhoneChat, isOwnWords, openedChatBefore, pickInitialChat, remember
 import { useBus, useStore, isPhone, usePhone } from "../store.tsx";
 import { Lightbox, type LightboxImage } from "../ui/Lightbox.tsx";
 import { Markdown, extractLocalMdImages } from "../ui/Markdown.tsx";
+import { PagePreview, isPageFile } from "../ui/PagePreview.tsx";
 import { plainMd } from "../ui/plainMd.ts";
 import { VoiceModeSheet } from "../ui/VoiceModeSheet.tsx";
 import { WaveformCanvas } from "../ui/Waveform.tsx";
@@ -1416,8 +1417,24 @@ function NowStrip({
   chatId: string;
   onOpenBrowser: (agentId: string, focusControl?: boolean) => void;
 }) {
-  const { go, pending, autoApprovalsEnabled } = useStore();
+  const { go, pending, autoApprovalsEnabled, fail } = useStore();
   const [stuckId, setStuckId] = useState("");
+  const [stopping, setStopping] = useState("");
+  const stopWork = async (a: Agent) => {
+    setStopping(a.id);
+    try {
+      await api.post(`/api/agents/${a.id}/cancel`);
+    } catch (e) {
+      setStopping("");
+      fail(e);
+    }
+  };
+  const stillStopping = raw.some((a) => a.id === stopping && a.status.state === "working");
+  useEffect(() => {
+    if (!stillStopping) return setStopping("");
+    const t = setTimeout(() => setStopping(""), 10_000); // the next message may have started at once
+    return () => clearTimeout(t);
+  }, [stillStopping]);
   // the window stays while the agent starts again, and goes when it runs
   const stuck = raw.find((a) => a.id === stuckId && a.status.state !== "idle" && a.status.state !== "working");
   // a gateway approval doesn't change the agent's state, so look at what's pending too
@@ -1454,29 +1471,37 @@ function NowStrip({
                   : v === "idle"
                     ? "ready"
                     : statusLabel(a.status).toLowerCase();
+        const canStop = a.status.state === "working" && a.status.chatId === chatId;
         return (
-          <span
-            key={a.id}
-            className={"now-pill" + (browsing ? " is-browsing" : "")}
-            title={!browsing && v === "blocked" && a.status.detail ? `${a.name}: ${a.status.detail}` : undefined}
-            {...pressable(() => {
-              if (browsing) onOpenBrowser(a.id, needsBrowser);
-              else if (a.status.state === "crashed") setStuckId(a.id);
-              else go(v === "waiting" ? "/needs" : v === "working" ? `/agents/${a.id}/watch` : `/agents/${a.id}`);
-            }, "button")}
-          >
-            <AgentAv a={a} size={30} dot={false} />
-            <b>{a.name}</b>
-            {a.autonomy === "auto" && autoApprovalsEnabled && (
-              <span className="now-auto" title="Works on its own">
-                Works on its own
+          <Fragment key={a.id}>
+            <span
+              className={"now-pill" + (browsing ? " is-browsing" : "")}
+              title={!browsing && v === "blocked" && a.status.detail ? `${a.name}: ${a.status.detail}` : undefined}
+              {...pressable(() => {
+                if (browsing) onOpenBrowser(a.id, needsBrowser);
+                else if (a.status.state === "crashed") setStuckId(a.id);
+                else go(v === "waiting" ? "/needs" : v === "working" ? `/agents/${a.id}/watch` : `/agents/${a.id}`);
+              }, "button")}
+            >
+              <AgentAv a={a} size={30} dot={false} />
+              <b>{a.name}</b>
+              {a.autonomy === "auto" && autoApprovalsEnabled && (
+                <span className="now-auto" title="Works on its own">
+                  Works on its own
+                </span>
+              )}
+              <span className="detail" style={v === "blocked" ? { color: "var(--blocked)" } : v === "waiting" || needsBrowser ? { color: "var(--waiting)" } : undefined}>
+                {detail}
               </span>
-            )}
-            <span className="detail" style={v === "blocked" ? { color: "var(--blocked)" } : v === "waiting" || needsBrowser ? { color: "var(--waiting)" } : undefined}>
-              {detail}
+              {browsing ? <span className="go">Open</span> : v === "working" ? <span className="go">Watch</span> : a.status.state === "crashed" && <span className="go">See why</span>}
             </span>
-            {browsing ? <span className="go">Open</span> : v === "working" ? <span className="go">Watch</span> : a.status.state === "crashed" && <span className="go">See why</span>}
-          </span>
+            {canStop && (
+              <button type="button" className="now-stop" disabled={stopping === a.id} aria-label={`Stop ${a.name}`} title={`Stop ${a.name}`} onClick={() => void stopWork(a)}>
+                <Icon n="stop" size="sm" />
+                {stopping === a.id ? "Stopping…" : "Stop"}
+              </button>
+            )}
+          </Fragment>
         );
       })}
       {stuck && <StuckModal a={stuck} onClose={() => setStuckId("")} />}
@@ -1836,6 +1861,9 @@ function Bubble({
     }
   };
 
+  const [openPage, setOpenPage] = useState<MessageFile | null>(null);
+  const closePage = useCallback(() => setOpenPage(null), []);
+
   const primaryEmojis = compactEmojis ? REACTION_EMOJIS.slice(0, 3) : REACTION_EMOJIS;
   const overflowEmojis = compactEmojis ? REACTION_EMOJIS.slice(3) : [];
 
@@ -1866,6 +1894,14 @@ function Bubble({
             )}
             {hasBody && !a && m.meta?.skill && <SkillLabel skill={m.meta.skill} />}
             {hasBody && !a && m.meta?.skill ? withMentions(withoutCommand(m.body)) : hasBody && (renderMd ? <Markdown text={m.body} onOpenImage={openMdImage} /> : withMentions(m.body))}
+            {a && Array.isArray(m.meta?.steps) && m.meta.steps.length > 0 && (
+              <details className="msg-steps">
+                <summary>How it got there</summary>
+                {m.meta.steps.map((s: string, i: number) => (
+                  <Markdown key={i} text={String(s)} />
+                ))}
+              </details>
+            )}
             {images.length > 0 && (
               <div className={"att-imgs" + (images.length === 1 ? " single" : " grid") + (hasBody || rt ? " after" : "")}>
                 {images.map((f, idx) => (
@@ -1883,7 +1919,22 @@ function Bubble({
             )}
             {otherFiles.length > 0 && (
               <div className={"att-files" + (hasBody || rt || images.length ? " after" : "")}>
-                {otherFiles.map((f) => (
+                {otherFiles.map((f) => isPageFile(f) ? (
+                  <span key={f.id} className="file-chip">
+                    <button type="button" className="file-chip-open" aria-label={`Open ${f.name}`} title={`Open ${f.name}`} onClick={() => setOpenPage(f)}>
+                      <span className="file-chip-ic">
+                        <Icon n="globe" size="sm" />
+                      </span>
+                      <span className="file-chip-info">
+                        <span className="file-chip-name">{f.name}</span>
+                        <span className="file-chip-size">Open page · {formatBytes(f.size)}</span>
+                      </span>
+                    </button>
+                    <a className="file-chip-dl" href={`/api/files/${f.id}?download=1`} download={f.name} aria-label={`Download ${f.name}`} title={`Download ${f.name}`}>
+                      <Icon n="download" size="sm" />
+                    </a>
+                  </span>
+                ) : (
                   <a key={f.id} className="file-chip" href={`/api/files/${f.id}?download=1`} download={f.name} title={`Download ${f.name}`}>
                     <span className="file-chip-ic">
                       <Icon n="file" size="sm" />
@@ -2088,6 +2139,7 @@ function Bubble({
         )}
         {content}
         {a && m.meta?.web && <WebUsed web={m.meta.web} />}
+        {openPage && <PagePreview file={openPage} onClose={closePage} />}
         {a && Array.isArray(m.meta?.skills) && <UsedSkills skills={m.meta.skills} />}
         {reactions.length > 0 && (
           <div className="rx-row">

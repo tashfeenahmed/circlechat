@@ -344,6 +344,10 @@ textarea, select { font: inherit; color: inherit; }
 .md a { text-decoration: underline; text-underline-offset: 2px; }
 .md code { font: 13px ui-monospace, "SF Mono", Menlo, monospace; background: rgba(0, 0, 0, .06); padding: 1px 5px; border-radius: 6px; overflow-wrap: anywhere; }
 .md pre { margin: 6px 0 8px; padding: 10px 12px; background: rgba(0, 0, 0, .06); border-radius: 12px; overflow-x: auto; white-space: pre; }
+.md-code { position: relative; margin: 6px 0 8px; }
+.md-code pre { margin: 0; padding-top: 38px; }
+.md-code-copy { position: absolute; top: 4px; right: 6px; display: inline-flex; align-items: center; gap: 5px; height: 30px; padding: 0 10px; border: 0; border-radius: 99px; background: none; color: var(--ink-2); font-size: 12.5px; font-weight: 500; cursor: pointer; }
+.md-code-copy:hover { background: rgba(0, 0, 0, .07); color: var(--ink); }
 .md pre code { background: none; padding: 0; font-size: 12.5px; line-height: 1.55; }
 .md blockquote { margin: 6px 0 8px; padding: 2px 0 2px 12px; border-left: 3px solid rgba(0, 0, 0, .15); color: var(--ink-2); }
 .md hr { border: 0; border-top: 1px solid rgba(0, 0, 0, .12); margin: 10px 0; }
@@ -437,6 +441,11 @@ textarea, select { font: inherit; color: inherit; }
 .file-chip-name { font-size: 13.5px; font-weight: 600; overflow-wrap: anywhere; }
 .file-chip-size { font-size: 12px; color: var(--ink-2); }
 .file-chip-dl { width: 30px; height: 30px; border-radius: 50%; display: grid; place-items: center; color: var(--ink-2); flex: none; }
+.file-chip-open { display: flex; align-items: center; gap: 10px; flex: 1; min-width: 0; min-height: 36px; padding: 0; border: 0; background: none; color: inherit; font: inherit; text-align: left; cursor: pointer; }
+a.file-chip-dl { width: 36px; height: 36px; margin: -3px -6px -3px 0; }
+a.file-chip-dl:hover { background: rgba(23, 24, 31, .08); }
+.msg-steps { margin-top: 8px; font-size: 13.5px; color: var(--ink-2); }
+.msg-steps summary { cursor: pointer; font-weight: 500; padding: 4px 0; }
 .m.me .file-chip { background: rgba(255, 255, 255, .18); color: #fff; }
 .m.me .file-chip:hover { background: rgba(255, 255, 255, .26); }
 .m.me .file-chip-ic { background: rgba(255, 255, 255, .18); color: #fff; }
@@ -458,6 +467,10 @@ textarea, select { font: inherit; color: inherit; }
 .lightbox-nav:hover { background: rgba(15, 16, 22, .82); }
 .lightbox-nav.prev { left: 16px; }
 .lightbox-nav.next { right: 16px; }
+/* a web page (.html) opened in the chat: runs in a frame of its own */
+.page-view { background: #1B1C24; }
+.page-view iframe { flex: 1; min-height: 0; margin: 0 20px; border: 0; border-radius: 12px; background: #fff; }
+.page-view-note { flex: none; margin: 0; padding: 10px 20px 14px; font-size: 13px; text-align: center; color: rgba(255, 255, 255, .8); }
 .mention-pop { position: absolute; left: 20px; bottom: 76px; width: 380px; max-width: none; box-shadow: var(--sh-2); padding: 8px; z-index: 5; }
 .mention-pop .row-chat { margin: 0; padding: 8px 10px; }
 /* message actions (floating pill, zero layout shift), quotes and reply strip */
@@ -913,6 +926,9 @@ select.input.voice-select { width: 230px; max-width: 100%; flex: none; padding-r
 @keyframes msg-flash { 0%, 25% { box-shadow: 0 0 0 3px var(--accent-soft), 0 0 0 5px var(--accent); } 100% { box-shadow: 0 0 0 0 transparent; } }
 @media (prefers-reduced-motion: reduce) { .m.flash .bub { animation: none; box-shadow: 0 0 0 3px var(--accent); } }
 .now-pill { cursor: pointer; }
+.now-stop { display: inline-flex; align-items: center; gap: 5px; height: 34px; padding: 0 12px; border: 0; border-radius: 99px; background: rgba(23, 24, 31, .07); color: var(--ink); font-size: 13px; font-weight: 600; white-space: nowrap; flex: none; cursor: pointer; }
+.now-stop:hover { background: rgba(23, 24, 31, .12); }
+.now-stop:disabled { opacity: .6; cursor: default; }
 .now-pill:focus-visible { border-radius: 99px; outline-offset: -1px; }
 .now-pill .detail { color: var(--ink-2); max-width: 220px; overflow: hidden; text-overflow: ellipsis; }
 
@@ -1985,6 +2001,8 @@ mark { background: #FFF1B8; border-radius: 3px; color: inherit; }
   .attach-item { max-width: calc(100vw - 24px); }
   .attach-x { width: 40px; height: 40px; }
   .att-imgs.single, .att-imgs.single img, .att-imgs.grid, .file-chip, .md-img-wrap, .md-img-btn img { max-width: 100%; }
+  .page-view iframe { margin: 0; border-radius: 0; }
+  .page-view-note { padding-bottom: calc(12px + env(safe-area-inset-bottom)); }
   .lightbox-bar { padding: 10px 12px; padding-top: calc(10px + env(safe-area-inset-top)); }
   .lightbox-stage { padding: 8px 12px calc(16px + env(safe-area-inset-bottom)); }
   .lightbox-nav.prev { left: 8px; }

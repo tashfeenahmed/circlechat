@@ -32,10 +32,14 @@ import {
   saveAgentAvatar,
   saveStreamToFile,
   sniffFile,
+  isHtmlName,
+  HTML_VIEW_CSP,
+  MAX_HTML_VIEW_BYTES,
   type FileSortField,
   type FileTypeBucket,
   type SortDir,
 } from "./files.ts";
+import { isStopWord } from "./agents/answer.ts";
 import { APP_CATALOG, preset, presetConfig, checkPreset, isOAuthAppPreset, describeGrantedScopes } from "./apps.ts";
 import { AGENT_TEMPLATES, templateById } from "./templates.ts";
 import { requestIsHttps, requestOrigin, exportWorkspace, eraseWorkspace, hosting, useSsoToken, hostingFetch } from "./hosting.ts";
@@ -2570,6 +2574,26 @@ export function buildApi(app: App): Hono<Env> {
       }),
     );
   });
+  api.get("/api/files/:id/view", (c) => {
+    const u = c.get("user");
+    const f = svc.file(c.req.param("id"));
+    if (!f) throw new HttpError(404, "no such file");
+    canSee(u, f.chatId);
+    if (!isHtmlName(f.name) || f.size > MAX_HTML_VIEW_BYTES) throw bad("this file can't be shown as a page");
+    const diskPath = fileDiskPath(app.cfg.dataDir, f.id);
+    if (!existsSync(diskPath)) throw new HttpError(404, "file missing");
+    return new Response(Readable.toWeb(createReadStream(diskPath)) as unknown as ReadableStream, {
+      status: 200,
+      headers: {
+        "content-type": "text/html; charset=utf-8",
+        "content-length": String(statSync(diskPath).size),
+        "content-security-policy": HTML_VIEW_CSP,
+        "x-content-type-options": "nosniff",
+        "referrer-policy": "no-referrer",
+        "cache-control": "private, max-age=3600",
+      },
+    });
+  });
   api.get("/api/files/:id", (c) => {
     const u = c.get("user");
     const f = svc.file(c.req.param("id"));
@@ -2625,6 +2649,7 @@ export function buildApi(app: App): Hono<Env> {
     if (attachedFiles.length) meta.files = attachedFiles.map(toMessageFileMeta);
     const skill = app.skills.slashMeta(body); // "/refund-replies …"
     if (skill) meta.skill = skill;
+    if (isStopWord(body) && chat.kind === "dm") app.runtime.stopWorkIn(chat.id);
     const m = svc.post({
       chatId: chat.id,
       authorType: "user",

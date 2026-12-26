@@ -17,6 +17,12 @@ All notable changes to CircleChat are listed here. The format follows [Keep a Ch
 
 ### Fixed
 
+- **Web pages open in the chat:** a page that an agent makes (an `.html` file) opens with one click, in the chat and in **Files**, also on a phone. Before, it could only be downloaded. The page runs on its own: it can't see the workspace or your sign-in, and nothing goes to or comes from the internet.
+- **Stop:** the **Now** strip has a **Stop** button next to what the agent does. Before, it was only on the agent's Watch screen. The chat then says that the agent was stopped. In a one to one chat, a message that only says "stop" stops the work at once. Before, it waited until the work was done.
+- **OpenClaw agents answer in the chat:** some answers and files went into OpenClaw's own messenger and never reached the chat. That tool is off now, and new OpenClaw agents no longer get OpenClaw's starter files. No new image is needed.
+- **Python and other usual tools for every engine:** the images now hold Python with pip and pytest, zip, unzip and jq. Before, OpenClaw, Claude Code, opencode, Codex, Gemini and goose agents had no Python at all. What an agent installs is kept. Select **Update** next to an engine in **Settings, Engines** to get them.
+- **The answer comes first:** reports about the work, such as "The page loads. Next I'll try the form", are folded under the answer as **How it got there**. An answer that the agent gave twice in one turn comes once.
+- **Code in chat has a Copy button.**
 - **Hosting page:** "Updating" and "Last backup" change by themselves when the work is done. Before, they stayed until you loaded the page again.
 - **Every agent in a group can open the files there:** ask one agent about a file you gave to another one, or let an agent check what another agent made. Before, it asked you to send the file again. Agents also give files along when they hand work to each other, and they know the agents who are not in the chat.
 - **Excel files from agents show their numbers on a phone:** formulas are now sent together with their results. Before, previews on phones and in mail showed 0 until Excel opened the file.

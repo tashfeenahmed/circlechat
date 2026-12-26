@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Agent replies and living pages are Markdown. Render safely: no raw HTML, links open in a new tab,
 // @mentions stay highlighted, and fenced mermaid, chart and callout blocks render natively.
-import { isValidElement, memo, useMemo, useState, type ReactNode } from "react";
+import { isValidElement, memo, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import ReactMarkdown, { defaultUrlTransform, type Components } from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { MermaidBlock } from "./Mermaid.tsx";
 import { ChartBlock, parseCallout } from "./chart.tsx";
+import { Icon } from "./ui.tsx";
 import type { LightboxImage } from "./Lightbox.tsx";
 import { isLocalFileImageSrc } from "./markdownImages.ts";
 export { isLocalFileImageSrc, extractLocalMdImages } from "./markdownImages.ts";
@@ -50,6 +51,32 @@ function CalloutBlock({ source, img }: { source: string; img: Components["img"] 
   );
 }
 
+function CodeBlock({ text, children }: { text: string; children: ReactNode }) {
+  const [said, setSaid] = useState("");
+  useEffect(() => {
+    if (!said) return;
+    const t = setTimeout(() => setSaid(""), 1600);
+    return () => clearTimeout(t);
+  }, [said]);
+  const copy = async () => {
+    try {
+      await navigator.clipboard.writeText(text);
+      setSaid("Copied");
+    } catch {
+      setSaid("Could not copy");
+    }
+  };
+  return (
+    <div className="md-code">
+      <pre>{children}</pre>
+      <button type="button" className="md-code-copy" onClick={() => void copy()} aria-label={said || "Copy code"}>
+        <Icon n={said === "Copied" ? "check" : "copy"} size="sm" />
+        {said || "Copy"}
+      </button>
+    </div>
+  );
+}
+
 function PublicScopedImage({ src, alt }: { src: string; alt: string }) {
   const [failed, setFailed] = useState(false);
   if (failed) return <span className="md-img-missing">Image not shared</span>;
@@ -88,6 +115,9 @@ export const Markdown = memo(function Markdown({
   /** When rendering a public shared page, rewrite /api/files/<id> to the scoped public route. */
   publicToken?: string;
 }) {
+  // a new function on every render must not build the blocks again: "Copied" and open diagrams would be gone
+  const openImage = useRef(onOpenImage);
+  openImage.current = onOpenImage;
   const components = useMemo<Components>(() => {
     const img: Components["img"] = ({ src, alt }) => {
       if (isLocalFileImageSrc(src)) {
@@ -103,7 +133,7 @@ export const Markdown = memo(function Markdown({
               type="button"
               className="att-img-btn md-img-btn"
               aria-label={`View ${name}`}
-              onClick={() => onOpenImage?.({ src: src!, name, downloadUrl: `${src!}?download=1` })}
+              onClick={() => openImage.current?.({ src: src!, name, downloadUrl: `${src!}?download=1` })}
             >
               <img src={src} alt={name} loading="lazy" />
             </button>
@@ -128,10 +158,10 @@ export const Markdown = memo(function Markdown({
         if (/\blanguage-callout\b/i.test(cls)) {
           return <CalloutBlock source={raw} img={img} />;
         }
-        return <pre>{children}</pre>;
+        return <CodeBlock text={raw}>{children}</CodeBlock>;
       },
     };
-  }, [onOpenImage, publicToken]);
+  }, [publicToken]);
   return (
     <div className="md">
       <ReactMarkdown remarkPlugins={[remarkGfm]} components={components} urlTransform={urlTransform} skipHtml>
