@@ -1537,3 +1537,47 @@ test("managed catalog: _meta failure marks catalog temporarily unavailable witho
     await fake.close();
   }
 });
+
+test("managed catalog: when the hosting service refuses, the card and the agent say the true reason and don't suggest trying again", async () => {
+  const MANAGED_TOKEN = "cctok_refused_test_12345";
+  const fake = await startFakeComposio("unused", undefined, {
+    managedToken: MANAGED_TOKEN,
+    catalogUnavailableMsg: "The app catalog requires an active trial or paid subscription.",
+  });
+  const h = await startApp({ composioManagedUrl: fake.apiBase, composioManagedToken: MANAGED_TOKEN, composioLogoHost: fake.logoHost, composioRetryBaseMs: 10 });
+  try {
+    const owner = await setupOwner(h);
+    const pip = await mockAgent(owner, "pip");
+    const chat = (await owner.post("/api/chats", { dmAgent: pip.id })).json.chat;
+    const ask = async (app: string) => {
+      const m = (await owner.post(`/api/chats/${chat.id}/messages`, { body: `!tool app_connect {"app":"${app}"}` })).json.message;
+      return (await agentReply(owner, chat.id, pip.id, m.ts)).body as string;
+    };
+    for (const said of [await ask("gmail"), await ask("trello")]) {
+      assert.match(said, /Connecting apps needs an active trial or a paid plan\. The owner of this workspace can start one/);
+      assert.doesNotMatch(said, /try again|few minutes|can't be reached/i);
+    }
+    const card = (await owner.get(`/api/chats/${chat.id}/messages`)).json.messages.find((m: any) => m.kind === "connect");
+    const step = async () => (await owner.get(`/api/setup-cards/${card.id}/step`)).json.step;
+    assert.match((await step()).text, /active trial or a paid plan/);
+
+    // another reason is passed on as it is
+    fake.setCatalogUnavailableMsg("The app catalog is only available for active workspaces.");
+    await h.app.composio.fetchMeta();
+    assert.match((await step()).text, /not open to this workspace: The app catalog is only available for active workspaces\./);
+
+    // only away for a moment: then trying again is right
+    fake.setCatalogUnavailableMsg("");
+    fake.setMetaFail(true);
+    await h.app.composio.fetchMeta();
+    assert.match((await step()).text, /can't be reached right now\. Try again in a few minutes/);
+
+    // once it is open again, pressing Try again is enough (checked again after a minute)
+    fake.setMetaFail(false);
+    (h.app.composio as any).metaTriedAt -= 60_000;
+    assert.equal((await step()).way, "catalog");
+  } finally {
+    await h.close();
+    await fake.close();
+  }
+});

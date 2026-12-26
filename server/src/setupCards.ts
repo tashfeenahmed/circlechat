@@ -14,7 +14,7 @@ import { MENTION_ALL } from "./services.ts";
 import type { CallContext, Gateway, ToolDef } from "./gateway.ts";
 import type { ComposioService } from "./composio.ts";
 import { preset } from "./apps.ts";
-import { builtinApp, catalogReady, connectWay, connectionAccount, connectionIsApp, findApps, type AppRef, type ConnectWay } from "./connectWay.ts";
+import { builtinApp, catalogClosedText, catalogReady, connectWay, connectionAccount, connectionIsApp, findApps, type AppRef, type ConnectWay } from "./connectWay.ts";
 
 export const CARD_TTL_MS = 7 * 24 * 3600_000;
 /** One agent, one chat: this many open cards, and this many new cards in an hour. */
@@ -227,6 +227,10 @@ export class SetupCards {
   }
 
   // ---------------------------------------------------------------- apps
+  /** Look again whether the app list is open, when it was closed the last time. */
+  catalogChecked(): Promise<void> {
+    return catalogReady(this.composio, 5_000);
+  }
   wayFor(app: AppRef): ConnectWay {
     return connectWay({ db: this.db, composio: this.composio }, app);
   }
@@ -267,6 +271,7 @@ export class SetupCards {
     if (!query) throw new Error("app is required");
     const found = findApps({ db: this.db, composio: this.composio }, query);
     if (!found.length) {
+      if (this.composio?.isUnavailable()) return `"${query}" is not one of the built-in apps, and the others can't be listed. ${catalogClosedText(this.composio)} Tell the person this in plain words.`;
       const off = !this.composio?.isConfigured() ? " Only the built-in apps are available here: an admin can turn on the catalog with about 2,000 more apps in Settings, App catalog." : "";
       return `No app matches "${query}".${off} Check the name with the person, or call app_connect again with another name.`;
     }

@@ -15,6 +15,7 @@ export const COMPOSIO_API_BASE = "https://backend.composio.dev/api/v3.1";
 export const COMPOSIO_LOGO_HOST = "logos.composio.dev";
 export const CATALOG_REFRESH_TTL_MS = 24 * 60 * 60_000;
 export const META_REFRESH_TTL_MS = 60 * 60_000;
+const META_RETRY_MS = 60_000;
 export const CATALOG_DEFAULT_PAGE_SIZE = 24;
 export const CATALOG_MAX_PAGE_SIZE = 48;
 export const DEFAULT_ENABLED_TOOLS = 20;
@@ -582,9 +583,12 @@ export class ComposioService {
   private metaPromise: Promise<boolean> | null = null;
   private metaAttempted = false;
   private metaFetchedAt = 0;
+  private metaTriedAt = 0;
   private pricePerCallEur: number | null = null;
   private unavailable = false;
   private unavailableReason = "";
+  /** our hosting service said no, which is not the same as being away for a moment */
+  private refused = false;
   private outOfCredits = false;
   private events = false;
   private logoHost: string;
@@ -658,6 +662,14 @@ export class ComposioService {
 
   isUnavailable(): boolean {
     return this.managed && this.unavailable;
+  }
+
+  /** Why the hosting service refuses the app list, in plain words. Empty when it is open, or only away. */
+  refusal(): string {
+    if (!this.isUnavailable() || !this.refused) return "";
+    if (/\b(trial|subscription|paid)\b/i.test(this.unavailableReason))
+      return "Connecting apps needs an active trial or a paid plan. The owner of this workspace can start one in CircleChat Cloud.";
+    return `The list of apps is not open to this workspace: ${this.unavailableReason}`;
   }
 
   isOutOfCredits(): boolean {
@@ -745,7 +757,10 @@ export class ComposioService {
       await this.metaPromise;
       return;
     }
-    const stale = this.metaFetchedAt > 0 && this.metaRefreshIntervalMs > 0 && now() - this.metaFetchedAt >= this.metaRefreshIntervalMs;
+    // look again soon after a "no", so that a new plan or the end of an outage is noticed within a minute
+    const stale = this.unavailable
+      ? now() - this.metaTriedAt >= META_RETRY_MS
+      : this.metaFetchedAt > 0 && this.metaRefreshIntervalMs > 0 && now() - this.metaFetchedAt >= this.metaRefreshIntervalMs;
     if (!this.metaAttempted || stale) {
       await this.fetchMeta();
     }
@@ -762,6 +777,7 @@ export class ComposioService {
 
   private async doFetchMeta(): Promise<boolean> {
     this.metaAttempted = true;
+    this.metaTriedAt = now();
     try {
       const { body } = await this.request<any>("GET", "/_meta", {
         timeoutMs: API_TIMEOUT_MS,
@@ -774,17 +790,20 @@ export class ComposioService {
         this.metaFetchedAt = now();
         this.unavailable = false;
         this.unavailableReason = "";
+        this.refused = false;
         return true;
       }
       this.pricePerCallEur = null;
       this.unavailable = true;
+      this.refused = false;
       this.unavailableReason = "The app catalog is temporarily unavailable. Try again shortly.";
       return false;
     } catch (e) {
       this.pricePerCallEur = null;
       this.unavailable = true;
-      if (e instanceof ComposioError && e.isCatalogUnavailable && e.message) {
-        this.unavailableReason = cleanCopy(e.message).slice(0, 300);
+      this.refused = e instanceof ComposioError && e.isCatalogUnavailable && !!e.message;
+      if (this.refused) {
+        this.unavailableReason = cleanCopy((e as Error).message).slice(0, 300);
       } else {
         this.unavailableReason = "The app catalog is temporarily unavailable. Try again shortly.";
       }
@@ -1056,6 +1075,7 @@ export class ComposioService {
       if (this.managed) {
         if (err.isCatalogUnavailable) {
           this.unavailable = true;
+          this.refused = true;
           this.unavailableReason = err.message;
         }
         if (err.isOutOfCredits) {

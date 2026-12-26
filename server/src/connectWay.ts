@@ -28,7 +28,7 @@ export interface ConnectWay {
   text?: string;
   /** for "needs_admin": the sign-in provider an admin can set up in Settings */
   setupProvider?: "google" | "microsoft";
-  /** for "needs_admin": nothing to set up, the catalog is only away for a moment */
+  /** for "needs_admin": nothing to set up in this workspace, `text` says why the app list is closed */
   retry?: boolean;
 }
 
@@ -57,12 +57,18 @@ export function builtinApp(appId: string): AppRef | undefined {
   return BUILTINS.find((a) => a.id === appId);
 }
 
+/** Why there is no app list now: our hosting service refuses it (trying again won't help), or it is away. */
+export function catalogClosedText(composio?: ComposioService): string {
+  return composio?.refusal() || "The list of apps can't be reached right now. Try again in a few minutes.";
+}
+
 /** The best way to connect this app here. The only place with this rule. */
 export function connectWay(deps: ConnectWayDeps, app: AppRef): ConnectWay {
   const { db, composio } = deps;
   const catalogOn = !!composio?.isConfigured() && !composio.isUnavailable();
   if (app.source === "catalog") {
     const row = composio?.getCachedApp(app.id);
+    if (composio?.isConfigured() && !catalogOn) return { way: "needs_admin", retry: true, text: catalogClosedText(composio) };
     if (!catalogOn || !row || row.deprecated)
       return { way: "needs_admin", text: `${app.name} comes from the app catalog, and the catalog is not available right now. An admin can check it in Settings, Apps.` };
     if (row.noAuth || hasOneTap(row)) return { way: "catalog", slug: row.slug };
@@ -83,7 +89,7 @@ export function connectWay(deps: ConnectWayDeps, app: AppRef): ConnectWay {
   if (!oauth) return { way: "token" };
   // the catalog would do it, but it is not here yet (a new workspace) or not reachable
   if (composio?.isConfigured() && (!catalogOn || composio.cachedAppCount() === 0))
-    return { way: "needs_admin", retry: true, text: "The list of apps can't be reached right now. Try again in a few minutes." };
+    return { way: "needs_admin", retry: true, text: catalogClosedText(composio) };
   const who = providerDisplayName(oauth.provider!);
   return {
     way: "needs_admin",

@@ -43,8 +43,9 @@ export function setupRoutes(api: Hono<any>, app: App, h: SetupRouteHelpers): voi
 
   // What the Connect button must do now: the same rule as the Apps screen in Settings
   api.get("/api/setup-cards/:id/step", (c) =>
-    run(() => {
+    run(async () => {
       const { card } = load(c);
+      await setup.catalogChecked();
       return c.json({ step: setup.connectStep(card.id) });
     }),
   );
