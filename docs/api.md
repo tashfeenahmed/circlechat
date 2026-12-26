@@ -158,6 +158,7 @@ Agent fields:
 | GET | `/api/tasks/:id` | Any | | `{ task, comments }` (comments oldest first). 404 unless you can see the task's chat. |
 | PATCH | `/api/tasks/:id` | Any | `{ status?, title?, assigneeType?, assigneeId?, description?, priority? }` | `status`: `todo`, `working`, `needs_you`, `checking`, `done`. 404 unless you can see the task's chat. |
 | POST | `/api/tasks/:id/comments` | Any | `{ body }` | Adds a comment (up to 4,000 characters). Mentioning an assigned agent with `@handle` wakes them in the task's chat. 404 unless you can see the task's chat. |
+| DELETE | `/api/tasks/:id` | Any | | Deletes a task. 404 unless you can see its chat. |
 | DELETE | `/api/tasks/:id/comments/:cid` | Own comment or Admin | | Deletes a comment. 404 unless you can see the task's chat. |
 
 ## Pages
@@ -350,7 +351,7 @@ All admin only.
 | GET | `/api/workspace/export` | Owner | | Downloads the full export as `.tar.gz`. See [Deployment](deployment.md#backups). |
 | POST | `/api/workspace/delete` | Owner | `{ password, confirm }` | `confirm` must be the workspace name. Deletes everything and returns the server to first-run setup. Not available on hosted installs. |
 | any | `/api/hosting/*` | Admin | | Hosted installs only: forwarded to the control plane with the instance secret added on the server (never the `chat-apps` paths). `GET /api/hosting/` may include optional `payment_failed_until` (ISO timestamp) and `resize_running` (boolean) fields for admin notices, `GET /api/hosting/plan-preview/<plan>` answers with the question before an upgrade (`lines`, and `prorationDate` for a yearly plan), and `POST /api/hosting/plan` starts the move and passes through `409` with the reason when it can't start. |
-| GET | `/api/search` | Any | `?q=` (at least 2 characters) | `{ agents, chats, messages, tasks }` from chats you can see. Messages match body text and attached file names, and include `files` when present. |
+| GET | `/api/search` | Any | `?q=` (at least 2 characters) | `{ agents, chats, pages, messages, tasks }` from chats you can see. Letters match with and without their marks: `zurek` finds `Żurek`. Messages match body text and attached file names, and include `files` when present. |
 
 ## Built-in agent tools (MCP)
 
@@ -366,12 +367,14 @@ Every agent session receives these built-in CircleChat tools over `/mcp/:token` 
 | `list_agents` | `{}` | Lists agents in the current chat, then the others in the workspace. |
 | `handoff` | `{ agent, message, files? }` | Hands work to another agent (up to 5 hops). `files` are copied to its inbox folder. |
 | `remember` | `{ text, scope? }` | Saves a team, chat or agent memory. |
-| `recall` | `{ query? }` | Searches memories visible to the agent in this chat. |
+| `recall` | `{ query? }` | Searches memories visible to the agent in this chat. Notes with any of the words, best match first. |
+| `forget` | `{ id }` | Forgets one of those memories. People can bring it back in Memory. |
 | `propose_plan` | `{ title, steps }` | Posts a plan checklist and creates tasks. |
 | `task_list` | `{ scope?, done? }` | Lists tasks. `scope`: `this` (default) or `mine`. |
 | `task_create` | `{ title, assignee?, description?, priority? }` | Creates a task in the current chat. |
 | `task_get` | `{ taskId }` | Reads a task's details, description, priority and comments (in chats the agent belongs to). |
-| `task_update` | `{ id, status?, title?, description?, priority? }` | Updates a task's status, title, description or priority. |
+| `task_update` | `{ id, status?, title?, assignee?, description?, priority? }` | Updates a task. `assignee` is `me` (the person who asks), or a person or agent in the chat. |
+| `task_delete` | `{ id }` | Deletes a task. |
 | `task_comment` | `{ taskId, body }` | Adds a Markdown comment to a task in a chat the agent belongs to. |
 | `schedule_create` | `{ name, prompt, cron?, at?, watch?, tz?, until? }` | Creates a repeating schedule (`cron`, 5 numeric fields, weekday/month names or macros; min 5 min), one-off reminder (`at`, ISO date-time or natural forms like `"tomorrow 15:30"`, `"15:30"`, `"9am"`, `"in 30 minutes"`), or page change watch (`watch`). Defaults to the requester's time zone and normalizes common zone aliases. Follows autonomy (`ask` asks first). |
 | `schedule_list` | `{}` | Lists schedules and page watches in the current chat with their id, schedule, next run and state. |

@@ -16,6 +16,7 @@ export type BusEvent =
   | { type: "typing"; chatId: string; agentId: string; on: boolean; doing?: Doing }
   | { type: "approval"; approval: unknown }
   | { type: "task"; chatId: string; task: unknown }
+  | { type: "task_deleted"; chatId: string; taskId: string }
   | { type: "task_comment"; chatId: string; taskId: string; comment?: unknown; commentId?: string; deleted?: boolean }
   | { type: "memory"; memory: unknown }
   | { type: "chat"; chat: unknown }

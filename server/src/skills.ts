@@ -2,7 +2,7 @@
 // Skills library: written know-how for one kind of task that every agent (or chosen agents) can use.
 // Holds the store with versions, the SKILL.md format, and what agents see of the list.
 import type { DB } from "./db.ts";
-import { json, now } from "./db.ts";
+import { foldText, json, now } from "./db.ts";
 import { id } from "./crypto.ts";
 import type { Bus } from "./bus.ts";
 import { looksSecret, searchTerms, type Services } from "./services.ts";
@@ -257,7 +257,7 @@ export class SkillStore {
     const terms = searchTerms(query);
     return (this.db.prepare("SELECT * FROM skills ORDER BY title COLLATE NOCASE, name").all() as any[])
       .filter((r) => {
-        const hay = `${r.name}\n${r.title}\n${r.description}\n${r.body}`.toLowerCase();
+        const hay = foldText(`${r.name}\n${r.title}\n${r.description}\n${r.body}`);
         return terms.every((t) => hay.includes(t));
       })
       .map((r) => this.row(r));

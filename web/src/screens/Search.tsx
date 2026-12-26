@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-// Search across agents, chats, messages and tasks.
+// Search across agents, chats, pages, messages and tasks.
 import { useEffect, useRef, useState, type ReactNode } from "react";
-import { api, type Agent, type Chat, type MessageFile, type Task } from "../api.ts";
+import { api, type Agent, type Chat, type MessageFile, type PageSummary, type Task } from "../api.ts";
 import { useStore } from "../store.tsx";
 import { AgentAv, Empty, Filters, Icon, UserAv, pressable, shortWhen } from "../ui/ui.tsx";
 import { ChatAvatar, TaskBox, chatTitle } from "./Chats.tsx";
@@ -9,14 +9,18 @@ import { ChatAvatar, TaskBox, chatTitle } from "./Chats.tsx";
 interface Results {
   agents: Agent[];
   chats: Chat[];
+  pages: PageSummary[];
   messages: { id: string; chatId: string; authorType: string; authorId: string; body: string; ts: number; files?: MessageFile[] }[];
   tasks: Task[];
 }
 
+/** As on the server: "zurek" finds "Żurek". Keeps the length, so a place in it is a place in the text. */
+export const fold = (s: string) => s.toLowerCase().replace(/[\u00df-\u024f\u1e00-\u1eff]/g, (c) => (({ ł: "l", ø: "o", đ: "d", ı: "i" }) as Record<string, string>)[c] ?? c.normalize("NFD")[0]);
+
 function hl(text: string, q: string): ReactNode {
   if (!q) return text;
-  const i = text.toLowerCase().indexOf(q.toLowerCase());
-  if (i < 0) return text;
+  const i = fold(text).indexOf(fold(q));
+  if (i < 0) return text.length > 220 ? `${text.slice(0, 220)}…` : text;
   const start = Math.max(0, i - 60);
   return (
     <>
@@ -32,7 +36,7 @@ export function SearchScreen({ q: initial }: { q: string }) {
   const { go, agent, user, chat, me } = useStore();
   const [q, setQ] = useState(initial);
   const [r, setR] = useState<Results | null>(null);
-  const [tab, setTab] = useState<"all" | "agents" | "chats" | "messages" | "tasks">("all");
+  const [tab, setTab] = useState<"all" | "agents" | "chats" | "pages" | "messages" | "tasks">("all");
   const input = useRef<HTMLInputElement>(null);
   useEffect(() => input.current?.focus(), []);
   // only the newest search may show its results: a slow answer to an older query is dropped
@@ -50,7 +54,7 @@ export function SearchScreen({ q: initial }: { q: string }) {
     return () => clearTimeout(t);
   }, [q]);
   const show = (k: typeof tab) => tab === "all" || tab === k;
-  const none = r && !r.agents.length && !r.chats.length && !r.messages.length && !r.tasks.length;
+  const none = r && !r.agents.length && !r.chats.length && !r.pages.length && !r.messages.length && !r.tasks.length;
   return (
     <div className="main solo">
       <div className="convo pane" style={{ background: "var(--bg)" }}>
@@ -62,7 +66,7 @@ export function SearchScreen({ q: initial }: { q: string }) {
               value={q}
               onChange={(e) => setQ(e.target.value)}
               onKeyDown={(e) => e.key === "Escape" && history.back()}
-              placeholder="Search agents, chats, messages, tasks"
+              placeholder="Search chats, pages, messages, tasks"
               style={{ border: 0, outline: "none", background: "transparent", flex: 1, fontSize: 17 }}
               aria-label="Search"
             />
@@ -76,6 +80,7 @@ export function SearchScreen({ q: initial }: { q: string }) {
               ["all", "All"],
               ["agents", "Agents"],
               ["chats", "Chats"],
+              ["pages", "Pages"],
               ["messages", "Messages"],
               ["tasks", "Tasks"],
             ]}
@@ -111,6 +116,27 @@ export function SearchScreen({ q: initial }: { q: string }) {
                         <time>{shortWhen(c.last?.ts ?? c.createdAt)}</time>
                       </div>
                       <div className="p">{c.members.length} members</div>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </>
+          )}
+          {r && show("pages") && r.pages.length > 0 && (
+            <>
+              <div className="sect">Pages</div>
+              <div className="group">
+                {r.pages.map((p) => (
+                  <div key={p.id} className="it" style={{ cursor: "pointer" }} {...pressable(() => go(`/pages/${p.id}`))}>
+                    <span className="ic" style={{ width: 32, height: 32, borderRadius: 10, background: "var(--bg)", display: "grid", placeItems: "center", flex: "none" }}>
+                      {p.icon || <Icon n="doc" size="sm" />}
+                    </span>
+                    <div className="grow" style={{ minWidth: 0 }}>
+                      <b style={{ fontWeight: 600 }}>{hl(p.title, q)}</b>
+                      <div className="small muted">
+                        {p.chatName ? `${p.chatName} · ` : ""}
+                        {shortWhen(p.updatedAt)}
+                      </div>
                     </div>
                   </div>
                 ))}

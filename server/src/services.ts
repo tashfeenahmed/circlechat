@@ -2,7 +2,7 @@
 // Chats, messages, routing, approvals, memory, tasks, usage. Pure data + events;
 // the agent runtime and the tool gateway build on top of this.
 import type { DB } from "./db.ts";
-import { json, now, getSetting } from "./db.ts";
+import { foldText, json, now, getSetting } from "./db.ts";
 import { id } from "./crypto.ts";
 import type { Bus } from "./bus.ts";
 import {
@@ -565,8 +565,8 @@ export class Services {
     }
 
     const outerWhere = opts.includeFiles
-      ? terms.map(() => "(LOWER(m.body) LIKE ? ESCAPE '\\' OR EXISTS (SELECT 1 FROM files f WHERE f.message_id = m.id AND LOWER(f.name) LIKE ? ESCAPE '\\'))")
-      : terms.map(() => "LOWER(m.body) LIKE ? ESCAPE '\\'");
+      ? terms.map(() => "(FOLD(m.body) LIKE ? ESCAPE '\\' OR EXISTS (SELECT 1 FROM files f WHERE f.message_id = m.id AND FOLD(f.name) LIKE ? ESCAPE '\\'))")
+      : terms.map(() => "FOLD(m.body) LIKE ? ESCAPE '\\'");
     const outerArgs = opts.includeFiles
       ? terms.flatMap((w) => {
           const pat = `%${escapeLike(w)}%`;
@@ -773,7 +773,7 @@ export class Services {
     }
     if (opts.q) {
       for (const term of searchTerms(opts.q)) {
-        where.push("LOWER(f.name) LIKE ? ESCAPE '\\'");
+        where.push("FOLD(f.name) LIKE ? ESCAPE '\\'");
         args.push(`%${escapeLike(term)}%`);
       }
     }
@@ -1345,6 +1345,13 @@ export class Services {
     if (t.planId) this.refreshPlanCard(t.planId);
     return task;
   }
+  deleteTask(tid: string): void {
+    const t = this.task(tid);
+    if (!t) throw new Error("no such task");
+    this.db.prepare("DELETE FROM tasks WHERE id = ?").run(tid);
+    this.bus.emitEvent({ type: "task_deleted", chatId: t.chatId, taskId: tid });
+    if (t.planId) this.refreshPlanCard(t.planId);
+  }
   taskComment(cid: string): any {
     const r = this.db.prepare("SELECT * FROM task_comments WHERE id = ?").get(cid) as any;
     return (
@@ -1484,14 +1491,14 @@ export function escapeLike(s: string): string {
   return s.replace(/[\\%_]/g, "\\$&");
 }
 
-/** Split a search query into unique lower-cased words (capped at 200 chars, 12 words). */
+/** Split a search query into unique folded words (capped at 200 chars, 12 words). */
 export function searchTerms(query: string): string[] {
   const clean = query.trim().slice(0, 200);
   if (!clean) return [];
   const seen = new Set<string>();
   const out: string[] = [];
   for (const part of clean.split(/\s+/)) {
-    const w = part.toLowerCase();
+    const w = foldText(part);
     if (!w || seen.has(w)) continue;
     seen.add(w);
     out.push(w);
@@ -1504,10 +1511,10 @@ export function searchTerms(query: string): string[] {
 export function snippetAround(body: string, terms: string[], maxLen = 240): string {
   const flat = body.replace(/\s+/g, " ").trim();
   if (flat.length <= maxLen) return flat;
-  const lower = flat.toLowerCase();
+  const lower = foldText(flat);
   let hit = -1;
   for (const t of terms) {
-    const idx = lower.indexOf(t.toLowerCase());
+    const idx = lower.indexOf(foldText(t));
     if (idx >= 0 && (hit < 0 || idx < hit)) hit = idx;
   }
   if (hit < 0) return flat.slice(0, maxLen - 3).trimEnd() + "...";

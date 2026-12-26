@@ -591,10 +591,19 @@ function addMissingColumns(db: DB): void {
   }
 }
 
+/**
+ * Text for a search: small letters without their marks, so "zurek" and "żurek" both find "Żurek".
+ * SQLite's own LOWER only knows A to Z. The length stays the same, so a place in it is a place in the text.
+ */
+export function foldText(text: string): string {
+  const low = text.toLowerCase();
+  return low.replace(/[\u00df-\u024f\u1e00-\u1eff]/g, (c) => (({ ł: "l", ø: "o", đ: "d", ı: "i" }) as Record<string, string>)[c] ?? c.normalize("NFD")[0]);
+}
 export function openDb(path: string): DB {
   if (path !== ":memory:") mkdirSync(dirname(path), { recursive: true });
   const db = new DatabaseSync(path);
   db.exec("PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;");
+  db.function("FOLD", { deterministic: true }, (v) => (typeof v === "string" ? foldText(v) : v));
   db.exec(SCHEMA);
   addMissingColumns(db);
   return db;
