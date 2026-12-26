@@ -1961,7 +1961,7 @@ export function buildApi(app: App): Hono<Env> {
     const action = c.req.param("action");
     // builders run agents; anyone in the chat an agent is working in may stop that turn
     const u = c.get("user");
-    const inThatChat = action === "cancel" && !!w.currentChat && svc.isMember(w.currentChat, "user", u.id);
+    const inThatChat = action === "cancel" && !!w.status.chatId && svc.isMember(w.status.chatId, "user", u.id);
     if (!inThatChat) requireRole(u, "builder");
     if (action === "pause") await w.stop();
     if (action === "cancel") w.cancelTurn();

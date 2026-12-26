@@ -138,7 +138,7 @@ test("while it works, people read short plain words, and the log keeps the techn
     const m = (await c.post(`/api/chats/${chat.id}/messages`, { body: `${titles.map((t) => `!work ${t}`).join("\n")}\n!tool recall {}\n!say ok` })).json.message;
     await agentReply(c, chat.id, pip.id, m.ts);
     await waitFor(() => h.app.runtime.statusOf(pip.id).state === "idle", "idle");
-    assert.deepEqual(seen, ["Reading your message", "Working on files", "Working", "Looking at the page", "Working", "Looking in its memory"]);
+    assert.deepEqual(seen, ["Getting ready", "Reading your message", "Working on files", "Working", "Looking at the page", "Working", "Looking in its memory"]);
     const log = (await c.get(`/api/agents/${pip.id}/activity`)).json.activity.map((e: any) => e.text);
     for (const t of titles) assert.ok(log.includes(t), t);
   } finally {

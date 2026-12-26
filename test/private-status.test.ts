@@ -61,7 +61,7 @@ test("a private chat with an agent: people outside it learn that the agent works
     // a turn in the private chat, long enough to look at it from outside
     await writer.c.post(`/api/chats/${dm.id}/messages`, { body: `!slow 2500\n${SECRET}\n!say The notice is four weeks.` });
     await writer.c.post(`/api/chats/${dm.id}/messages`, { body: `and a second question, ${SECRET}` }); // waits in the queue
-    await waitFor(() => h.app.runtime.statusOf(pip.id).state === "working", "the agent to work");
+    await waitFor(() => h.app.runtime.worker(pip.id).currentChat === dm.id, "the turn to begin");
     h.app.gateway.onToolStart(pip.id, "web_search", { query: QUERY });
     h.app.gateway.onToolStart(pip.id, "web_read", { url: `https://${SITE}/notice` });
 
@@ -122,7 +122,7 @@ test("the next turn in a shared chat is visible again: the status is checked for
     ws = s.ws;
     for (const [chat, query] of [[dm, "private words"], [team, "shared words"], [dm, "private words"]] as const) {
       await owner.post(`/api/chats/${chat.id}/messages`, { body: "!slow 400" });
-      await waitFor(() => h.app.runtime.statusOf(pip.id).chatId === chat.id, "the agent to work");
+      await waitFor(() => h.app.runtime.worker(pip.id).currentChat === chat.id, "the turn to begin");
       h.app.gateway.onToolStart(pip.id, "web_search", { query });
       await waitFor(() => h.app.runtime.statusOf(pip.id).state === "idle", "the turn to end");
     }
