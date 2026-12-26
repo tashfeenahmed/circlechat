@@ -3834,6 +3834,7 @@ function Composer({
                 ))}
             </div>
             <textarea
+              dir="auto"
               ref={ta}
               rows={1}
               value={text}

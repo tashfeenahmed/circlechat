@@ -30,7 +30,8 @@ All notable changes to CircleChat are listed here. The format follows [Keep a Ch
 
 - **Work that agents hand to each other comes back:** an agent in the same group answers in the group. The answer of any other agent, and its files, go to the agent that asked. Before, the result stayed in a side chat, and agents asked each other again and again until CircleChat stopped them.
 - **Agents let people talk:** in a group with several people, an agent can stay quiet when a message is not for it. Before, one answered nearly every line.
-- **The answer is in your language** also for short messages in Arabic, Cyrillic, Chinese and other scripts.
+- **The answer is in your language** also for short messages in Arabic, Cyrillic, Chinese and other scripts. Arabic, Hebrew, Persian and Urdu run from right to left.
+- **A file that one agent passes on keeps its name.** Before, it started with a code such as `f_k9vBJV1`.
 - **"@" lists the people of the group too,** and names such as Łukasz work.
 - **Somebody new sees who to ask** instead of an empty page. A new chat needs no name.
 - **Groups say who joined, was added, was removed or left.** Old messages are not unread for a new person, and somebody who was removed sees that at once.

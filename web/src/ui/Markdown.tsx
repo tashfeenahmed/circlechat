@@ -96,12 +96,22 @@ const baseComponents: Components = {
         {children}
       </a>
     ),
-  table: ({ children }) => (
+  table: ({ children, dir }) => (
     <div className="md-table">
-      <table>{children}</table>
+      <table dir={dir}>{children}</table>
     </div>
   ),
 };
+
+const BLOCKS = new Set(["p", "ul", "ol", "h1", "h2", "h3", "h4", "h5", "h6", "blockquote", "table"]);
+/** Arabic, Hebrew, Persian and Urdu run from right to left: each block takes the direction of its own first letter. */
+function directionOfText() {
+  const walk = (node: any): void => {
+    if (node.type === "element" && BLOCKS.has(node.tagName)) node.properties = { ...node.properties, dir: "auto" };
+    node.children?.forEach(walk);
+  };
+  return walk;
+}
 
 const urlTransform = (url: string) => (url.startsWith("mention:") ? url : defaultUrlTransform(url));
 
@@ -164,7 +174,7 @@ export const Markdown = memo(function Markdown({
   }, [publicToken]);
   return (
     <div className="md">
-      <ReactMarkdown remarkPlugins={[remarkGfm]} components={components} urlTransform={urlTransform} skipHtml>
+      <ReactMarkdown remarkPlugins={[remarkGfm]} rehypePlugins={[directionOfText]} components={components} urlTransform={urlTransform} skipHtml>
         {markMentions(text)}
       </ReactMarkdown>
     </div>
