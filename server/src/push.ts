@@ -73,15 +73,11 @@ export function deviceLabel(ua: string): string {
 export function userMentionHandles(u: { name: string; email: string }): Set<string> {
   const out = new Set<string>();
   const clean = (raw: string) => raw.toLowerCase().replace(/[^a-z0-9_-]/g, "");
+  const letters = (raw: string) => raw.normalize("NFC").toLowerCase().replace(/[^\p{L}\p{M}\p{N}_-]/gu, "");
   const name = (u.name ?? "").trim();
-  if (name) {
-    const first = clean(name.split(/\s+/)[0] ?? "");
-    if (first.length >= 2) out.add(first);
-    const joined = clean(name.replace(/\s+/g, "-"));
-    if (joined.length >= 2) out.add(joined);
-    const compact = clean(name.replace(/\s+/g, ""));
-    if (compact.length >= 2) out.add(compact);
-  }
+  if (name)
+    for (const raw of [name.split(/\s+/)[0] ?? "", name.replace(/\s+/g, "-"), name.replace(/\s+/g, "")])
+      for (const h of [letters(raw), clean(raw)]) if (h.length >= 2) out.add(h);
   const local = clean((u.email ?? "").split("@")[0] ?? "");
   if (local.length >= 2) out.add(local);
   return out;

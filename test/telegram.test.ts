@@ -249,7 +249,7 @@ test("telegram bridge: link flow, wrong/reused codes, unlinked ignored, in/out t
     await new Promise((r) => setTimeout(r, 150));
     assert.equal(tg.sentMessages.filter((m) => String(m.chat_id) === "-1001").length, sentBeforeSecond, "unlinked chat only gets one polite reply");
     // Ensure nothing leaked into CircleChat.
-    assert.equal((await owner.get(`/api/chats/${chat.id}/messages`)).json.messages.length, 0);
+    assert.equal((await owner.get(`/api/chats/${chat.id}/messages`)).json.messages.filter((m: any) => m.kind !== "system").length, 0);
 
     // Builder cannot create link code for a chat they are not in.
     assert.equal((await builder.post(`/api/telegram/bots/${bot.id}/link-code`, { chatId: secretChat.id })).status, 403);

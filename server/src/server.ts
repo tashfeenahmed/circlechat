@@ -306,10 +306,10 @@ export function createHttpServer(app: App, opts?: { webDistDir?: string }): Http
         return socket.destroy();
       }
       const wsMode: BrowserScreencastMode = new URL(url, "http://x").searchParams.get("mode") === "thumb" ? "thumb" : "panel";
-      wss.handleUpgrade(req, socket, head, (ws) => attachBrowser(ws, user, agent.id, wsMode));
+      wss.handleUpgrade(req, socket, head, (ws) => attachBrowser(ws, user, agent.id, wsMode, () => !!authUpgradeUser(req)));
       return;
     }
-    wss.handleUpgrade(req, socket, head, (ws) => attach(ws, user));
+    wss.handleUpgrade(req, socket, head, (ws) => attach(ws, user, () => !!authUpgradeUser(req)));
   });
 
   /** Somebody was removed: say so and hang up, and do not wait for an answer. */
@@ -318,7 +318,7 @@ export function createHttpServer(app: App, opts?: { webDistDir?: string }): Http
     setTimeout(() => ws.terminate(), 1000).unref();
   };
   let nextConnId = 1;
-  const attach = (ws: WebSocket, user: { id: string; name: string; role: Role }) => {
+  const attach = (ws: WebSocket, user: { id: string; name: string; role: Role }, stillSignedIn: () => boolean) => {
     const connId = `ws_${nextConnId++}`;
     const uid = user.id;
     const visible = (chatId: string) => inChat(app, uid, chatId);
@@ -329,6 +329,8 @@ export function createHttpServer(app: App, opts?: { webDistDir?: string }): Http
     const off = app.bus.onEvent((e) => {
       if (app.isStopped || ws.readyState !== WebSocket.OPEN) return;
       if (e.type === "person" && e.left && e.userId === uid) return hangUp(ws);
+      if (e.type === "signed_out") return e.userId === uid && !stillSignedIn() ? hangUp(ws) : undefined;
+      if (e.type === "chat_left") return e.userId === uid ? ws.send(JSON.stringify(e)) : undefined;
       const role = currentRole();
       if (!role) return;
       const admin = role === "owner" || role === "admin";
@@ -411,7 +413,7 @@ export function createHttpServer(app: App, opts?: { webDistDir?: string }): Http
   };
 
   const MAX_WS_BUFFER = 256 * 1024;
-  const attachBrowser = (ws: WebSocket, user: { id: string; name: string; role: Role }, agentId: string, initialMode: BrowserScreencastMode = "panel") => {
+  const attachBrowser = (ws: WebSocket, user: { id: string; name: string; role: Role }, agentId: string, initialMode: BrowserScreencastMode, stillSignedIn: () => boolean) => {
     const key = `${agentId}:${user.id}`;
     browserViewersByUser.set(key, (browserViewersByUser.get(key) ?? 0) + 1);
 
@@ -446,6 +448,7 @@ export function createHttpServer(app: App, opts?: { webDistDir?: string }): Http
     const offBus = app.bus.onEvent((e) => {
       if (app.isStopped || ws.readyState !== WebSocket.OPEN) return;
       if (e.type === "person" && e.left && e.userId === user.id) return hangUp(ws);
+      if (e.type === "signed_out" && e.userId === user.id && !stillSignedIn()) return hangUp(ws);
       if (e.type === "browser_image") {
         ws.send(JSON.stringify({ type: "image", image: e.image }));
         return;

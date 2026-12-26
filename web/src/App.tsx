@@ -221,7 +221,7 @@ function Routes() {
 }
 
 function Shell({ rail, back, children }: { rail: string; back: string | null; children: ReactNode }) {
-  const { go, path, pending, chats, me, hosted, isAdmin, hostingNotices, fail, toast } = useStore();
+  const { go, path, pending, chats, me, online, hosted, isAdmin, hostingNotices, fail, toast } = useStore();
   const phone = usePhone();
   const lowCredits = useLowCredits();
   const [noteHidden, setNoteHidden] = useState(false);
@@ -243,6 +243,13 @@ function Shell({ rail, back, children }: { rail: string; back: string | null; ch
       setBillingBusy(false);
     }
   };
+  // a short break is nothing to talk about
+  const [cutOff, setCutOff] = useState(false);
+  useEffect(() => {
+    if (online) return setCutOff(false);
+    const t = window.setTimeout(() => setCutOff(true), 2500);
+    return () => clearTimeout(t);
+  }, [online]);
   const showHostingBar = hosted && isAdmin && (!!hostingNotices.paymentFailedDate || hostingNotices.resizeRunning);
   const unread = chats.filter((c) => !c.source && c.unread && (c.markedUnread || c.members.some((m) => m.type === "user" && m.id === me.id))).length;
   useEffect(() => {
@@ -279,6 +286,16 @@ function Shell({ rail, back, children }: { rail: string; back: string | null; ch
   const moreActive = rail === "pages" || rail === "skills" || rail === "files" || rail === "memory" || rail === "people";
   return (
     <div className="app-viewport">
+      {cutOff && (
+        <div className="hosting-bars">
+          <div className="hosting-bar warn" role="status">
+            <span className="hosting-bar-msg">
+              <Icon n="alert" size="sm" />
+              <span>No connection. Trying again…</span>
+            </span>
+          </div>
+        </div>
+      )}
       {showHostingBar && (
         <div className="hosting-bars">
           {hostingNotices.paymentFailedDate && (

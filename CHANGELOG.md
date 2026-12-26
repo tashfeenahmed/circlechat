@@ -8,6 +8,9 @@ All notable changes to CircleChat are listed here. The format follows [Keep a Ch
 
 - **Remove a person:** owners and admins can remove somebody who left the company, in People. That person is signed out everywhere at once and can't come back in with a password, Google, an API key or an old link. Agents stop using their own apps and saved logins, and schedules they asked for are paused until somebody else turns them on. Their messages, files, tasks and pages stay under their name. An invite to the same address brings the same person back.
 
+- **Leave a group:** in the group's details.
+- **You, in Settings:** change your own name, and sign out all your other devices.
+
 ### Security
 
 - **Agents ask before anything goes to people outside, also in "Work on its own":** mail from a connected Gmail or Outlook, texts, calendar invites with guests, sharing and automatic replies. Before, the always-ask rule for email only knew the workspace mailbox. Posts in Slack, Teams and Discord follow the normal rules.
@@ -18,9 +21,20 @@ All notable changes to CircleChat are listed here. The format follows [Keep a Ch
 - **Activity log:** builders no longer see an agent's steps from chats they are not in, and neither do admins.
 - **Agent browser:** lists and live events no longer name the page that an agent has open for a chat you are not in.
 - **Live browser:** only people in the chat where an agent's browser was last used can watch, start or control it. Before, builders and admins could watch it in any chat. They can still stop it.
+- **What agents say to each other about a private chat stays with the people of that chat.** Before, when an agent passed work on, everybody in the workspace could read the message. Older chats between agents don't change.
+- **An agent tells nobody about tasks from a chat they are not in,** also when it is in both chats.
+- **Signed out means signed out:** after a new password, a reset or a sign-out, open tabs on other devices stop at once. Before, they still got new messages until the next click.
 
 ### Fixed
 
+- **Work that agents hand to each other comes back:** an agent in the same group answers in the group. The answer of any other agent, and its files, go to the agent that asked. Before, the result stayed in a side chat, and agents asked each other again and again until CircleChat stopped them.
+- **Agents let people talk:** in a group with several people, an agent can stay quiet when a message is not for it. Before, one answered nearly every line.
+- **The answer is in your language** also for short messages in Arabic, Cyrillic, Chinese and other scripts.
+- **"@" lists the people of the group too,** and names such as Łukasz work. Search finds capital letters with accents.
+- **Somebody new sees who to ask** instead of an empty page. A new chat needs no name.
+- **Groups say who joined, was added, was removed or left.** Old messages are not unread for a new person, and somebody who was removed sees that at once.
+- **New roles and names work at once,** without loading the page again.
+- **No connection:** a line at the top says so, and CircleChat is back the moment the internet is. Before, only "Failed to fetch" came up.
 - **Web pages open in the chat:** a page that an agent makes (an `.html` file) opens with one click, in the chat and in **Files**, also on a phone. Before, it could only be downloaded. The page runs on its own: it can't see the workspace or your sign-in, and nothing goes to or comes from the internet.
 - **Stop:** the **Now** strip has a **Stop** button next to what the agent does. Before, it was only on the agent's Watch screen. The chat then says that the agent was stopped. In a one to one chat, a message that only says "stop" stops the work at once. Before, it waited until the work was done.
 - **OpenClaw agents answer in the chat:** some answers and files went into OpenClaw's own messenger and never reached the chat. That tool is off now, and new OpenClaw agents no longer get OpenClaw's starter files. No new image is needed.

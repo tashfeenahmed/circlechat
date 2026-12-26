@@ -614,8 +614,8 @@ export const APP_NAMES: Record<string, string> = {
 
 /** Render @mentions in bold. */
 export function withMentions(text: string): ReactNode[] {
-  const parts = text.split(/((?:^|(?<=[^\w@]))@[a-z][a-z0-9_-]{1,30})/gi);
-  return parts.map((p, i) => (/^@[a-z]/i.test(p) ? <span key={i} className="mention">{p}</span> : p));
+  const parts = text.split(/((?:^|(?<=[^\p{L}\p{N}_@]))@(?:[a-z][a-z0-9_-]{1,30}(?!\p{Script=Latin})|\p{L}[\p{L}\p{M}\p{N}_-]{1,30}))/giu);
+  return parts.map((p, i) => (i % 2 ? <span key={i} className="mention">{p}</span> : p));
 }
 
 /** Format a per-call catalog price in EUR as plain English (e.g. 0.01 -> "1 cent"). */

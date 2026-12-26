@@ -582,6 +582,7 @@ const ADDED_COLUMNS: [table: string, column: string, definition: string][] = [
   ["chat_app_links", "app_secret_id", "TEXT NOT NULL DEFAULT ''"],
   ["users", "left_at", "INTEGER"],
   ["users", "left_by", "TEXT NOT NULL DEFAULT ''"],
+  ["chats", "origin", "TEXT NOT NULL DEFAULT ''"],
 ];
 
 function addMissingColumns(db: DB): void {
@@ -597,6 +598,8 @@ export function openDb(path: string): DB {
   db.exec("PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;");
   db.exec(SCHEMA);
   addMissingColumns(db);
+  // SQLite's own LOWER only knows A to Z
+  db.function("lower_all", { deterministic: true }, (s) => (typeof s === "string" ? s.toLowerCase() : s));
   return db;
 }
 

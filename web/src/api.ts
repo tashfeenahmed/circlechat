@@ -17,6 +17,8 @@ async function call<T = any>(method: string, path: string, body?: unknown): Prom
     credentials: "same-origin",
     headers: body !== undefined ? { "content-type": "application/json" } : undefined,
     body: body !== undefined ? JSON.stringify(body) : undefined,
+  }).catch(() => {
+    throw new ApiError(0, "No connection. Check your internet and try again.", null); // instead of the browser's "Failed to fetch"
   });
   let data: any = null;
   const text = await res.text();
@@ -805,4 +807,5 @@ export type BusEvent =
   | { type: "chat_app"; app: "slack" | "teams" }
   | { type: "skill"; skillId: string; deleted?: boolean }
   | { type: "person"; userId: string; left: boolean }
+  | { type: "chat_left"; chatId: string; userId: string }
   | { type: "mailbox"; chatId: string; agentId: string; mailbox: Mailbox | null };

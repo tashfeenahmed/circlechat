@@ -98,11 +98,30 @@ function useSocket(enabled: boolean, onOpen: () => void): boolean {
         delay = Math.min(delay * 2, 10_000);
       };
     };
-    document.addEventListener("visibilitychange", sendPresence);
+    /** Do not wait for the next try when the internet is back or the person looks again. */
+    const retryNow = (fresh: boolean) => {
+      if (!fresh && ws && ws.readyState <= WebSocket.OPEN) return;
+      clearTimeout(timer);
+      delay = 500;
+      const old = ws;
+      connect();
+      if (old) {
+        old.onclose = null;
+        old.close();
+      }
+    };
+    const onOnline = () => retryNow(true);
+    const onOffline = () => setUp(false);
+    const onVisible = () => (sendPresence(), document.visibilityState === "visible" && retryNow(false));
+    window.addEventListener("online", onOnline);
+    window.addEventListener("offline", onOffline);
+    document.addEventListener("visibilitychange", onVisible);
     connect();
     return () => {
       stop = true;
-      document.removeEventListener("visibilitychange", sendPresence);
+      window.removeEventListener("online", onOnline);
+      window.removeEventListener("offline", onOffline);
+      document.removeEventListener("visibilitychange", onVisible);
       clearTimeout(timer);
       ws?.close();
     };
@@ -121,6 +140,8 @@ interface Store {
   /** People who left. Only for their names next to old work, never as a choice. */
   former: User[];
   chats: Chat[];
+  /** The list of chats has arrived: no chats now means there are none. */
+  chatsLoaded: boolean;
   pending: Approval[];
   online: boolean;
   path: string;
@@ -190,6 +211,7 @@ export function StoreProvider(props: { me: User; workspace: string; version: str
   const [users, setUsers] = useState<User[]>([]);
   const [former, setFormer] = useState<User[]>([]);
   const [chats, setChats] = useState<Chat[]>([]);
+  const [chatsLoaded, setChatsLoaded] = useState(false);
   const [pending, setPending] = useState<Approval[]>([]);
   const [toastMsg, setToast] = useState<{ msg: string; bad: boolean } | null>(null);
   const toastTimer = useRef<number | undefined>(undefined);
@@ -324,6 +346,7 @@ export function StoreProvider(props: { me: User; workspace: string; version: str
   const reloadChats = useCallback(async () => {
     const r = await api.get<{ chats: Chat[]; hasSentMessages?: boolean }>("/api/chats");
     setChats(r.chats);
+    setChatsLoaded(true);
     if (typeof r.hasSentMessages === "boolean") setHasSentMessages(r.hasSentMessages);
   }, []);
   const reloadPending = useCallback(async () => setPending((await api.get("/api/approvals?state=pending")).approvals), []);
@@ -365,7 +388,21 @@ export function StoreProvider(props: { me: User; workspace: string; version: str
       setAgents((list) =>
         list.map((a) => (a.id === e.agentId && a.browser ? { ...a, browser: { ...a.browser, currentAction: e.action } } : a)),
       );
-    if (e.type === "person") reloadUsers().catch(() => {});
+    if (e.type === "person") {
+      reloadUsers().catch(() => {});
+      // a new name or role: what this person may do changes at once
+      if (e.userId === me.id && !e.left)
+        api
+          .get<{ user: User }>("/api/me")
+          .then((r) => setMe(r.user))
+          .catch(() => {});
+    }
+    if (e.type === "chat_left") {
+      const c = chatsRef.current.find((x) => x.id === e.chatId);
+      setChats((list) => list.filter((x) => x.id !== e.chatId));
+      if (openRef.current === e.chatId) go("/chats", true);
+      if (c && openRef.current === e.chatId) toast(`You are no longer in ${c.name}`);
+    }
     if (e.type === "approval") {
       setPending((list) => {
         const rest = list.filter((x) => x.id !== e.approval.id);
@@ -410,6 +447,7 @@ export function StoreProvider(props: { me: User; workspace: string; version: str
       users,
       former,
       chats,
+      chatsLoaded,
       pending,
       online,
       path,
@@ -449,7 +487,7 @@ export function StoreProvider(props: { me: User; workspace: string; version: str
       hostingNotices,
       syncHostingState,
     }),
-    [me, isAdmin, workspace, props.version, props.hosted, agents, users, former, chats, pending, online, path, go, toast, fail, reloadAgents, reloadUsers, reloadChats, reloadPending, openChatId, drafts, typingDraftChatId, setDraft, clearDraft, clearAllDrafts, voiceSettings, updateVoiceSettings, browserPrefs, updateBrowserPrefs, pipBrowser, autoApprovalsEnabled, startersEnabled, hasSentMessages, hostingNotices, syncHostingState],
+    [me, isAdmin, workspace, props.version, props.hosted, agents, users, former, chats, chatsLoaded, pending, online, path, go, toast, fail, reloadAgents, reloadUsers, reloadChats, reloadPending, openChatId, drafts, typingDraftChatId, setDraft, clearDraft, clearAllDrafts, voiceSettings, updateVoiceSettings, browserPrefs, updateBrowserPrefs, pipBrowser, autoApprovalsEnabled, startersEnabled, hasSentMessages, hostingNotices, syncHostingState],
   );
   return (
     <Ctx.Provider value={value}>

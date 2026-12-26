@@ -950,6 +950,9 @@ select.input { appearance: none; background-image: url("data:image/svg+xml,%3Csv
 .page h2, .h2 { font-size: 28px; font-weight: 700; letter-spacing: -.02em; }
 .empty { text-align: center; color: var(--ink-3); padding: 60px 20px; display: flex; flex-direction: column; align-items: center; gap: 12px; }
 .empty .i { width: 34px; height: 34px; }
+.first-chat { width: min(420px, 100%); padding: 20px; color: var(--ink); }
+.first-chat h3 { font-size: 20px; margin-bottom: 4px; }
+.first-chat .row-chat { margin: 6px 0; }
 .big-empty { flex: 1; display: grid; place-items: center; background: var(--bg); color: var(--ink-3); }
 
 .overlay { position: fixed; inset: 0; background: rgba(23, 24, 31, .35); display: flex; align-items: center; justify-content: center; z-index: 50; padding: 24px; }
@@ -2050,7 +2053,9 @@ mark { background: #FFF1B8; border-radius: 3px; color: inherit; }
   .auth-col { padding: 20px; }
   .auth-col h1 { font-size: 32px !important; }
   .group .it { flex-wrap: wrap; }
-  .it-actions { width: 100%; justify-content: flex-end; }
+  .it-actions { width: 100%; justify-content: flex-end; flex-wrap: wrap; }
+  /* above the text box, not on the words somebody just wrote */
+  .toast { bottom: 92px; width: max-content; max-width: calc(100vw - 32px); }
   .it-actions > input.input { flex: 1; min-width: 0; }
   .engine-row { flex-wrap: wrap; }
   .engine-row > .grow { flex-basis: calc(100% - 58px); }
