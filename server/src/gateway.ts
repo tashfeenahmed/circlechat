@@ -136,7 +136,11 @@ export class Gateway {
 
     this.opts = opts;
     // resolve waiters when an approval is decided anywhere (UI, API, expiry)
-    this.offBus = svc.bus.onEvent((e) => {
+    this.listen();
+  }
+
+  private listen(): void {
+    this.offBus = this.svc.bus.onEvent((e) => {
       if (this.closed || e.type !== "approval") return;
       const ap: any = e.approval;
       if (ap.state !== "pending") {
@@ -2394,6 +2398,12 @@ export class Gateway {
     this.waiters.clear();
     await Promise.all([...this.mcpClients.keys()].map((k) => this.closeMcp(k)));
     this.tokens.clear();
+  }
+  /** Take calls again after closeAll(), for a server that goes on with an empty workspace. */
+  reopen(): void {
+    this.offBus?.();
+    this.listen();
+    this.closed = false;
   }
   async closeMcp(sid: string): Promise<void> {
     const c = this.mcpClients.get(sid);

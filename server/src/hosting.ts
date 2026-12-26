@@ -314,7 +314,7 @@ export async function eraseWorkspace(app: App): Promise<void> {
   await app.runtime.shutdown();
   for (const b of app.bridges.values()) b.stop();
   app.bridges.clear();
-  await Promise.all([app.push.stop(), app.telegram.stopAll(), app.mailboxes.stopAll()]);
+  await Promise.all([app.push.stop(), app.telegram.stopAll(), app.mailboxes.stopAll(), app.chatApps.stop()]);
   await app.gateway.closeAll();
   // containers are removed when their process stops; named volumes stay unless removed
   for (const aid of agentIds) {
@@ -341,6 +341,11 @@ export async function eraseWorkspace(app: App): Promise<void> {
   const logosDir = join(app.cfg.dataDir, "catalog-logos");
   if (existsSync(logosDir)) for (const f of readdirSync(logosDir)) rmSync(join(logosDir, f), { recursive: true, force: true });
   app.push.start();
+  // the server goes on: the next workspace needs agents, tools and mailboxes that work
+  app.gateway.reopen();
+  app.runtime.reopen();
+  app.mailboxes.startAll();
+  app.chatApps.start();
 }
 
 // ---------------------------------------------------------------- docker bridge listener

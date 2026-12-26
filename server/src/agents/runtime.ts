@@ -12,7 +12,7 @@ import { now, getSetting, json } from "../db.ts";
 import { AcpConnection, DEFAULT_SESSION_OPEN_TIMEOUT_MS, type PermissionRequest, type PermissionOutcome } from "./acp.ts";
 import { engineById, agentDirs, copyFileInHome, sandboxMemory, type EngineContext, type LaunchSpec, type ModelProvider } from "./engines.ts";
 import type { Services, Agent, Delivery } from "../services.ts";
-import { MENTION_ALL, mentions } from "../services.ts";
+import { MENTION_ALL, mentions, rowToDelivery } from "../services.ts";
 import { cleanFileName, fileDiskPath, formatBytes, MAX_DELIVERY_COPY_BYTES } from "../files.ts";
 import { formatInZone, isQuietReply, zonedParts } from "../triggers.ts";
 import type { Gateway } from "../gateway.ts";
@@ -738,7 +738,7 @@ export class AgentWorker {
         timer.unref?.();
       });
       let r = await Promise.race([turn, timeout]);
-      if (this.stopping || this.rt.isShuttingDown) return "done";
+      if (this.stopping || this.rt.isShuttingDown) throw new Error("agent stopped");
       let reply = this.replyText(session.sessionId);
       let textCall = false;
       let nothing = false;
@@ -749,7 +749,7 @@ export class AgentWorker {
         const retryTurn = conn.prompt(session.sessionId, TOOL_CALL_REMINDER);
         void retryTurn.catch(() => {});
         r = await Promise.race([retryTurn, timeout]);
-        if (this.stopping || this.rt.isShuttingDown) return "done";
+        if (this.stopping || this.rt.isShuttingDown) throw new Error("agent stopped");
         reply = this.replyText(session.sessionId);
         textCall = looksLikeTextToolCall(reply);
       }
@@ -786,32 +786,27 @@ export class AgentWorker {
       }
       this.svc.db.prepare("UPDATE agent_sessions SET updated_at = ? WHERE agent_id = ? AND scope = ?").run(now(), a.id, d.chatId);
     } catch (e) {
-      if (this.stopping || this.rt.isShuttingDown) return "done";
+      if (this.rt.isShuttingDown) return "done"; // the next start reports it
+      if (this.stopping) {
+        this.rt.unfinished(d, a.name, "agent stopped", "was stopped before finishing");
+        this.rt.cancelApprovals(a.id);
+        return "done";
+      }
       const msg = (e as Error).message;
       if (timedOut && this.conn === conn) {
         // Kill and drop a timed-out engine process so a wedged session cannot block later deliveries.
         this.dropConnection(conn, this.proc, msg);
         this.setState("stopped", msg);
       }
-      this.svc.setDeliveryState(d.id, "failed", msg);
-      if (d.fromType === "trigger") this.rt.gateway.triggers?.reveal(d.id);
-      // Never retry a whole turn automatically: it may have had side effects.
-      this.svc.insertMessage({
-        chatId: d.chatId,
-        authorType: "system",
-        authorId: "",
-        kind: "error",
-        body: `${a.name} stopped before finishing (${msg}). Nothing was retried automatically. Ask again to retry.`,
-        meta: { agentId: a.id, deliveryId: d.id },
-      });
+      this.rt.unfinished(d, a.name, msg, `stopped before finishing (${msg})`);
     } finally {
       clearTimeout(timer);
       this.flushStream();
       this.replyBuf.delete(session.sessionId);
       this.activeSession = undefined;
-      if (!this.stopping && !this.rt.isShuttingDown) {
+      if (!this.rt.isShuttingDown) {
         this.svc.bus.emitEvent({ type: "typing", chatId: d.chatId, agentId: a.id, on: false });
-        if (this.conn && !this.conn.isClosed) this.setState("idle");
+        if (!this.stopping && this.conn && !this.conn.isClosed) this.setState("idle");
       }
       this.activeChat = undefined;
     }
@@ -1156,7 +1151,11 @@ export class AgentRuntime {
       const w = this.workers.get(agentId);
       return w?.currentChat && w.currentRequester ? { chatId: w.currentChat, requester: w.currentRequester } : undefined;
     };
-    this.offBus = bus.onEvent((e) => {
+    this.listen();
+  }
+
+  private listen(): void {
+    this.offBus = this.bus.onEvent((e) => {
       if (this.shuttingDown) return;
       if (e.type === "approval") {
         const ap: any = e.approval;
@@ -1231,10 +1230,45 @@ export class AgentRuntime {
     return ids.length;
   }
 
-  /** On boot: pick up anything that was queued or in flight when the server stopped. */
+  /** A turn that can't finish is reported in the chat. It is never started again by itself: it may have had side effects. */
+  unfinished(d: Delivery, name: string, error: string, what: string): void {
+    this.svc.setDeliveryState(d.id, "failed", error);
+    if (d.fromType === "trigger") this.gateway.triggers?.reveal(d.id);
+    this.svc.insertMessage({
+      chatId: d.chatId,
+      authorType: "system",
+      authorId: "",
+      kind: "error",
+      body: `${name} ${what}. Nothing was retried automatically. Ask again to retry.`,
+      meta: { agentId: d.agentId, deliveryId: d.id },
+    });
+  }
+
+  /** On boot, before anything new can start: close what the last run left open. */
+  closeInterrupted(): void {
+    const dayAgo = now() - 24 * 60 * 60_000; // older ones: a note in the chat now would only confuse
+    const rows = this.db.prepare("SELECT * FROM deliveries WHERE state = 'injected' ORDER BY created_at").all() as any[];
+    for (const d of rows.map(rowToDelivery)) {
+      const a = this.svc.agent(d.agentId);
+      if (a && d.createdAt > dayAgo && this.svc.chat(d.chatId)) this.unfinished(d, a.name, "server restarted mid-turn", "stopped before finishing (the server restarted)");
+      else this.svc.setDeliveryState(d.id, "failed", "server restarted mid-turn");
+    }
+    this.cancelApprovals();
+  }
+
+  /** The turns that asked are gone, so "Approve" would do nothing. A skill draft can still be saved. */
+  cancelApprovals(agentId?: string): void {
+    for (const ap of this.svc.approvals("pending")) {
+      if (ap.detail?.skill || (agentId && ap.agentId !== agentId)) continue;
+      this.svc.decideApproval(ap.id, "cancelled", "", "system");
+      const card = this.db.prepare("SELECT id FROM messages WHERE kind = 'approval' AND json_extract(meta, '$.approvalId') = ?").get(ap.id) as { id: string } | undefined;
+      if (card) this.svc.updateMessageMeta(card.id, { state: "cancelled" });
+    }
+  }
+
+  /** On boot: pick up anything that was queued when the server stopped. */
   resume(): void {
     if (this.shuttingDown) return;
-    this.db.prepare("UPDATE deliveries SET state = 'failed', error = 'server restarted mid-turn' WHERE state = 'injected'").run();
     const rows = this.db.prepare("SELECT DISTINCT agent_id FROM deliveries WHERE state = 'queued'").all() as any[];
     for (const r of rows) {
       void this.worker(r.agent_id)
@@ -1284,6 +1318,14 @@ export class AgentRuntime {
   async shutdown(): Promise<void> {
     this.beginShutdown();
     await Promise.all([...this.workers.values()].map((w) => w.stop("stopped")));
+  }
+
+  /** Take work again after shutdown(), for a server that goes on with an empty workspace. */
+  reopen(): void {
+    this.workers.clear();
+    this.offBus?.();
+    this.listen();
+    this.shuttingDown = false;
   }
 }
 
