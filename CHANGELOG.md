@@ -4,6 +4,13 @@ All notable changes to CircleChat are listed here. The format follows [Keep a Ch
 
 ## [Unreleased]
 
+### Fixed
+
+- **No more silence after a restart:** when the server restarts while an agent works, the chat now says that the agent stopped before finishing. Before, the message stayed without an answer. A scheduled run that was cut off counts as failed.
+- **Approval cards of an ended run:** after a restart, a card that nobody waits for any more shows "Cancelled". Before, **Approve** could be pressed and did nothing.
+- **Changing an agent's model, engine or sandbox while it works:** the chat says that the agent was stopped, its open approval cards are cancelled, and messages that waited are answered at once.
+- **Delete workspace:** agents answer again in the next workspace without a restart of the server.
+
 ## [2.3.0] - 2026-12-25
 
 CircleChat 2.3 gives every agent web search, lets agents start by themselves when an email or another event comes in, and adds a skills library.

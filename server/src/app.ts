@@ -281,6 +281,7 @@ export class App {
     this.mailboxes.startAll();
     this.composio.start();
     this.browser.start();
+    this.runtime.closeInterrupted(); // after the bridges, so that people in Slack or Telegram hear it too
     this.svc.cleanupOrphanFiles(this.cfg.dataDir);
     this.orphanTimer = setInterval(() => {
       if (!this.stopped) this.svc.cleanupOrphanFiles(this.cfg.dataDir);

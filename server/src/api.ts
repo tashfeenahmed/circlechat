@@ -1810,7 +1810,11 @@ export function buildApi(app: App): Hono<Env> {
       app.runtime.logLifecycle(a.id, `${u.name} changed approvals from ${fromLabel} to ${toLabel}`);
     }
     // engine, model or sandbox changes need a fresh process
-    if (f.engine || f.model !== undefined || f.sandbox) await app.runtime.worker(a.id).stop();
+    if (f.engine || f.model !== undefined || f.sandbox) {
+      const w = app.runtime.worker(a.id);
+      await w.stop();
+      if (svc.queued(a.id).length) void w.pump().catch(() => {}); // messages that waited for the old process
+    }
     return svc.agent(a.id)!;
   };
   api.patch("/api/agents/:id", async (c) => {
