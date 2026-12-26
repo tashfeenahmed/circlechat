@@ -149,6 +149,7 @@ test("schedules: one date can be left out, and a moved one asks for new words", 
     assert.deepEqual(get().skip, [d1, d2], "the first one stays");
     assert.match(await tool(`schedule_create {"name":"Print","prompt":"Print it","cron":"0 17 * * 3","skip":"${d1}"}`), /Skips Wed \d+ \w{3}\)\. Next run/);
     assert.match(await tool(`schedule_create {"name":"Print 2","prompt":"Print it","cron":"0 17 * * 3","skip":"${day(wed + 86400_000)}"}`), /Next run.*No date is skipped: It does not run on Thu/);
+    for (const t of h.app.triggers.list().filter((t) => t.name.startsWith("Print"))) h.app.triggers.remove(t.id);
     await tool(`schedule_update {"id":"${id}","unskip":"${d2}"}`);
     assert.deepEqual(get().skip, [d1]);
 
